@@ -243,3 +243,48 @@ func TestVehicleProviderManifestRetryRecovery(t *testing.T) {
 		t.Fatalf("expected subsequent 503 to invalidate cached manifest, ready=%v m=%+v err=%v", cli.ManifestReady(), cli.Manifest(), err)
 	}
 }
+
+func TestVehicleProviderOmittedMotionFlagsAndMissingOK(t *testing.T) {
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/v1/state":
+			// Deliberately omit moveStatus and speedKmh while setting *Known=true
+			return jsonResp(http.StatusOK, map[string]any{
+				"connected":  true,
+				"observedAt": 1765000000,
+				"data": map[string]any{
+					"online":          true,
+					"moveStatusKnown": true,
+					"speedKnown":      true,
+				},
+			}), nil
+		case "/v1/manifest":
+			return jsonResp(http.StatusOK, map[string]any{
+				"schemaVersion": 1, "id": "wrong", "name": "Wrong", "version": "1.0",
+				"kind": "energy.evse", "capabilities": []any{},
+			}), nil
+		case "/v1/actions/ac_on":
+			return jsonResp(http.StatusOK, map[string]any{"message": "missing ok/uncertain"}), nil
+		}
+		return jsonResp(http.StatusNotFound, map[string]any{}), nil
+	})
+	cli, err := provider.NewVehicleClientWithHTTP("http://provider.local:8093", "tok-123", 10*time.Second, nil, &http.Client{Transport: rt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := cli.PollOnce(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.MoveStatusKnown || snap.SpeedKnown {
+		t.Fatalf("omitted motion fields must force known=false even if sender sent true: %+v", snap)
+	}
+	if _, err := cli.FetchManifest(context.Background()); err == nil {
+		t.Fatal("expected manifest kind mismatch error")
+	}
+	err = cli.ExecuteAction(context.Background(), "ac_on", map[string]any{"_idempotencyKey": "cmd-test-123456"})
+	var ind interface{ IsIndeterminate() bool }
+	if !errors.As(err, &ind) || !ind.IsIndeterminate() {
+		t.Fatalf("expected IndeterminateError on incomplete 200 JSON, got %v", err)
+	}
+}

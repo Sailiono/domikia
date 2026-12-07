@@ -1,0 +1,14 @@
+Domikia
+Copyright 2026 Domikia Contributors
+
+This product includes software developed by the Domikia Contributors
+and licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-Party Go Dependencies (bff/go.mod):
+- github.com/coder/websocket — ISC License
+- gopkg.in/yaml.v3 — MIT / Apache License 2.0
+- modernc.org/sqlite — BSD-3-Clause License
+
+Binary & 3D Asset Provenance:
+See ASSETS.md for the origin, generation method, and license of all
+checked-in 3D models, lighting maps, stage masks, and application icons.

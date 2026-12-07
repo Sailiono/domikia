@@ -1,14 +1,114 @@
 import Foundation
 
 public final class EndpointManager: @unchecked Sendable {
-    public static let defaultLanUrl = "http://domikia.local:8090"
+    public static let defaultLanUrl = "https://domikia.local:8090"
 
     private let lock = NSLock()
     private var currentBaseUrl: String = EndpointManager.defaultLanUrl
     private var currentLabel: String = "探测中"
     private var currentLatencyMs: Int = 0
+    private let redirectBlocker = NoRedirectDelegate()
 
     public init() {}
+
+    public static func isLoopbackHost(_ rawHost: String) -> Bool {
+        let host = rawHost.lowercased()
+        return host == "localhost" || host == "127.0.0.1" || host == "::1"
+    }
+
+    public static func isPrivateLanHost(_ rawHost: String) -> Bool {
+        let host = rawHost.lowercased()
+        if isLoopbackHost(host) || host.hasSuffix(".local") {
+            return true
+        }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4, parts.allSatisfy({ $0 >= 0 && $0 <= 255 }) else {
+            return false
+        }
+        if parts[0] == 10 { return true }
+        if parts[0] == 172 && (16 ... 31).contains(parts[1]) { return true }
+        if parts[0] == 192 && parts[1] == 168 { return true }
+        if parts[0] == 169 && parts[1] == 254 { return true }
+        return false
+    }
+
+    public static func validateAndNormalizeGatewayUrl(_ raw: String, allowInsecureLanHttp: Bool) -> (url: String?, error: String?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let comps = URLComponents(string: trimmed),
+              let schemeRaw = comps.scheme?.lowercased(),
+              let host = comps.host?.lowercased(), !host.isEmpty else {
+            return (nil, "无效网关地址")
+        }
+        if comps.user != nil || comps.password != nil || comps.query != nil || comps.fragment != nil {
+            return (nil, "网关地址不能包含凭据、查询参数或锚点")
+        }
+        if !comps.path.isEmpty && comps.path != "/" {
+            return (nil, "网关地址不能包含子路径")
+        }
+        let httpScheme: String
+        switch schemeRaw {
+        case "https":
+            httpScheme = "https"
+        case "http":
+            if !isLoopbackHost(host) && !(allowInsecureLanHttp && isPrivateLanHost(host)) {
+                return (nil, "已禁用非回环明文 HTTP；请使用 HTTPS，或在开发测试时显式允许局域网 HTTP")
+            }
+            httpScheme = "http"
+        default:
+            return (nil, "仅支持 HTTPS 网关地址")
+        }
+        let hostFmt = host.contains(":") ? "[\(host)]" : host
+        if let port = comps.port {
+            let isDefault = (httpScheme == "https" && port == 443) || (httpScheme == "http" && port == 80)
+            return (isDefault ? "\(httpScheme)://\(hostFmt)" : "\(httpScheme)://\(hostFmt):\(port)", nil)
+        }
+        return ("\(httpScheme)://\(hostFmt)", nil)
+    }
+
+    public static func validateRequestTransport(_ fullUrl: String, allowInsecureLanHttp: Bool) -> (origin: String?, error: String?) {
+        let trimmed = fullUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let comps = URLComponents(string: trimmed),
+              let schemeRaw = comps.scheme?.lowercased(),
+              let host = comps.host?.lowercased(), !host.isEmpty else {
+            return (nil, "无效网关请求地址")
+        }
+        if comps.user != nil || comps.password != nil || comps.fragment != nil {
+            return (nil, "请求地址不能包含凭据或锚点")
+        }
+        let normScheme: String
+        switch schemeRaw {
+        case "https", "wss":
+            normScheme = "https"
+        case "http", "ws":
+            if !isLoopbackHost(host) && !(allowInsecureLanHttp && isPrivateLanHost(host)) {
+                return (nil, "已禁用非回环明文 HTTP；请使用 HTTPS，或在开发测试时显式允许局域网 HTTP")
+            }
+            normScheme = "http"
+        default:
+            return (nil, "仅支持 HTTPS / WSS 传输协议")
+        }
+        let hostFmt = host.contains(":") ? "[\(host)]" : host
+        if let port = comps.port {
+            let isDefault = (normScheme == "https" && port == 443) || (normScheme == "http" && port == 80)
+            return (isDefault ? "\(normScheme)://\(hostFmt)" : "\(normScheme)://\(hostFmt):\(port)", nil)
+        }
+        return ("\(normScheme)://\(hostFmt)", nil)
+    }
+
+    public static func origin(of rawUrl: String) -> String? {
+        guard let comps = URLComponents(string: rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host?.lowercased(), !host.isEmpty else {
+            return nil
+        }
+        let normScheme = scheme == "wss" ? "https" : (scheme == "ws" ? "http" : scheme)
+        let hostFmt = host.contains(":") ? "[\(host)]" : host
+        if let port = comps.port {
+            let isDefault = (normScheme == "https" && port == 443) || (normScheme == "http" && port == 80)
+            return isDefault ? "\(normScheme)://\(hostFmt)" : "\(normScheme)://\(hostFmt):\(port)"
+        }
+        return "\(normScheme)://\(hostFmt)"
+    }
 
     public func getBaseUrl() -> String {
         lock.withLock { currentBaseUrl }
@@ -33,10 +133,11 @@ public final class EndpointManager: @unchecked Sendable {
         return "wss://\(clean)/v1/stream\(query)"
     }
 
-    private func probeSingle(id: String, label: String, rawBaseUrl: String, timeoutSec: TimeInterval) async -> PathProbeResult {
-        let baseUrl = rawBaseUrl.hasSuffix("/") ? String(rawBaseUrl.dropLast()) : rawBaseUrl
-        guard let url = URL(string: "\(baseUrl)/v1/healthz") else {
-            return PathProbeResult(id: id, label: label, baseUrl: baseUrl, ok: false, latencyMs: 0)
+    private func probeSingle(id: String, label: String, rawBaseUrl: String, timeoutSec: TimeInterval, allowInsecureLanHttp: Bool) async -> PathProbeResult {
+        let validation = Self.validateAndNormalizeGatewayUrl(rawBaseUrl, allowInsecureLanHttp: allowInsecureLanHttp)
+        guard let baseUrl = validation.url, let url = URL(string: "\(baseUrl)/v1/healthz") else {
+            let cleanFallback = rawBaseUrl.hasSuffix("/") ? String(rawBaseUrl.dropLast()) : rawBaseUrl
+            return PathProbeResult(id: id, label: label, baseUrl: cleanFallback, ok: false, latencyMs: 0)
         }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSec)
         req.httpMethod = "GET"
@@ -44,7 +145,7 @@ public final class EndpointManager: @unchecked Sendable {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = timeoutSec
         cfg.timeoutIntervalForResource = timeoutSec
-        let session = URLSession(configuration: cfg)
+        let session = URLSession(configuration: cfg, delegate: redirectBlocker, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 
         let start = Date()
@@ -59,7 +160,7 @@ public final class EndpointManager: @unchecked Sendable {
         }
     }
 
-    public func selectBestEndpoint(customBaseUrl: String) async -> [PathProbeResult] {
+    public func selectBestEndpoint(customBaseUrl: String, allowInsecureLanHttp: Bool = false) async -> [PathProbeResult] {
         var targets: [(Int, String, String, String, TimeInterval)] = []
         let trimmed = customBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
@@ -72,7 +173,7 @@ public final class EndpointManager: @unchecked Sendable {
         let ordered = await withTaskGroup(of: (Int, PathProbeResult).self) { group in
             for item in targets {
                 group.addTask {
-                    let res = await self.probeSingle(id: item.1, label: item.2, rawBaseUrl: item.3, timeoutSec: item.4)
+                    let res = await self.probeSingle(id: item.1, label: item.2, rawBaseUrl: item.3, timeoutSec: item.4, allowInsecureLanHttp: allowInsecureLanHttp)
                     return (item.0, res)
                 }
             }
@@ -84,14 +185,17 @@ public final class EndpointManager: @unchecked Sendable {
         }
 
         let chosen = ordered.first(where: \.ok)
+        let validatedCustom = !trimmed.isEmpty
+            ? Self.validateAndNormalizeGatewayUrl(trimmed, allowInsecureLanHttp: allowInsecureLanHttp).url
+            : nil
         lock.withLock {
             if let chosen {
                 currentBaseUrl = chosen.baseUrl
                 currentLabel = chosen.label
                 currentLatencyMs = chosen.latencyMs
             } else {
-                if !trimmed.isEmpty {
-                    currentBaseUrl = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+                if let validatedCustom {
+                    currentBaseUrl = validatedCustom
                 }
                 currentLabel = "离线"
                 currentLatencyMs = 0

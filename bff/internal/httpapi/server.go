@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
@@ -146,6 +147,14 @@ func (s *Server) adminCSRFMiddleware(next http.Handler) http.Handler {
 			writeErr(w, http.StatusForbidden, "host_forbidden", "non-loopback admin host rejected")
 			return
 		}
+		if adminTok := s.cfg.ResolveAdminToken(); adminTok != "" && (strings.HasPrefix(r.URL.Path, "/admin/v1/") || strings.HasPrefix(r.URL.Path, "/internal/v1/")) {
+			authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+			const prefix = "Bearer "
+			if !strings.HasPrefix(authHdr, prefix) || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(authHdr[len(prefix):])), []byte(adminTok)) != 1 {
+				writeErr(w, http.StatusUnauthorized, "admin_unauthorized", "admin bearer token required")
+				return
+			}
+		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 			sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
 			if sfs != "" && sfs != "same-origin" && sfs != "none" {
@@ -173,6 +182,10 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		if r.URL.Path != "/v1/stream" {
+			rc := http.NewResponseController(w)
+			_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -206,12 +219,17 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_session_pub", "无效会话公钥")
 		return
 	}
-	if _, err := auth.ParseP256PublicKey(body.ActionPub); err != nil {
+	actPub, err := auth.ParseP256PublicKey(body.ActionPub)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_action_pub", "无效确认公钥")
 		return
 	}
 
 	jkt := auth.JWKThumbprint(sessPub)
+	if auth.JWKThumbprint(actPub) == jkt {
+		writeErr(w, http.StatusBadRequest, "action_key_must_differ", "高危确认公钥不能与会话公钥相同")
+		return
+	}
 	proof := strings.TrimSpace(r.Header.Get("DPoP"))
 	if proof == "" {
 		writeErr(w, http.StatusUnauthorized, "missing_dpop", "配对必须携带 DPoP 设备密钥证明")
@@ -516,7 +534,7 @@ func (s *Server) handleListAutomations(w http.ResponseWriter, _ *http.Request, _
 	})
 }
 
-func (s *Server) handleCreateAutomation(w http.ResponseWriter, r *http.Request, _ store.Device) {
+func (s *Server) handleCreateAutomation(w http.ResponseWriter, r *http.Request, dev store.Device) {
 	if s.auto == nil {
 		writeErr(w, http.StatusServiceUnavailable, "automation_unavailable", "自动化引擎未启用")
 		return
@@ -525,7 +543,7 @@ func (s *Server) handleCreateAutomation(w http.ResponseWriter, r *http.Request, 
 	if !s.decodeJSON(w, r, &req) {
 		return
 	}
-	saved, err := s.auto.ValidateAndSave(req, true)
+	saved, err := s.auto.ValidateAndSave(dev.ID, req, true)
 	if err != nil {
 		s.writeCmdErr(w, err)
 		return
@@ -533,7 +551,7 @@ func (s *Server) handleCreateAutomation(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, http.StatusOK, map[string]any{"rule": saved})
 }
 
-func (s *Server) handleUpdateAutomation(w http.ResponseWriter, r *http.Request, _ store.Device) {
+func (s *Server) handleUpdateAutomation(w http.ResponseWriter, r *http.Request, dev store.Device) {
 	if s.auto == nil {
 		writeErr(w, http.StatusServiceUnavailable, "automation_unavailable", "自动化引擎未启用")
 		return
@@ -543,7 +561,7 @@ func (s *Server) handleUpdateAutomation(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	req.ID = r.PathValue("id")
-	saved, err := s.auto.ValidateAndSave(req, false)
+	saved, err := s.auto.ValidateAndSave(dev.ID, req, false)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "not_found", "规则不存在")
@@ -571,7 +589,7 @@ func (s *Server) handleDeleteAutomation(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleToggleAutomation(w http.ResponseWriter, r *http.Request, _ store.Device) {
+func (s *Server) handleToggleAutomation(w http.ResponseWriter, r *http.Request, dev store.Device) {
 	if s.auto == nil {
 		writeErr(w, http.StatusServiceUnavailable, "automation_unavailable", "自动化引擎未启用")
 		return
@@ -582,7 +600,7 @@ func (s *Server) handleToggleAutomation(w http.ResponseWriter, r *http.Request, 
 	if !s.decodeJSON(w, r, &body) {
 		return
 	}
-	updated, err := s.auto.ToggleRule(r.PathValue("id"), body.Enabled)
+	updated, err := s.auto.ToggleRule(dev.ID, r.PathValue("id"), body.Enabled)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "not_found", "规则不存在")
@@ -642,12 +660,25 @@ func (s *Server) handleActionKeyChallenge(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, "missing_fields", "缺少新的硬件确认公钥")
 		return
 	}
+	newPub, err := auth.ParseP256PublicKey(body.NewActionPub)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_action_pub", "无效确认公钥")
+		return
+	}
+	if auth.JWKThumbprint(newPub) == dev.SessionJKT {
+		writeErr(w, http.StatusBadRequest, "action_key_must_differ", "高危确认公钥不能与会话公钥相同")
+		return
+	}
 	newPubHash, err := auth.PublicKeyHash(body.NewActionPub)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_action_pub", "无效确认公钥")
 		return
 	}
 	ch, err := s.store.CreateActionKeyChallenge(dev.ID, strings.TrimSpace(body.NewActionPub), newPubHash, dev.ActionKeyVersion, s.nowFn())
+	if errors.Is(err, store.ErrTooManyChallenges) {
+		writeErr(w, http.StatusTooManyRequests, "rate_limited", "待处理换键挑战过多，请稍后再试")
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "store_error", "生成换键挑战失败")
 		return
@@ -683,6 +714,10 @@ func (s *Server) handleRotateActionKey(w http.ResponseWriter, r *http.Request, d
 	newPub, err := auth.ParseP256PublicKey(body.NewActionPub)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_action_pub", "无效确认公钥")
+		return
+	}
+	if auth.JWKThumbprint(newPub) == dev.SessionJKT {
+		writeErr(w, http.StatusBadRequest, "action_key_must_differ", "高危确认公钥不能与会话公钥相同")
 		return
 	}
 	updated, err := s.store.RotateActionKey(dev.ID, body.ChallengeID, strings.TrimSpace(body.NewActionPub), body.ActionKeyPolicy, s.nowFn(), func(curDev store.Device, ch store.ActionKeyChallengeRecord) error {
@@ -1005,6 +1040,17 @@ func (s *Server) buildCatalog() map[string]any {
 				intersected = append(intersected, baseCap)
 			}
 			vehCaps = intersected
+		} else if s.cfg.DirectVehicle.Enabled {
+			intersected := make([]commands.VehicleActionCapability, 0, len(vehCaps))
+			for _, baseCap := range vehCaps {
+				if baseCap.WriteVerified {
+					baseCap.WriteVerified = false
+					baseCap.Level = "L4"
+					baseCap.Reason = "provider_manifest_unavailable"
+				}
+				intersected = append(intersected, baseCap)
+			}
+			vehCaps = intersected
 		}
 	}
 	return map[string]any{
@@ -1036,7 +1082,9 @@ func (s *Server) candidateURIs(r *http.Request) []string {
 	for _, base := range s.cfg.Server.PublicBaseURLs {
 		cands = append(cands, strings.TrimRight(base, "/")+path)
 	}
-	if !s.isTrustedProxy(r) && r.Host != "" {
+	remoteIP := net.ParseIP(remoteHost(r.RemoteAddr))
+	allowHostFallback := len(s.cfg.Server.PublicBaseURLs) == 0 || (remoteIP != nil && remoteIP.IsLoopback())
+	if allowHostFallback && !s.isTrustedProxy(r) && r.Host != "" {
 		scheme := "http"
 		if r.TLS != nil {
 			scheme = "https"
@@ -1047,9 +1095,24 @@ func (s *Server) candidateURIs(r *http.Request) []string {
 }
 
 func (s *Server) isTrustedProxy(r *http.Request) bool {
-	ip := remoteHost(r.RemoteAddr)
+	ipStr := remoteHost(r.RemoteAddr)
+	ip := net.ParseIP(ipStr)
 	for _, allowed := range s.cfg.Server.TrustedProxyIPs {
-		if ip == allowed {
+		entry := strings.TrimSpace(allowed)
+		if entry == "" {
+			continue
+		}
+		if ip != nil {
+			if _, cidr, err := net.ParseCIDR(entry); err == nil {
+				if cidr.Contains(ip) {
+					return true
+				}
+				continue
+			}
+			if parsed := net.ParseIP(entry); parsed != nil && parsed.Equal(ip) {
+				return true
+			}
+		} else if ipStr == entry {
 			return true
 		}
 	}

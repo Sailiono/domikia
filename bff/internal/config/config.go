@@ -37,6 +37,7 @@ type DirectChargerConfig struct {
 type ServerConfig struct {
 	AppListen       string   `yaml:"app_listen"`
 	AdminListen     string   `yaml:"admin_listen"`
+	AdminTokenEnv   string   `yaml:"admin_token_env"`
 	PublicBaseURLs  []string `yaml:"public_base_urls"`
 	TrustedProxyIPs []string `yaml:"trusted_proxy_ips"`
 	AllowedOrigins  []string `yaml:"allowed_origins"`
@@ -224,6 +225,32 @@ func (c *Config) NormalizeAndValidate() error {
 	if c.Server.MinClientVer == "" {
 		c.Server.MinClientVer = "1.0.0"
 	}
+	if c.Server.AdminTokenEnv == "" {
+		c.Server.AdminTokenEnv = "DOMIKIA_ADMIN_TOKEN"
+	}
+	for _, rawProxy := range c.Server.TrustedProxyIPs {
+		p := strings.TrimSpace(rawProxy)
+		if p == "" {
+			continue
+		}
+		if net.ParseIP(p) != nil {
+			continue
+		}
+		if _, _, err := net.ParseCIDR(p); err != nil {
+			return fmt.Errorf("invalid trusted_proxy_ips entry %q: must be IP or CIDR", rawProxy)
+		}
+	}
+	for _, room := range c.Rooms {
+		for _, card := range room.Cards {
+			for _, rule := range card.Rules {
+				switch rule.Then.EscalateTo {
+				case "", "L0", "L1", "L2", "L3", "L4":
+				default:
+					return fmt.Errorf("room %q card %q rule has invalid escalate_to %q", room.ID, card.ID, rule.Then.EscalateTo)
+				}
+			}
+		}
+	}
 	if c.Resources.Vehicle.ID == "" {
 		c.Resources.Vehicle.ID = "vehicle.primary"
 	}
@@ -234,7 +261,7 @@ func (c *Config) NormalizeAndValidate() error {
 		c.Resources.Meters.HomeFastChargePrice = 1.20
 	}
 	if c.Resources.Meters.HomeValleyPrice <= 0 {
-		c.Resources.Meters.HomeValleyPrice = 0.3353
+		c.Resources.Meters.HomeValleyPrice = 0.30
 	}
 	if c.HomeAssistant.TokenEnv == "" {
 		c.HomeAssistant.TokenEnv = "DOMIKIA_HA_TOKEN"
@@ -274,6 +301,15 @@ func (c Config) ResolveHAToken() string {
 		}
 	}
 	return ""
+}
+
+// ResolveAdminToken reads the optional local Admin bearer token from the configured environment variable.
+func (c Config) ResolveAdminToken() string {
+	envName := strings.TrimSpace(c.Server.AdminTokenEnv)
+	if envName == "" {
+		envName = "DOMIKIA_ADMIN_TOKEN"
+	}
+	return strings.TrimSpace(os.Getenv(envName))
 }
 
 // AllowlistedEntities returns the deduplicated slice of HA entity IDs required by configured modules.

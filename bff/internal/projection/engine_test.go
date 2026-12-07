@@ -52,7 +52,7 @@ func testConfig() config.Config {
 				ChargerLastedDate:   "sensor.grid_chg_date",
 				ChargerMonthlyList:  "sensor.grid_chg_list",
 				HomeFastChargePrice: 1.20,
-				HomeValleyPrice:     0.3353,
+				HomeValleyPrice:     0.30,
 			},
 			Entertainment: config.EntertainmentMapping{
 				PCOnline:       "binary_sensor.pc_online",
@@ -61,7 +61,7 @@ func testConfig() config.Config {
 				Light:          "light.ent_main",
 				LightingStatus: "sensor.ent_status",
 				ModeSwitches:   map[string]string{"auto": "switch.ent_auto", "movie": "switch.ent_movie"},
-				TVPlayer:       "media_player.lg_tv",
+				TVPlayer:       "media_player.tv",
 				ATVRemote:      "remote.atv",
 				ATVPlayer:      "media_player.atv",
 				ATVFocus:       "binary_sensor.atv_focus",

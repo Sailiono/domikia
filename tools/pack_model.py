@@ -119,11 +119,16 @@ def main():
     ap.add_argument("--name", required=True, help="Display name")
     ap.add_argument("--version", default="1.0.0")
     ap.add_argument("--category", default="mobility", choices=["mobility", "space", "energy", "generic"])
-    ap.add_argument("--author", default="Domikia Community")
-    ap.add_argument("--license", default="CC0-1.0")
+    ap.add_argument("--author", required=True, help="Explicit model author / attribution")
+    ap.add_argument("--license", required=True, help="Explicit SPDX or asset license identifier (e.g. CC0-1.0, CC-BY-4.0)")
     ap.add_argument("--blender", default="", help="Optional Blender binary path for .glb -> .usdz conversion")
     ap.add_argument("--out", required=True, help="Output .zip pack path")
     args = ap.parse_args()
+
+    author = args.author.strip()
+    asset_license = args.license.strip()
+    if not author or not asset_license:
+        raise SystemExit("Error: --author and --license must be non-empty.")
 
     glb_path = Path(args.glb).resolve()
     if not glb_path.exists():
@@ -158,8 +163,8 @@ def main():
             "name": args.name,
             "version": args.version,
             "category": args.category,
-            "author": args.author,
-            "license": args.license,
+            "author": author,
+            "license": asset_license,
             "formats": formats,
             "camera": {
                 "heroYawDeg": 38.0,

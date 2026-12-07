@@ -61,6 +61,26 @@ export function sha256Bytes(data: Uint8Array): Uint8Array {
   return digest.data;
 }
 
+export function sha256Hex(data: Uint8Array): string {
+  const digest = sha256Bytes(data);
+  let hex = '';
+  for (let i = 0; i < digest.length; i++) {
+    hex += digest[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+export async function deleteDeviceKeys(): Promise<void> {
+  const aliases: Array<string> = [SESSION_KEY_ALIAS, ACTION_KEY_ALIAS, BIO_ACTION_KEY_ALIAS];
+  const emptyOpts: huks.HuksOptions = { properties: [] };
+  for (let i = 0; i < aliases.length; i++) {
+    try {
+      await huks.deleteKeyItem(aliases[i], emptyOpts);
+    } catch (_e) {
+    }
+  }
+}
+
 export function randomBase64Url(numBytes: number): string {
   const rng = cryptoFramework.createRandom();
   const blob = rng.generateRandomSync(numBytes);
@@ -277,53 +297,38 @@ function appendPlanUnique(plans: Array<BiometricAuthPlan>, candidate: BiometricA
 }
 
 function resolveBiometricCandidates(): Array<BiometricAuthPlan> {
-  const atl3Types = probeAvailableTypes(userAuth.AuthTrustLevel.ATL3, [
-    userAuth.UserAuthType.FINGERPRINT,
-    userAuth.UserAuthType.FACE
-  ]);
-  const atl2Types = probeAvailableTypes(userAuth.AuthTrustLevel.ATL2, [
+  const atl4Types = probeAvailableTypes(userAuth.AuthTrustLevel.ATL4, [
     userAuth.UserAuthType.FACE,
     userAuth.UserAuthType.FINGERPRINT
   ]);
-  const atl1Types = probeAvailableTypes(userAuth.AuthTrustLevel.ATL1, [
+  const atl3Types = probeAvailableTypes(userAuth.AuthTrustLevel.ATL3, [
     userAuth.UserAuthType.FINGERPRINT,
     userAuth.UserAuthType.FACE
   ]);
 
   const plans: Array<BiometricAuthPlan> = [];
+  if (atl4Types.length === 2) {
+    appendPlanUnique(plans, new BiometricAuthPlan([
+      userAuth.UserAuthType.FACE,
+      userAuth.UserAuthType.FINGERPRINT
+    ], userAuth.AuthTrustLevel.ATL4));
+    appendPlanUnique(plans, new BiometricAuthPlan([userAuth.UserAuthType.FINGERPRINT], userAuth.AuthTrustLevel.ATL4, '请使用指纹完成硬件密钥确认'));
+    appendPlanUnique(plans, new BiometricAuthPlan([userAuth.UserAuthType.FACE], userAuth.AuthTrustLevel.ATL4, '请使用人脸完成硬件密钥确认'));
+  } else if (atl4Types.length === 1) {
+    const onlyFp4 = atl4Types[0] === userAuth.UserAuthType.FINGERPRINT;
+    appendPlanUnique(plans, new BiometricAuthPlan(atl4Types, userAuth.AuthTrustLevel.ATL4, onlyFp4 ? '请使用指纹完成硬件密钥确认' : '请使用人脸完成硬件密钥确认'));
+  }
+
   if (atl3Types.length === 2) {
-    if (isAuthAvailable(userAuth.UserAuthType.PIN, userAuth.AuthTrustLevel.ATL3)) {
-      appendPlanUnique(plans, new BiometricAuthPlan([
-        userAuth.UserAuthType.FACE,
-        userAuth.UserAuthType.FINGERPRINT,
-        userAuth.UserAuthType.PIN
-      ], userAuth.AuthTrustLevel.ATL3));
-    }
+    appendPlanUnique(plans, new BiometricAuthPlan([
+      userAuth.UserAuthType.FACE,
+      userAuth.UserAuthType.FINGERPRINT
+    ], userAuth.AuthTrustLevel.ATL3));
     appendPlanUnique(plans, new BiometricAuthPlan([userAuth.UserAuthType.FINGERPRINT], userAuth.AuthTrustLevel.ATL3, '请使用指纹完成硬件密钥确认'));
     appendPlanUnique(plans, new BiometricAuthPlan([userAuth.UserAuthType.FACE], userAuth.AuthTrustLevel.ATL3, '请使用人脸完成硬件密钥确认'));
-  } else if (atl2Types.length === 2) {
-    if (isAuthAvailable(userAuth.UserAuthType.PIN, userAuth.AuthTrustLevel.ATL2)) {
-      appendPlanUnique(plans, new BiometricAuthPlan([
-        userAuth.UserAuthType.FACE,
-        userAuth.UserAuthType.FINGERPRINT,
-        userAuth.UserAuthType.PIN
-      ], userAuth.AuthTrustLevel.ATL2));
-    }
-    if (atl3Types.length === 1) {
-      const onlyFp = atl3Types[0] === userAuth.UserAuthType.FINGERPRINT;
-      appendPlanUnique(plans, new BiometricAuthPlan(atl3Types, userAuth.AuthTrustLevel.ATL3, onlyFp ? '请使用指纹完成硬件密钥确认' : ''));
-    }
-    appendPlanUnique(plans, new BiometricAuthPlan([userAuth.UserAuthType.FINGERPRINT], userAuth.AuthTrustLevel.ATL2, '请使用指纹完成硬件密钥确认'));
-    appendPlanUnique(plans, new BiometricAuthPlan([userAuth.UserAuthType.FACE], userAuth.AuthTrustLevel.ATL2, '请使用人脸完成硬件密钥确认'));
   } else if (atl3Types.length === 1) {
-    appendPlanUnique(plans, new BiometricAuthPlan(atl3Types, userAuth.AuthTrustLevel.ATL3));
-    if (atl2Types.length === 1) {
-      appendPlanUnique(plans, new BiometricAuthPlan(atl2Types, userAuth.AuthTrustLevel.ATL2));
-    }
-  } else if (atl2Types.length === 1) {
-    appendPlanUnique(plans, new BiometricAuthPlan(atl2Types, userAuth.AuthTrustLevel.ATL2));
-  } else if (atl1Types.length > 0) {
-    appendPlanUnique(plans, new BiometricAuthPlan([atl1Types[0]], userAuth.AuthTrustLevel.ATL1));
+    const onlyFp3 = atl3Types[0] === userAuth.UserAuthType.FINGERPRINT;
+    appendPlanUnique(plans, new BiometricAuthPlan(atl3Types, userAuth.AuthTrustLevel.ATL3, onlyFp3 ? '请使用指纹完成硬件密钥确认' : '请使用人脸完成硬件密钥确认'));
   }
   return plans;
 }

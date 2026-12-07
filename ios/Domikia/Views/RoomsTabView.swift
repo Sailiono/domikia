@@ -279,7 +279,7 @@ struct RoomsTabView: View {
     private var remoteCard: some View {
         VStack(spacing: 12) {
             HStack(spacing: 6) {
-                Text("电视 & ATV")
+                Text("电视 & 媒体盒")
                     .font(.system(size: 15, weight: .bold))
                     .foregroundStyle(palette.inkPrimary)
 

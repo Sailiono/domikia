@@ -17,6 +17,7 @@ import (
 	"github.com/Sailiono/domikia/bff/internal/config"
 	"github.com/Sailiono/domikia/bff/internal/ha"
 	"github.com/Sailiono/domikia/bff/internal/projection"
+	"github.com/Sailiono/domikia/bff/internal/provider"
 	"github.com/Sailiono/domikia/bff/internal/store"
 )
 
@@ -69,16 +70,16 @@ type VehicleActionCapability struct {
 }
 
 var vehicleCapabilitiesTable = []VehicleActionCapability{
-	{ActionID: "refresh", WriteVerified: true, TelemetryAvailable: true, Level: "L1", Confirm: "none", Reason: "verified"},
-	{ActionID: "ac_on", WriteVerified: true, TelemetryAvailable: true, Level: "L2", Confirm: "slide", Reason: "verified"},
-	{ActionID: "ac_off", WriteVerified: true, TelemetryAvailable: true, Level: "L2", Confirm: "slide", Reason: "verified"},
-	{ActionID: "ac_rapid_cool", WriteVerified: true, TelemetryAvailable: true, Level: "L2", Confirm: "slide", Reason: "verified"},
-	{ActionID: "ac_rapid_heat", WriteVerified: true, TelemetryAvailable: true, Level: "L2", Confirm: "slide", Reason: "verified"},
-	{ActionID: "defrost_set", WriteVerified: true, TelemetryAvailable: true, Level: "L2", Confirm: "slide", Reason: "verified"},
-	{ActionID: "prepare_on", WriteVerified: true, TelemetryAvailable: true, Level: "L2", Confirm: "longPress", Reason: "verified"},
-	{ActionID: "prepare_off", WriteVerified: true, TelemetryAvailable: true, Level: "L2", Confirm: "longPress", Reason: "verified"},
-	{ActionID: "sentry_on", WriteVerified: true, TelemetryAvailable: true, Level: "L2", Confirm: "slide", Reason: "verified"},
-	{ActionID: "sentry_off", WriteVerified: true, TelemetryAvailable: true, Level: "L3", Confirm: "page", Reason: "verified"},
+	{ActionID: "refresh", WriteVerified: true, TelemetryAvailable: true, Level: "L1", Confirm: "none", Reason: "standard"},
+	{ActionID: "ac_on", WriteVerified: true, TelemetryAvailable: true, Level: "L2", Confirm: "slide", Reason: "standard"},
+	{ActionID: "ac_off", WriteVerified: true, TelemetryAvailable: true, Level: "L2", Confirm: "slide", Reason: "standard"},
+	{ActionID: "ac_rapid_cool", WriteVerified: true, TelemetryAvailable: true, Level: "L2", Confirm: "slide", Reason: "standard"},
+	{ActionID: "ac_rapid_heat", WriteVerified: true, TelemetryAvailable: true, Level: "L2", Confirm: "slide", Reason: "standard"},
+	{ActionID: "defrost_set", WriteVerified: true, TelemetryAvailable: true, Level: "L2", Confirm: "slide", Reason: "standard"},
+	{ActionID: "prepare_on", WriteVerified: true, TelemetryAvailable: true, Level: "L2", Confirm: "longPress", Reason: "standard"},
+	{ActionID: "prepare_off", WriteVerified: true, TelemetryAvailable: true, Level: "L2", Confirm: "longPress", Reason: "standard"},
+	{ActionID: "sentry_on", WriteVerified: true, TelemetryAvailable: true, Level: "L2", Confirm: "slide", Reason: "standard"},
+	{ActionID: "sentry_off", WriteVerified: true, TelemetryAvailable: true, Level: "L3", Confirm: "page", Reason: "standard"},
 	{ActionID: "seat_vent", WriteVerified: false, TelemetryAvailable: true, Level: "L2", Confirm: "none", Reason: "control_unverified"},
 	{ActionID: "seat_heat", WriteVerified: false, TelemetryAvailable: true, Level: "L2", Confirm: "none", Reason: "control_unverified"},
 	{ActionID: "steering_heat", WriteVerified: false, TelemetryAvailable: true, Level: "L2", Confirm: "none", Reason: "control_unverified"},
@@ -119,6 +120,8 @@ type haCall struct {
 	data    map[string]any
 }
 
+type ProviderPolicyFunc func(actionID string) (provider.Capability, bool)
+
 // Executor validates action safety levels, preconditions, idempotency, challenges, and rate limits.
 type Executor struct {
 	cfg            config.Config
@@ -128,6 +131,7 @@ type Executor struct {
 	vehicleCmd     DirectCommander
 	chargerCmd     DirectCommander
 	vehicleLevelFn func(actionID string) string
+	providerPols   map[string]ProviderPolicyFunc
 	nowFn          func() int64
 
 	resLocksMu sync.Mutex
@@ -139,13 +143,14 @@ type Executor struct {
 
 func NewExecutor(cfg config.Config, st *store.Store, eng *projection.Engine, up ha.Upstream) *Executor {
 	return &Executor{
-		cfg:      cfg,
-		store:    st,
-		engine:   eng,
-		upstream: up,
-		nowFn:    func() int64 { return time.Now().Unix() },
-		resLocks: make(map[string]*sync.Mutex),
-		rates:    make(map[string][]int64),
+		cfg:          cfg,
+		store:        st,
+		engine:       eng,
+		upstream:     up,
+		providerPols: make(map[string]ProviderPolicyFunc),
+		nowFn:        func() int64 { return time.Now().Unix() },
+		resLocks:     make(map[string]*sync.Mutex),
+		rates:        make(map[string][]int64),
 	}
 }
 
@@ -158,6 +163,31 @@ func (e *Executor) SetDirectProviders(vehicle, charger DirectCommander) {
 // SetVehicleLevelOverride lets an external vehicle provider enforce stricter (never weaker) security levels.
 func (e *Executor) SetVehicleLevelOverride(fn func(actionID string) string) {
 	e.vehicleLevelFn = fn
+}
+
+// SetProviderPolicy registers an external Provider Protocol v1 capability resolver for a resource.
+func (e *Executor) SetProviderPolicy(resourceID string, fn ProviderPolicyFunc) {
+	if fn == nil {
+		delete(e.providerPols, resourceID)
+		return
+	}
+	e.providerPols[resourceID] = fn
+}
+
+func (e *Executor) isKnownResource(resourceID string) bool {
+	if resourceID == e.cfg.Resources.Vehicle.ID || resourceID == e.cfg.Resources.Charger.ID || resourceID == "room.entertainment" {
+		return true
+	}
+	if !strings.HasPrefix(resourceID, "room.") {
+		return false
+	}
+	roomID := strings.TrimPrefix(resourceID, "room.")
+	for i := range e.cfg.Rooms {
+		if e.cfg.Rooms[i].ID == roomID {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Executor) hasUpstreamFor(resourceID string) bool {
@@ -195,14 +225,119 @@ func (e *Executor) resourceLock(resourceID string) *sync.Mutex {
 func EscalateLevel(base, ruleLevel string) string {
 	rank := map[string]int{"L0": 0, "L1": 1, "L2": 2, "L3": 3, "L4": 4}
 	rb, okB := rank[base]
-	rr, okR := rank[ruleLevel]
 	if !okB {
 		return "L4"
 	}
-	if !okR || rr <= rb {
+	if ruleLevel == "" {
+		return base
+	}
+	rr, okR := rank[ruleLevel]
+	if !okR {
+		return "L4"
+	}
+	if rr <= rb {
 		return base
 	}
 	return ruleLevel
+}
+
+func validateParamsAgainstSchema(params map[string]any, schema map[string]any) error {
+	if len(schema) == 0 {
+		return nil
+	}
+	if reqRaw, ok := schema["required"].([]any); ok {
+		for _, item := range reqRaw {
+			if field, ok := item.(string); ok {
+				if _, exists := params[field]; !exists {
+					return ErrInvalidParams
+				}
+			}
+		}
+	}
+	props, hasProps := schema["properties"].(map[string]any)
+	if addl, hasAddl := schema["additionalProperties"].(bool); hasAddl && !addl && hasProps {
+		for k := range params {
+			if _, allowed := props[k]; !allowed {
+				return ErrInvalidParams
+			}
+		}
+	}
+	if !hasProps {
+		return nil
+	}
+	for k, v := range params {
+		rawRule, exists := props[k]
+		if !exists {
+			continue
+		}
+		rule, ok := rawRule.(map[string]any)
+		if !ok {
+			continue
+		}
+		if err := validateSchemaValue(v, rule); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateSchemaValue(v any, rule map[string]any) error {
+	if typ, ok := rule["type"].(string); ok {
+		switch typ {
+		case "boolean":
+			if _, isBool := v.(bool); !isBool {
+				return ErrInvalidParams
+			}
+		case "string":
+			if _, isStr := v.(string); !isStr {
+				return ErrInvalidParams
+			}
+		case "number", "integer":
+			f, okNum := toFiniteFloat(v)
+			if !okNum {
+				return ErrInvalidParams
+			}
+			if typ == "integer" && f != math.Trunc(f) {
+				return ErrInvalidParams
+			}
+			if minVal, okMin := toFiniteFloat(rule["minimum"]); okMin && f < minVal {
+				return ErrInvalidParams
+			}
+			if maxVal, okMax := toFiniteFloat(rule["maximum"]); okMax && f > maxVal {
+				return ErrInvalidParams
+			}
+		}
+	}
+	if enumList, ok := rule["enum"].([]any); ok {
+		matched := false
+		for _, candidate := range enumList {
+			if fmt.Sprint(candidate) == fmt.Sprint(v) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return ErrInvalidParams
+		}
+	}
+	return nil
+}
+
+func (e *Executor) applyProviderPolicy(resourceID, actionID string, params map[string]any, spec *ActionSpec) error {
+	polFn, hasPol := e.providerPols[resourceID]
+	if !hasPol {
+		return nil
+	}
+	cap, ok := polFn(actionID)
+	if !ok {
+		spec.Level = "L4"
+		return nil
+	}
+	spec.Level = EscalateLevel(spec.Level, cap.Level)
+	if cap.RequiresPrecondition {
+		spec.Precondition = true
+	}
+	return validateParamsAgainstSchema(params, cap.ParamsSchema)
 }
 
 func (e *Executor) resolveAction(resourceID, actionID string, params map[string]any) (ActionSpec, haCall, error) {
@@ -211,13 +346,26 @@ func (e *Executor) resolveAction(resourceID, actionID string, params map[string]
 	}
 	switch resourceID {
 	case e.cfg.Resources.Charger.ID:
-		return e.resolveChargerAction(actionID, params)
+		spec, call, err := e.resolveChargerAction(actionID, params)
+		if err != nil {
+			return spec, call, err
+		}
+		if err := e.applyProviderPolicy(resourceID, actionID, params, &spec); err != nil {
+			return ActionSpec{}, haCall{}, err
+		}
+		return spec, call, nil
 	case e.cfg.Resources.Vehicle.ID:
 		spec, call, err := e.resolveVehicleAction(actionID, params)
-		if err == nil && e.vehicleLevelFn != nil {
+		if err != nil {
+			return spec, call, err
+		}
+		if e.vehicleLevelFn != nil {
 			spec.Level = EscalateLevel(spec.Level, e.vehicleLevelFn(actionID))
 		}
-		return spec, call, err
+		if err := e.applyProviderPolicy(resourceID, actionID, params, &spec); err != nil {
+			return ActionSpec{}, haCall{}, err
+		}
+		return spec, call, nil
 	case "room.entertainment":
 		return e.resolveEntertainmentAction(actionID, params)
 	default:
@@ -254,8 +402,8 @@ func (e *Executor) resolveChargerAction(actionID string, params map[string]any) 
 		snap, hasSnap := e.engine.Module(e.cfg.Resources.Charger.ID)
 		maxAllowed := 100.0
 		if hasSnap {
-			if m, ok := snap.Data["effectiveMaxSocPct"].(int); ok && m >= 50 && m <= 100 {
-				maxAllowed = float64(m)
+			if m, ok := toFiniteFloat(snap.Data["effectiveMaxSocPct"]); ok && m >= 50 && m <= 100 {
+				maxAllowed = m
 			}
 		}
 		if val > maxAllowed {
@@ -352,7 +500,7 @@ func (e *Executor) resolveVehicleAction(actionID string, params map[string]any) 
 		return ActionSpec{}, haCall{}, &ActionError{
 			HTTPStatus: http.StatusConflict,
 			Code:       "control_unverified",
-			Message:    "该舒适控制已同步实时状态，待实车接口验证后开放写入",
+			Message:    "该舒适控制当前仅支持状态同步，未开放写入",
 		}
 	default:
 		return ActionSpec{}, haCall{}, ErrUnknownAction
@@ -522,7 +670,7 @@ func (e *Executor) resolveGenericRoomAction(roomID, actionID string, params map[
 		return ActionSpec{}, haCall{}, ErrUnknownAction
 	}
 
-	// Apply monotonic upward-only security escalation from matching card rules.
+	// Apply monotonic upward-only security escalation from matching card rules (fail closed if state unknown/stale).
 	snap, ok := e.engine.Module("room." + room.ID)
 	curState := ""
 	if ok {
@@ -532,15 +680,24 @@ func (e *Executor) resolveGenericRoomAction(roomID, actionID string, params map[
 			}
 		}
 	}
+	stateUnknown := !ok || snap.Stale || curState == "" || curState == "unknown" || curState == "unavailable"
 	for _, rule := range card.Rules {
-		if rule.When.State != "" && rule.When.State != curState {
-			continue
-		}
-		if rule.Then.EscalateTo != "" {
-			baseLevel = EscalateLevel(baseLevel, rule.Then.EscalateTo)
+		if rule.When.State == "" || rule.When.State == curState || stateUnknown {
+			if rule.Then.EscalateTo != "" {
+				baseLevel = EscalateLevel(baseLevel, rule.Then.EscalateTo)
+			}
 		}
 	}
-	return ActionSpec{Level: baseLevel, ConfirmStyle: confirm, RateBucket: "room_" + roomID, RateLimit: 30, RateWindow: time.Minute}, call, nil
+	precond := false
+	if baseLevel == "L2" || baseLevel == "L3" {
+		precond = true
+		if baseLevel == "L3" {
+			confirm = "page"
+		} else if confirm == "none" {
+			confirm = "longPress"
+		}
+	}
+	return ActionSpec{Level: baseLevel, Precondition: precond, ConfirmStyle: confirm, RateBucket: "room_" + roomID, RateLimit: 30, RateWindow: time.Minute}, call, nil
 }
 
 func (e *Executor) checkRate(deviceID string, spec ActionSpec, now int64) bool {
@@ -581,23 +738,16 @@ func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expecte
 		if snap.ObservedAt <= 0 || now-snap.ObservedAt > 120 || snap.ObservedAt-now > 5 {
 			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_stale", Message: "车辆状态已过期，请刷新后再试"}
 		}
-		online, _ := snap.Data["online"].(bool)
-		gearVal, hasGear := toFiniteFloat(snap.Data["gear"])
-		gearKnown, _ := snap.Data["gearKnown"].(bool)
 		freshMeas := snap.MeasuredAt != nil && now-*snap.MeasuredAt <= 180 && *snap.MeasuredAt-now <= 15
-		if snap.MeasuredAt != nil && !freshMeas {
-			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_stale", Message: "车辆遥测测量时间戳已过期，请刷新后再试"}
-		}
-		if online && !freshMeas {
-			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_stale", Message: "在线车辆遥测帧缺失时间戳，请刷新后再试"}
-		}
-		if !online && !freshMeas && !(gearKnown && hasGear && gearVal == 15) {
-			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_stale", Message: "休眠车辆缺少近期驻车测量证据，请先唤醒刷新"}
+		if !freshMeas {
+			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_stale", Message: "车辆遥测测量时间戳缺失或已过期，请先刷新"}
 		}
 		moving, _ := snap.Data["moving"].(bool)
+		parkedKnown, _ := snap.Data["parkedKnown"].(bool)
+		parked, _ := snap.Data["parked"].(bool)
 		moveStatus, hasMove := toFiniteFloat(snap.Data["moveStatus"])
 		speedKmh, hasSpeed := toFiniteFloat(snap.Data["speedKmh"])
-		if moving || (hasMove && moveStatus == 1) || (hasSpeed && speedKmh > 0.1) {
+		if moving || (parkedKnown && !parked) || (hasMove && moveStatus != 0) || (hasSpeed && speedKmh > 0.1) {
 			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_moving", Message: "车辆处于行驶状态，已拦截远程控制"}
 		}
 		moveKnown, _ := snap.Data["moveStatusKnown"].(bool)
@@ -607,17 +757,25 @@ func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expecte
 		}
 	}
 	if resourceID == e.cfg.Resources.Charger.ID {
+		now := e.nowFn()
+		if snap.ObservedAt <= 0 || now-snap.ObservedAt > 120 || snap.ObservedAt-now > 5 {
+			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "充电桩状态已过期，请刷新后再试"}
+		}
+		if snap.MeasuredAt != nil && (now-*snap.MeasuredAt > 180 || *snap.MeasuredAt-now > 15) {
+			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "充电桩测量帧已过期，请刷新后再试"}
+		}
 		plugged, _ := snap.Data["plugged"].(bool)
+		pluggedKnown, _ := snap.Data["pluggedKnown"].(bool)
 		charging, _ := snap.Data["charging"].(bool)
+		chargingKnown, _ := snap.Data["chargingKnown"].(bool)
 		curCycle, _ := snap.Data["plugCycleId"].(string)
-		if actionID == "guest_allow" {
+		if actionID == "start" || actionID == "stop" || actionID == "guest_allow" || actionID == "guest_deny" {
 			if curCycle == "" || plugCycleID != curCycle {
-				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "plug_cycle_changed", Message: "当前无有效插枪周期，已拒绝访客放行"}
+				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "plug_cycle_changed", Message: "当前插枪会话无效或已变更，操作已拦截"}
 			}
-		} else if actionID == "start" || actionID == "stop" || actionID == "guest_deny" {
-			if curCycle != "" && plugCycleID != curCycle {
-				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "plug_cycle_changed", Message: "插枪会话已变更，操作已拦截"}
-			}
+		}
+		if (actionID == "start" || actionID == "stop") && (!pluggedKnown || !chargingKnown) {
+			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "charger_state_unknown", Message: "充电桩实时状态未知，已拒绝控制写入"}
 		}
 		if actionID == "start" && (!plugged || charging) {
 			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "invalid_charger_state", Message: "当前非已插枪待机状态，无法启动充电"}
@@ -659,11 +817,18 @@ func (e *Executor) CreateChallenge(dev store.Device, req ChallengeRequest) (stor
 		return store.ChallengeRecord{}, &ActionError{HTTPStatus: http.StatusForbidden, Code: "action_key_upgrade_required", Message: "高危操作需先升级为系统人脸/指纹硬件密钥"}
 	}
 	paramsHash, _ := canonicalParamsHash(req.Params)
-	return e.store.CreateChallenge(activeDev.ID, req.ResourceID, req.ActionID, paramsHash, req.ExpectedControlRev, req.PlugCycleID, req.IdempotencyKey, e.nowFn())
+	ch, err := e.store.CreateChallenge(activeDev.ID, req.ResourceID, req.ActionID, paramsHash, req.ExpectedControlRev, req.PlugCycleID, req.IdempotencyKey, e.nowFn())
+	if errors.Is(err, store.ErrTooManyChallenges) {
+		return store.ChallengeRecord{}, &ActionError{HTTPStatus: http.StatusTooManyRequests, Code: "rate_limited", Message: "待签名挑战过多，请稍后再试"}
+	}
+	return ch, err
 }
 
 // Execute validates idempotency FIRST, then resolves rules inside resource lock, checks revocation/preconditions/signatures, and dispatches.
 func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteRequest) (store.CommandRecord, error) {
+	if !e.isKnownResource(req.ResourceID) {
+		return store.CommandRecord{}, &ActionError{HTTPStatus: http.StatusBadRequest, Code: "invalid_action", Message: ErrUnknownAction.Error()}
+	}
 	if len(req.IdempotencyKey) < 8 || len(req.IdempotencyKey) > 128 {
 		return store.CommandRecord{}, &ActionError{HTTPStatus: http.StatusBadRequest, Code: "bad_idempotency_key", Message: "无效幂等键"}
 	}
@@ -731,12 +896,18 @@ func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteReq
 					known, isAdmin = ref.RefreshAdminStatus(ctx)
 				}
 			}
-			if known && !isAdmin {
-				e.store.RecordRejectedAudit(dev.ID, req.ResourceID, req.ActionID, spec.Level, "ha_admin_required", now)
+			if !known || !isAdmin {
+				reason := "ha_admin_required"
+				msg := "HA 中 Domikia 账号未开启管理员权限，无法执行关机（请在 HA 设置 → 人员 → Domikia 开启管理员）"
+				if !known {
+					reason = "ha_admin_unknown"
+					msg = "无法核实 HA 管理员权限，已按安全原则拦截关机"
+				}
+				e.store.RecordRejectedAudit(dev.ID, req.ResourceID, req.ActionID, spec.Level, reason, now)
 				return store.CommandRecord{}, &ActionError{
 					HTTPStatus: http.StatusForbidden,
-					Code:       "ha_admin_required",
-					Message:    "HA 中 Domikia 账号未开启管理员权限，无法执行关机（请在 HA 设置 → 人员 → Domikia 开启管理员）",
+					Code:       reason,
+					Message:    msg,
 				}
 			}
 		}
@@ -814,7 +985,9 @@ func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteReq
 	var callErr error
 	switch {
 	case useDirectVehicle:
-		callErr = e.vehicleCmd.ExecuteAction(callCtx, req.ActionID, req.Params)
+		fwdParams := sanitizeDirectVehicleParams(req.ActionID, req.Params)
+		fwdParams["_idempotencyKey"] = saved.CommandID
+		callErr = e.vehicleCmd.ExecuteAction(callCtx, req.ActionID, fwdParams)
 	case useDirectCharger:
 		fwdParams := map[string]any{
 			"_idempotencyKey": saved.CommandID,
@@ -853,7 +1026,7 @@ func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteReq
 		callErr = errors.New("直连充电桩通道未就绪，禁止回退 HA")
 	default:
 		if call.domain == "" || call.service == "" {
-			callErr = errors.New("该车辆扩展控制需开启直连车云通道")
+			callErr = errors.New("该扩展控制需配置对应的外置 Provider 适配器")
 		} else {
 			if req.ResourceID == e.cfg.Resources.Charger.ID && req.ActionID == "guest_allow" {
 				if strings.TrimSpace(e.cfg.Resources.Charger.GuestLimit) == "" {
@@ -940,7 +1113,9 @@ func (e *Executor) ValidateAutomationAction(resourceID, actionID string, params 
 				for j := range e.cfg.Rooms[i].Cards {
 					if e.cfg.Rooms[i].Cards[j].ID == cardID {
 						for _, rule := range e.cfg.Rooms[i].Cards[j].Rules {
-							if rule.Then.EscalateTo == "L3" || rule.Then.EscalateTo == "L4" {
+							switch rule.Then.EscalateTo {
+							case "", "L0", "L1", "L2":
+							default:
 								return &ActionError{HTTPStatus: http.StatusBadRequest, Code: "automation_level_forbidden", Message: "包含 L3/L4 升级规则的设备禁止加入自动化"}
 							}
 						}
@@ -961,6 +1136,25 @@ func (e *Executor) ValidateAutomationAction(resourceID, actionID string, params 
 		}
 	}
 	return nil
+}
+
+// sanitizeDirectVehicleParams keeps only explicit typed allowlisted keys for vehicle provider dispatch.
+func sanitizeDirectVehicleParams(actionID string, raw map[string]any) map[string]any {
+	clean := map[string]any{}
+	if len(raw) == 0 {
+		return clean
+	}
+	switch actionID {
+	case "ac_on":
+		if t, ok := toFiniteFloat(raw["tempC"]); ok {
+			clean["tempC"] = t
+		}
+	case "ac_rapid_cool", "ac_rapid_heat", "defrost_set":
+		if b, ok := raw["enabled"].(bool); ok {
+			clean["enabled"] = b
+		}
+	}
+	return clean
 }
 
 // sanitizeAutomationParams builds a fresh map containing only explicit typed parameters allowed for dispatch.
@@ -1010,6 +1204,13 @@ func sanitizeAutomationParams(resourceID, actionID string, raw map[string]any) m
 
 // ExecuteAutomated validates allowlist, device revocation, strict parking/freshness preconditions, rate limits, and dispatches under resourceLock.
 func (e *Executor) ExecuteAutomated(ctx context.Context, actorID, resourceID, actionID string, params map[string]any, dryRun bool) (string, error) {
+	if !e.isKnownResource(resourceID) {
+		return "", &ActionError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       "invalid_action",
+			Message:    ErrUnknownAction.Error(),
+		}
+	}
 	if !IsAutomationActionAllowed(resourceID, actionID) {
 		return "", &ActionError{
 			HTTPStatus: http.StatusForbidden,
@@ -1104,14 +1305,17 @@ func (e *Executor) ExecuteAutomated(ctx context.Context, actorID, resourceID, ac
 	var callErr error
 	switch {
 	case useDirectVehicle:
-		callErr = e.vehicleCmd.ExecuteAction(callCtx, actionID, cleanParams)
+		fwdParams := sanitizeDirectVehicleParams(actionID, cleanParams)
+		fwdParams["_idempotencyKey"] = "auto_" + randomHex(10)
+		callErr = e.vehicleCmd.ExecuteAction(callCtx, actionID, fwdParams)
 	case useDirectCharger:
-		fwdParams := make(map[string]any, len(cleanParams)+1)
+		fwdParams := make(map[string]any, len(cleanParams)+2)
 		for k, v := range cleanParams {
 			fwdParams[k] = v
 		}
+		fwdParams["_idempotencyKey"] = "auto_" + randomHex(10)
 		if plugCycleID != "" {
-			fwdParams["expected_plug_cycle_id"] = plugCycleID
+			fwdParams["_expectedCycleId"] = plugCycleID
 		}
 		callErr = e.chargerCmd.ExecuteAction(callCtx, actionID, fwdParams)
 	case resourceID == e.cfg.Resources.Vehicle.ID && e.cfg.DirectVehicle.Enabled:

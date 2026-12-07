@@ -15,7 +15,7 @@ https://github.com/user-attachments/assets/9ad7380e-8549-44e6-a4ad-59b2b41bd5ac
 
 ## Key Highlights
 
-- **L0–L3 Risk-Tiered Control**: High-risk actions (`L3`) enforce precondition checks (`controlRev`, `plugCycleId`, parking/safety interlocks) and hardware-backed P-256 challenge signatures (Secure Enclave / HUKS), explicitly distinguishing `confirmed` vs `uncertain` outcomes instead of blindly retrying.
+- **L0–L4 Risk-Tiered Control**: High-risk actions (`L3`) enforce precondition checks (`controlRev`, `plugCycleId`, parking/safety interlocks) and hardware-backed P-256 challenge signatures (Secure Enclave / HUKS), explicitly distinguishing `confirmed` vs `uncertain` outcomes instead of blindly retrying; undeclared or unready provider capabilities automatically fail closed to `L4` (permanently disabled).
 - **Open Client & Provider Contracts (`contract/`)**:
   - `protocol.schema.json` & `catalog.schema.json`: Snapshot + incremental WebSocket patches, server-driven cards, and context rules.
   - `provider.schema.json`: Vendor-neutral HTTP sidecar adapter contract (`/v1/manifest`, `/v1/state`, `/v1/actions/{action}`) for energy meters, EVSE/OCPP bridges, media hubs, and telemetry sources.
@@ -74,37 +74,38 @@ Open `http://127.0.0.1:8091/` in your browser for the embedded Admin Console. In
 ## Live Home Assistant & Production Deployment
 
 1. Copy [bff/config.example.yaml](bff/config.example.yaml) (bare metal) or [bff/config.docker.example.yaml](bff/config.docker.example.yaml) (Docker) to `config.yaml` (ignored by Git).
-2. Set `home_assistant.ws_url`, `home_assistant.rest_url`, `DOMIKIA_HA_TOKEN`, `server.public_base_urls`, `server.allowed_origins`, `server.trusted_proxy_ips`, and map your `resources` / `rooms` entities.
-3. For Docker live mode, update [docker-compose.yml](docker-compose.yml) to remove `--demo`, mount `./config.yaml:/data/config.yaml:ro` with a dedicated live volume, and terminate TLS in front of `127.0.0.1:8090` (Nginx / Caddy forwarding HTTPS + WebSocket). Keep `:8091` strictly on loopback.
+2. Set `home_assistant.ws_url` (`wss://` recommended; use `ws://` only on isolated loopback/LAN dev), `home_assistant.rest_url` (`https://` recommended), `DOMIKIA_HA_TOKEN`, `server.public_base_urls`, `server.allowed_origins`, `server.trusted_proxy_ips`, and map your `resources` / `rooms` entities.
+3. For Docker live mode, update [docker-compose.yml](docker-compose.yml) to remove `--demo`, mount `./config.yaml:/data/config.yaml:ro` with a dedicated live volume, and terminate TLS in front of `127.0.0.1:8090` (Nginx / Caddy forwarding HTTPS + WebSocket). Keep `:8091` strictly on loopback and optionally set `DOMIKIA_ADMIN_TOKEN` to require `Authorization: Bearer <token>` on `/admin/v1/*` and `/internal/v1/*`.
 
 ## Connecting Providers & Custom 3D Models
 
 - **Mock EVSE Provider Example**:
   ```bash
-  python3 examples/mock-evse-provider/server.py --port 8092 --token demo-provider-token
+  python3 examples/mock-evse-provider/server.py --port 8092 --token "$(openssl rand -hex 16)"
   ```
 - **Build & Package a Cross-Platform 3D Model Pack** (`.glb` -> `.glb` + `.usdz` `.zip` when Blender is installed):
   ```bash
   python3 tools/generate_generic_ev_glb.py --out /tmp/generic_ev.glb
-  python3 tools/pack_model.py --glb /tmp/generic_ev.glb --id generic-ev --name "Generic EV" --out /tmp/generic-ev-pack.zip
+  python3 tools/pack_model.py --glb /tmp/generic_ev.glb --id generic-ev --name "Generic EV" --author "Domikia Community" --license "CC0-1.0" --out /tmp/generic-ev-pack.zip
   ```
-  Upload `/tmp/generic-ev-pack.zip` in the Admin Console (or `POST /admin/v1/models`). iOS clients automatically download the `.usdz` asset and HarmonyOS clients download the `.glb` asset from `/v1/models/{id}/asset`.
+  Upload `/tmp/generic-ev-pack.zip` in the Admin Console (or `POST /admin/v1/models`). iOS clients automatically download the `.usdz` asset and HarmonyOS clients download the `.glb` asset from `/v1/models/{id}/asset` with SHA-256 integrity verification.
 
 ## Building Clients
 
-- **iOS** (requires Xcode 27 / iOS 27.0 SDK for RealityKit `EnvironmentResource` APIs):
+- **iOS** (recorded showcase on iOS 26 hardware; project builds with Xcode 27 / iOS 27.0 SDK for RealityKit `EnvironmentResource` APIs per [ios/project.yml](ios/project.yml)):
   ```bash
   cd ios
   cp Local.xcconfig.example Local.xcconfig   # set your DEVELOPMENT_TEAM
   xcodegen generate
   open Domikia.xcodeproj
   ```
-- **HarmonyOS**: Open `harmony/` in DevEco Studio, configure your signing profile, and build `entry`.
+- **HarmonyOS**: Open `harmony/` in DevEco Studio, configure your signing files under the gitignored `harmony/.sign/` directory (never commit signing credentials or `.p7b`/`.p12`/`.cer` into `harmony/build-profile.json5`), and build `entry`.
 
 ## Security Notes
 
-- **Transport**: Plain HTTP (`http://domikia.local:8090` / `http://127.0.0.1:8090`) is intended strictly for local LAN/loopback development. Deploy production gateways behind HTTPS (`https://` / `wss://`); configured custom gateways will never silently fail over to cleartext LAN HTTP.
-- **L3 Hardware Keys**: The official iOS and HarmonyOS clients gate `biometric_v2` action keys locally via Secure Enclave / HUKS biometric prompts. On the server side, the BFF validates enrolled P-256 public key possession and challenge signatures (server-enforced App Attest / HUKS hardware attestation for untrusted custom clients is not yet implemented).
+- **Transport**: Plain HTTP (`http://domikia.local:8090` / `http://127.0.0.1:8090`) is disabled by default for non-loopback LAN hosts unless explicitly enabled in settings (`allowInsecureLanHttp`) for isolated local development. Deploy production gateways behind HTTPS (`https://` / `wss://`), and terminate TLS (`wss://` / `https://`) on the Home Assistant hop as well; once paired, clients pin `pairedOrigin` and reject requests to any other origin until re-paired.
+- **L3 Hardware Keys**: The official iOS and HarmonyOS clients gate `biometric_v2` action keys locally via Secure Enclave / HUKS biometric prompts (ATL3+ hardware biometrics on HarmonyOS). On the server side, the BFF validates enrolled P-256 public key possession and challenge signatures (server-enforced App Attest / HUKS hardware attestation for untrusted custom clients is not yet implemented).
+- **Binary Provenance & Third-Party Notices**: See [NOTICE](NOTICE) and [ASSETS.md](ASSETS.md) for dependency notices and checked-in 3D/texture asset provenance.
 
 ## Contributing & Disclaimer
 

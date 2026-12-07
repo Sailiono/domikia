@@ -72,7 +72,12 @@ public func sha256Hex(_ data: Data) -> String {
 
 public func randomBase64Url(byteCount: Int) -> String {
     var bytes = [UInt8](repeating: 0, count: byteCount)
-    _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+    if SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes) != errSecSuccess {
+        var rng = SystemRandomNumberGenerator()
+        for i in bytes.indices {
+            bytes[i] = UInt8.random(in: 0 ... UInt8.max, using: &rng)
+        }
+    }
     return Data(bytes).base64URLEncodedString()
 }
 
@@ -253,6 +258,17 @@ public final class DomikiaKeychainCrypto: @unchecked Sendable {
     public func getBioActionPubHashHex() throws -> String {
         let pub = try exportOrCreateUncompressedPublicKey(tag: bioActionTag, requireBiometry: true)
         return sha256Hex(pub)
+    }
+
+    public func deleteDeviceKeys() {
+        for tag in [sessionTag, legacyActionTag, bioActionTag] {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassKey,
+                kSecAttrApplicationTag as String: Data(tag.utf8),
+                kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom
+            ]
+            SecItemDelete(query as CFDictionary)
+        }
     }
 
     public func buildDPoPProof(method: String, fullUrl: String, accessToken: String) throws -> String {

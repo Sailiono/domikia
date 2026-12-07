@@ -1,5 +1,6 @@
 import { http, webSocket } from '@kit.NetworkKit';
 import { buildDPoPProof, ensureAndExportDeviceKeys } from './CryptoHuks';
+import { EndpointManager } from './EndpointManager';
 import {
   asRecord,
   boolVal,
@@ -74,6 +75,8 @@ export class ApiClient {
   private demoBlocked: boolean = false;
   private modeEpoch: number = 0;
   private pairEpoch: number = 0;
+  private pairedOrigin: string = '';
+  private allowInsecureLanHttp: boolean = false;
   private refreshHandler: (() => Promise<boolean>) | undefined = undefined;
 
   setTokens(access: string, refresh: string): void {
@@ -81,10 +84,28 @@ export class ApiClient {
     this.refreshToken = refresh;
   }
 
-  syncTransportGate(demoBlocked: boolean, modeEpoch: number, pairEpoch: number): void {
+  syncTransportGate(
+    demoBlocked: boolean,
+    modeEpoch: number,
+    pairEpoch: number,
+    pairedOrigin: string = '',
+    allowInsecureLanHttp: boolean = false
+  ): void {
     this.demoBlocked = demoBlocked;
     this.modeEpoch = modeEpoch;
     this.pairEpoch = pairEpoch;
+    this.pairedOrigin = pairedOrigin;
+    this.allowInsecureLanHttp = allowInsecureLanHttp;
+  }
+
+  private assertTransportPolicy(fullUrl: string, requirePairedOrigin: boolean): void {
+    const res = EndpointManager.validateRequestTransport(fullUrl, this.allowInsecureLanHttp);
+    if (!res.ok) {
+      throw new ApiError(0, 'insecure_transport', res.error.length > 0 ? res.error : '不安全的网关传输协议');
+    }
+    if (requirePairedOrigin && this.pairedOrigin.length > 0 && res.origin !== this.pairedOrigin) {
+      throw new ApiError(0, 'origin_mismatch', '当前网关地址与已配对来源不一致，已拒绝发送会话凭据');
+    }
   }
 
   currentLiveFence(): LiveFence {
@@ -111,8 +132,10 @@ export class ApiClient {
     bodyStr: string,
     withAuth: boolean,
     timeoutMs: number,
-    liveFence?: LiveFence
+    liveFence?: LiveFence,
+    requirePairedOrigin: boolean = false
   ): Promise<HttpResp> {
+    this.assertTransportPolicy(fullUrl, withAuth || requirePairedOrigin);
     if (withAuth) {
       this.assertLiveFence(liveFence);
     }
@@ -273,7 +296,7 @@ export class ApiClient {
   async refresh(baseUrl: string, currentRefreshToken: string): Promise<RefreshOutcome> {
     const refBody: Record<string, string> = { 'refreshToken': currentRefreshToken };
     const payload = JSON.stringify(refBody);
-    const resp = await this.requestRaw(http.RequestMethod.POST, 'POST', `${baseUrl}/v1/session/refresh`, payload, false, 6000);
+    const resp = await this.requestRaw(http.RequestMethod.POST, 'POST', `${baseUrl}/v1/session/refresh`, payload, false, 6000, undefined, true);
     if (resp.status < 200 || resp.status >= 300) {
       throw this.parseApiError(resp.status, resp.body);
     }
@@ -296,26 +319,43 @@ export class ApiClient {
     return await this.authedRequest(http.RequestMethod.GET, 'GET', `${baseUrl}/v1/automations`, '', 8000, liveFence);
   }
 
-  async createAutomationRaw(baseUrl: string, payloadJson: string): Promise<string> {
-    return await this.authedRequest(http.RequestMethod.POST, 'POST', `${baseUrl}/v1/automations`, payloadJson, 8000);
+  async createAutomationRaw(baseUrl: string, payloadJson: string, liveFence?: LiveFence): Promise<string> {
+    return await this.authedRequest(http.RequestMethod.POST, 'POST', `${baseUrl}/v1/automations`, payloadJson, 8000, liveFence);
   }
 
-  async updateAutomationRaw(baseUrl: string, ruleId: string, payloadJson: string): Promise<string> {
-    return await this.authedRequest(http.RequestMethod.PUT, 'PUT', `${baseUrl}/v1/automations/${encodeURIComponent(ruleId)}`, payloadJson, 8000);
+  async updateAutomationRaw(baseUrl: string, ruleId: string, payloadJson: string, liveFence?: LiveFence): Promise<string> {
+    return await this.authedRequest(http.RequestMethod.PUT, 'PUT', `${baseUrl}/v1/automations/${encodeURIComponent(ruleId)}`, payloadJson, 8000, liveFence);
   }
 
-  async deleteAutomationRaw(baseUrl: string, ruleId: string): Promise<string> {
-    return await this.authedRequest(http.RequestMethod.DELETE, 'DELETE', `${baseUrl}/v1/automations/${encodeURIComponent(ruleId)}`, '', 8000);
+  async deleteAutomationRaw(baseUrl: string, ruleId: string, liveFence?: LiveFence): Promise<string> {
+    return await this.authedRequest(http.RequestMethod.DELETE, 'DELETE', `${baseUrl}/v1/automations/${encodeURIComponent(ruleId)}`, '', 8000, liveFence);
   }
 
-  async toggleAutomationRaw(baseUrl: string, ruleId: string, enabled: boolean): Promise<string> {
+  async toggleAutomationRaw(baseUrl: string, ruleId: string, enabled: boolean, liveFence?: LiveFence): Promise<string> {
     const body = JSON.stringify({ 'enabled': enabled });
-    return await this.authedRequest(http.RequestMethod.POST, 'POST', `${baseUrl}/v1/automations/${encodeURIComponent(ruleId)}/toggle`, body, 8000);
+    return await this.authedRequest(http.RequestMethod.POST, 'POST', `${baseUrl}/v1/automations/${encodeURIComponent(ruleId)}/toggle`, body, 8000, liveFence);
   }
 
-  async runAutomationRaw(baseUrl: string, ruleId: string, dryRun: boolean): Promise<string> {
+  async runAutomationRaw(baseUrl: string, ruleId: string, dryRun: boolean, liveFence?: LiveFence): Promise<string> {
     const body = JSON.stringify({ 'dryRun': dryRun });
-    return await this.authedRequest(http.RequestMethod.POST, 'POST', `${baseUrl}/v1/automations/${encodeURIComponent(ruleId)}/run`, body, 15000);
+    return await this.authedRequest(http.RequestMethod.POST, 'POST', `${baseUrl}/v1/automations/${encodeURIComponent(ruleId)}/run`, body, 15000, liveFence);
+  }
+
+  private parseParamsObject(paramsJson: string): Record<string, Object> {
+    const trimmed = paramsJson.trim();
+    if (trimmed.length === 0 || trimmed === '{}') {
+      return {};
+    }
+    try {
+      const parsed = JSON.parse(trimmed) as Object;
+      const rec = asRecord(parsed);
+      if (rec === undefined) {
+        throw new ApiError(0, 'invalid_params', '指令参数必须为 JSON 对象');
+      }
+      return rec;
+    } catch (_e) {
+      throw new ApiError(0, 'invalid_params', '指令参数格式无效');
+    }
   }
 
   async requestChallenge(
@@ -328,7 +368,16 @@ export class ApiClient {
     idemKey: string,
     liveFence?: LiveFence
   ): Promise<ChallengeResult> {
-    const body = `{"resourceId":${JSON.stringify(resourceId)},"actionId":${JSON.stringify(actionId)},"params":${paramsJson},"expectedControlRev":${expectedControlRev},"plugCycleId":${JSON.stringify(plugCycleId)},"idempotencyKey":${JSON.stringify(idemKey)}}`;
+    const paramsObj = this.parseParamsObject(paramsJson);
+    const reqObj: Record<string, Object> = {
+      'resourceId': resourceId,
+      'actionId': actionId,
+      'params': paramsObj,
+      'expectedControlRev': expectedControlRev,
+      'plugCycleId': plugCycleId,
+      'idempotencyKey': idemKey
+    };
+    const body = JSON.stringify(reqObj);
     const raw = await this.authedRequest(http.RequestMethod.POST, 'POST', `${baseUrl}/v1/commands/challenge`, body, 8000, liveFence);
     const rec = asRecord(JSON.parse(raw) as Object);
     const out = new ChallengeResult();
@@ -353,11 +402,20 @@ export class ApiClient {
     actionSignature: string,
     liveFence?: LiveFence
   ): Promise<CommandResult> {
-    let body = `{"resourceId":${JSON.stringify(resourceId)},"actionId":${JSON.stringify(actionId)},"params":${paramsJson},"expectedControlRev":${expectedControlRev},"plugCycleId":${JSON.stringify(plugCycleId)},"idempotencyKey":${JSON.stringify(idemKey)}`;
+    const paramsObj = this.parseParamsObject(paramsJson);
+    const reqObj: Record<string, Object> = {
+      'resourceId': resourceId,
+      'actionId': actionId,
+      'params': paramsObj,
+      'expectedControlRev': expectedControlRev,
+      'plugCycleId': plugCycleId,
+      'idempotencyKey': idemKey
+    };
     if (challengeId.length > 0 && actionSignature.length > 0) {
-      body += `,"challengeId":${JSON.stringify(challengeId)},"signature":${JSON.stringify(actionSignature)}`;
+      reqObj['challengeId'] = challengeId;
+      reqObj['signature'] = actionSignature;
     }
-    body += '}';
+    const body = JSON.stringify(reqObj);
     const raw = await this.authedRequest(http.RequestMethod.POST, 'POST', `${baseUrl}/v1/commands`, body, 15000, liveFence);
     const rec = asRecord(JSON.parse(raw) as Object);
     const out = new CommandResult();
@@ -404,6 +462,8 @@ export class ApiClient {
   }
 
   private async requestBytesOnce(fullUrl: string, tok: string, proof: string, liveFence?: LiveFence): Promise<http.HttpResponse> {
+    const maxAssetBytes = 64 * 1024 * 1024;
+    this.assertTransportPolicy(fullUrl, true);
     this.assertLiveFence(liveFence);
     const client = http.createHttp();
     try {
@@ -417,15 +477,35 @@ export class ApiClient {
         connectTimeout: 15000,
         readTimeout: 30000,
         maxRedirects: 0,
+        maxLimit: maxAssetBytes,
         expectDataType: http.HttpDataType.ARRAY_BUFFER
       };
-      return await client.request(fullUrl, opts);
+      const resp = await client.request(fullUrl, opts);
+      const hdrRec = asRecord(resp.header);
+      if (hdrRec !== undefined) {
+        const hdrKeys = Object.keys(hdrRec);
+        for (let i = 0; i < hdrKeys.length; i++) {
+          if (hdrKeys[i].toLowerCase() === 'content-length') {
+            const len = Number(hdrRec[hdrKeys[i]]);
+            if (Number.isFinite(len) && len > maxAssetBytes) {
+              throw new ApiError(413, 'asset_too_large', '模型文件超过 64MB 安全限制');
+            }
+          }
+        }
+      }
+      if (resp.result instanceof ArrayBuffer && resp.result.byteLength > maxAssetBytes) {
+        throw new ApiError(413, 'asset_too_large', '模型文件超过 64MB 安全限制');
+      }
+      return resp;
     } finally {
       client.destroy();
     }
   }
 
   async openStream(wsUrl: string, httpAuthUrl: string, listener: StreamListener): Promise<webSocket.WebSocket> {
+    this.assertLiveFence(undefined);
+    this.assertTransportPolicy(wsUrl, true);
+    this.assertTransportPolicy(httpAuthUrl, true);
     const tok = this.accessToken;
     const proof = await buildDPoPProof('GET', httpAuthUrl, tok);
     const ws = webSocket.createWebSocket();

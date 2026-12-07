@@ -1,6 +1,7 @@
 {
   "modelVersion": "5.0.0",
   "description": "Domikia HarmonyOS NEXT native client",
+  "license": "Apache-2.0",
   "dependencies": {
   },
   "devDependencies": {

@@ -20,25 +20,21 @@ struct EnergyTabView: View {
 
     private let chargerModes = ["谷电定时(22:00)", "踩点充满(08:00)", "插枪立即充", "仅手动"]
 
-    private static let shanghaiCalendar: Calendar = {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600) ?? .gmt
-        return cal
-    }()
+    private static let tariffCalendar: Calendar = Calendar.current
 
-    private var nowMinutesShanghai: Int {
+    private var nowMinutesLocal: Int {
         _ = minuteTick
-        let comps = Self.shanghaiCalendar.dateComponents([.hour, .minute], from: Date())
+        let comps = Self.tariffCalendar.dateComponents([.hour, .minute], from: Date())
         return (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
     }
 
     private var isValleyNow: Bool {
-        let mins = nowMinutesShanghai
+        let mins = nowMinutesLocal
         return mins >= 22 * 60 || mins < 8 * 60
     }
 
     private var periodCountdown: String {
-        let mins = nowMinutesShanghai
+        let mins = nowMinutesLocal
         let remMin: Int
         if mins >= 22 * 60 {
             remMin = 24 * 60 - mins + 8 * 60
@@ -64,14 +60,14 @@ struct EnergyTabView: View {
         let cur = vehicle.socPct
         let tgt = charger.targetSocPct > 0 ? charger.targetSocPct : vehicle.limitSocPct
         if cur >= tgt { return "已达目标" }
-        let rate = isValleyNow ? 0.3353 : 0.5653
+        let rate = isValleyNow ? 0.30 : 0.60
         let eff = charger.efficiencyPct > 50 ? charger.efficiencyPct / 100.0 : 0.914
         let estRmb = max(0.5, ((tgt - cur) * 0.82 / eff) * rate)
-        return String(format: "补至 %d%% 约 ¥%.1f", Int(tgt.rounded()), estRmb)
+        return String(format: "补至 %d%% 约 ¥%.1f", safeRoundedInt(tgt), estRmb)
     }
 
     private var wallboxSubtitle: String {
-        String(format: "车端 %d%% · 本月 %.1f kWh", Int(vehicle.socPct.rounded()), charger.monthKwh)
+        String(format: "车端 %d%% · 本月 %.1f kWh", safeRoundedInt(vehicle.socPct), charger.monthKwh)
     }
 
     private var displayRows: [MeterMonthRow] {
@@ -296,7 +292,7 @@ struct EnergyTabView: View {
             VStack(spacing: 6) {
                 GeometryReader { geo in
                     let w = max(1, geo.size.width)
-                    let progress = CGFloat(nowMinutesShanghai) / 1440.0
+                    let progress = CGFloat(nowMinutesLocal) / 1440.0
                     let dotX = min(w - 10, max(2, w * progress - 5))
 
                     ZStack(alignment: .leading) {
@@ -337,8 +333,8 @@ struct EnergyTabView: View {
 
             HStack(spacing: 8) {
                 statCol("本月家充", value: String(format: "%.1f kWh", charger.monthKwh), color: palette.inkPrimary, alignment: .leading)
-                statCol("近6月家充", value: "\(Int(charger.totalKwh.rounded())) kWh", color: palette.inkPrimary, alignment: .center)
-                statCol("较外充已省", value: "¥\(Int(energy.estimatedSavedRmb.rounded()))", color: palette.teal, alignment: .trailing)
+                statCol("近6月家充", value: "\(safeRoundedInt(charger.totalKwh)) kWh", color: palette.inkPrimary, alignment: .center)
+                statCol("较外充已省", value: "¥\(safeRoundedInt(energy.estimatedSavedRmb))", color: palette.teal, alignment: .trailing)
             }
             .padding(.top, 2)
         }

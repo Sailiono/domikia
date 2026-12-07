@@ -291,3 +291,85 @@ func TestAdminUIAndCSRFProtection(t *testing.T) {
 		t.Fatalf("expected 403 for non-loopback admin Host (DNS rebind protection), got %d", rebindRec.Code)
 	}
 }
+
+func TestSecurityPoliciesKeySeparationCIDRProxyAndAdminToken(t *testing.T) {
+	t.Setenv("DOMIKIA_ADMIN_TOKEN", "top-secret-admin-tok")
+	cfg := config.Config{
+		Server: config.ServerConfig{
+			AppListen:       "127.0.0.1:8090",
+			AdminListen:     "127.0.0.1:8091",
+			PublicBaseURLs:  []string{"https://domikia.example.com"},
+			TrustedProxyIPs: []string{"10.20.0.0/16"},
+			SQLitePath:      ":memory:",
+			ModelsDir:       t.TempDir(),
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	exec := commands.NewExecutor(cfg, st, eng, nil)
+	srv := httpapi.NewServer(cfg, st, eng, exec, []byte("0123456789abcdef0123456789abcdef"))
+
+	// Admin bearer token enforced when configured
+	unauthAdmin := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8091/admin/v1/status", nil)
+	unauthRec := httptest.NewRecorder()
+	srv.AdminHandler().ServeHTTP(unauthRec, unauthAdmin)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when admin token configured and omitted, got %d", unauthRec.Code)
+	}
+
+	codeReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8091/admin/v1/pairing-codes", strings.NewReader(`{"deviceName":"Phone"}`))
+	codeReq.Header.Set("Authorization", "Bearer top-secret-admin-tok")
+	codeRec := httptest.NewRecorder()
+	srv.AdminHandler().ServeHTTP(codeRec, codeReq)
+	if codeRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid admin bearer token, got %d", codeRec.Code)
+	}
+	var codeOut struct {
+		Code string `json:"code"`
+	}
+	_ = json.Unmarshal(codeRec.Body.Bytes(), &codeOut)
+
+	// Pairing with actionPub == sessionPub must be rejected
+	priv, jwk, pubB64 := makeP256KeyAndJWK(t)
+	sameKeyBody, _ := json.Marshal(map[string]string{
+		"code":            codeOut.Code,
+		"name":            "Phone",
+		"platform":        "ios",
+		"sessionPub":      pubB64,
+		"actionPub":       pubB64,
+		"actionKeyPolicy": "biometric_v2",
+	})
+	sameReq := httptest.NewRequest(http.MethodPost, "https://domikia.example.com/v1/pair", bytes.NewReader(sameKeyBody))
+	sameReq.RemoteAddr = "198.51.100.42:12345"
+	sameReq.Header.Set("DPoP", makeDPoPProof(t, priv, jwk, http.MethodPost, "https://domikia.example.com/v1/pair", ""))
+	sameRec := httptest.NewRecorder()
+	srv.AppHandler().ServeHTTP(sameRec, sameReq)
+	if sameRec.Code != http.StatusBadRequest || !strings.Contains(sameRec.Body.String(), "action_key_must_differ") {
+		t.Fatalf("expected 400 action_key_must_differ when actionPub==sessionPub, got %d: %s", sameRec.Code, sameRec.Body.String())
+	}
+
+	// Non-loopback remote Host fallback must NOT satisfy DPoP htu when PublicBaseURLs is configured
+	_, _, actPub := makeP256KeyAndJWK(t)
+	spoofBody, _ := json.Marshal(map[string]string{
+		"code":       codeOut.Code,
+		"name":       "Phone",
+		"platform":   "ios",
+		"sessionPub": pubB64,
+		"actionPub":  actPub,
+	})
+	spoofReq := httptest.NewRequest(http.MethodPost, "http://evil.host.local/v1/pair", bytes.NewReader(spoofBody))
+	spoofReq.RemoteAddr = "198.51.100.42:12345"
+	spoofReq.Header.Set("DPoP", makeDPoPProof(t, priv, jwk, http.MethodPost, "http://evil.host.local/v1/pair", ""))
+	spoofRec := httptest.NewRecorder()
+	srv.AppHandler().ServeHTTP(spoofRec, spoofReq)
+	if spoofRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when non-loopback request uses spoofed Host DPoP htu, got %d", spoofRec.Code)
+	}
+}

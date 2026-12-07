@@ -14,10 +14,16 @@ export struct PairingView {
   @Prop safeTopVp: number = 36;
   @Prop safeBottomVp: number = 24;
 
+  @StorageProp('domikiaDemoMode') @Watch('onDemoModeChange') private demoMode: boolean = false;
+  @StorageProp('domikiaAllowInsecureLanHttp') private allowInsecureLanHttp: boolean = false;
   @State private pairCode: string = '';
   @State private deviceName: string = deviceInfo.marketName.length > 0 ? deviceInfo.marketName : 'HarmonyOS 设备';
   @State private customUrl: string = DomikiaStore.getInstance().getCustomBaseUrl();
   @State private showAdvanced: boolean = false;
+
+  onDemoModeChange(): void {
+    this.customUrl = DomikiaStore.getInstance().getCustomBaseUrl();
+  }
 
   private pal(): ThemePalette {
     return getPalette(this.isDark);
@@ -136,7 +142,7 @@ export struct PairingView {
               })
           }
 
-          Column({ space: 6 }) {
+          Column({ space: 8 }) {
             Text('网关地址 (BFF URL)')
               .fontSize(12)
               .fontColor(this.pal().inkSecondary)
@@ -147,10 +153,29 @@ export struct PairingView {
               .placeholderColor(this.pal().inkMuted)
               .backgroundColor(this.pal().surfaceElevated)
               .borderRadius(12)
+              .enabled(!this.demoMode)
+              .opacity(this.demoMode ? 0.6 : 1)
               .onChange((v: string) => {
-                this.customUrl = v;
-                DomikiaStore.getInstance().setCustomBaseUrl(v);
+                if (!this.demoMode) {
+                  this.customUrl = v;
+                  DomikiaStore.getInstance().setCustomBaseUrl(v);
+                }
               })
+
+            if (!this.demoMode) {
+              Row() {
+                Text('允许局域网明文 HTTP（仅开发调试）')
+                  .fontSize(11.5)
+                  .fontColor(this.pal().inkSecondary)
+                Blank()
+                Toggle({ type: ToggleType.Switch, isOn: this.allowInsecureLanHttp })
+                  .selectedColor(this.pal().amber)
+                  .onChange((isOn: boolean) => {
+                    DomikiaStore.getInstance().setAllowInsecureLanHttp(isOn);
+                  })
+              }
+              .width('100%')
+            }
           }
 
           if (this.errMsg.length > 0) {
@@ -168,7 +193,7 @@ export struct PairingView {
             .fontColor(this.pal().onAccent)
             .backgroundColor(this.pal().teal)
             .borderRadius(14)
-            .enabled(!this.busy && this.pairCode.trim().length >= 4 && this.deviceName.trim().length > 0)
+            .enabled(!this.busy && !this.demoMode && this.pairCode.trim().length >= 4 && this.deviceName.trim().length > 0)
             .onClick(() => {
               DomikiaStore.getInstance().pairDevice(this.pairCode, this.deviceName).catch(() => {});
             })

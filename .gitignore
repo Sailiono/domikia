@@ -27,6 +27,12 @@ config.yaml
 *.p7s
 *.keystore
 *.jks
+*.p8
+*.pem
+*.key
+*.csr
+*.provisionprofile
+harmony/.sign/
 
 # Python
 __pycache__/

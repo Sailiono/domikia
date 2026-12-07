@@ -88,9 +88,11 @@ type Manifest struct {
 // PackSummary exposes pack metadata and platform-neutral download paths.
 type PackSummary struct {
 	Manifest
-	AvailablePlatforms []string `json:"availablePlatforms"`
-	AssetPath          string   `json:"assetPath"`
-	PreviewPath        string   `json:"previewPath,omitempty"`
+	AvailablePlatforms []string          `json:"availablePlatforms"`
+	AssetPath          string            `json:"assetPath"`
+	PreviewPath        string            `json:"previewPath,omitempty"`
+	AssetSHA256        map[string]string `json:"assetSha256,omitempty"`
+	AssetSize          map[string]int64  `json:"assetSize,omitempty"`
 }
 
 // Registry manages installed cross-platform 3D model packs on disk.
@@ -192,21 +194,55 @@ func (r *Registry) Get(id string) (PackSummary, error) {
 		return PackSummary{}, fmt.Errorf("%w: directory id %q mismatches manifest id %q", ErrInvalidPack, id, m.ID)
 	}
 	platforms := make([]string, 0, 3)
+	assetSHA := make(map[string]string, 2)
+	assetSize := make(map[string]int64, 2)
 	if m.Formats.GLB != "" {
+		sumHex, sz, err := fileSHA256AndSize(packDir, m.Formats.GLB)
+		if err != nil {
+			return PackSummary{}, fmt.Errorf("%w: unreadable glb asset: %v", ErrInvalidPack, err)
+		}
 		platforms = append(platforms, "harmony", "web")
+		assetSHA["glb"] = sumHex
+		assetSize["glb"] = sz
 	}
 	if m.Formats.USDZ != "" {
+		sumHex, sz, err := fileSHA256AndSize(packDir, m.Formats.USDZ)
+		if err != nil {
+			return PackSummary{}, fmt.Errorf("%w: unreadable usdz asset: %v", ErrInvalidPack, err)
+		}
 		platforms = append(platforms, "ios")
+		assetSHA["usdz"] = sumHex
+		assetSize["usdz"] = sz
 	}
 	summary := PackSummary{
 		Manifest:           m,
 		AvailablePlatforms: platforms,
 		AssetPath:          "/v1/models/" + m.ID + "/asset",
+		AssetSHA256:        assetSHA,
+		AssetSize:          assetSize,
 	}
 	if m.Preview != "" {
 		summary.PreviewPath = "/v1/models/" + m.ID + "/asset?kind=preview"
 	}
 	return summary, nil
+}
+
+func fileSHA256AndSize(packDir, relPath string) (string, int64, error) {
+	absPath, err := safeJoin(packDir, relPath)
+	if err != nil {
+		return "", 0, err
+	}
+	f, err := os.Open(absPath)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
 // ResolveAsset maps a unified model pack ID and client platform to the matching local file.

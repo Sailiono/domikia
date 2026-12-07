@@ -12,7 +12,7 @@ struct DomikiaCard {
   @LocalStorageProp('mode') mode: string = '谷电定时(22:00)';
   @LocalStorageProp('powerW') powerW: number = 0;
   @LocalStorageProp('tariffLabel') tariffLabel: string = '峰电';
-  @LocalStorageProp('tariffPrice') tariffPrice: string = '¥0.5653/度';
+  @LocalStorageProp('tariffPrice') tariffPrice: string = '¥0.60/度';
   @LocalStorageProp('inValley') inValley: boolean = false;
   @LocalStorageProp('updatedText') updatedText: string = '--:--';
 

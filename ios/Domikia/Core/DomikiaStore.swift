@@ -99,6 +99,43 @@ private enum KeychainSecretStore {
     }
 }
 
+private enum ProtectedCacheStore {
+    private static var cacheDirectory: URL? {
+        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return appSupport.appendingPathComponent("domikia_cache", isDirectory: true)
+    }
+
+    private static func ensureDirectory() -> URL? {
+        guard var dir = cacheDirectory else { return nil }
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? dir.setResourceValues(values)
+        }
+        return dir
+    }
+
+    static func read(_ filename: String) -> Data? {
+        guard let dir = cacheDirectory else { return nil }
+        let fileURL = dir.appendingPathComponent(filename)
+        return try? Data(contentsOf: fileURL)
+    }
+
+    static func write(_ filename: String, data: Data) {
+        guard let dir = ensureDirectory() else { return }
+        let fileURL = dir.appendingPathComponent(filename)
+        try? data.write(to: fileURL, options: [.atomic, .completeFileProtectionUnlessOpen])
+    }
+
+    static func clearAll() {
+        guard let dir = cacheDirectory else { return }
+        try? FileManager.default.removeItem(at: dir)
+    }
+}
+
 private final class GenStreamListener: StreamListener, @unchecked Sendable {
     private weak var store: DomikiaStore?
     private let gen: Int
@@ -135,6 +172,8 @@ public final class DomikiaStore {
     private var accessToken: String = ""
     private var refreshToken: String = ""
     private var _customBaseUrl: String = ""
+    private var _pairedOrigin: String = ""
+    public private(set) var allowInsecureLanHttp: Bool = false
 
     private var rawSnapshotObj: [String: Any]?
     private var _snapshot = SnapshotData()
@@ -200,6 +239,8 @@ public final class DomikiaStore {
         _actionKeyPolicy = defaults.string(forKey: "domikia.actionKeyPolicy") ?? "legacy"
         actionKeyVersion = max(1, defaults.integer(forKey: "domikia.actionKeyVersion"))
         _customBaseUrl = defaults.string(forKey: "domikia.customBaseUrl") ?? ""
+        _pairedOrigin = defaults.string(forKey: "domikia.pairedOrigin") ?? ""
+        allowInsecureLanHttp = defaults.bool(forKey: "domikia.allowInsecureLanHttp")
         demoMode = defaults.bool(forKey: "domikia.demoMode")
 
         accessToken = KeychainSecretStore.read("accessToken")
@@ -207,22 +248,28 @@ public final class DomikiaStore {
         api.setTokens(access: accessToken, refresh: refreshToken)
         syncApiGate()
 
-        if let snapStr = defaults.string(forKey: "domikia.cachedSnapshotJson"),
-           let snapData = snapStr.data(using: .utf8),
+        func loadOrMigrateCache(defaultsKey: String, fileName: String) -> Data? {
+            if let legacyStr = defaults.string(forKey: defaultsKey),
+               let legacyData = legacyStr.data(using: .utf8) {
+                ProtectedCacheStore.write(fileName, data: legacyData)
+                defaults.removeObject(forKey: defaultsKey)
+                return legacyData
+            }
+            return ProtectedCacheStore.read(fileName)
+        }
+
+        if let snapData = loadOrMigrateCache(defaultsKey: "domikia.cachedSnapshotJson", fileName: "snapshot.json"),
            let obj = try? JSONSerialization.jsonObject(with: snapData) as? [String: Any] {
             rawSnapshotObj = obj
             _snapshot = parseSnapshotDict(obj)
         }
-        if let chgStr = defaults.string(forKey: "domikia.cachedChargerRowsJson"),
-           let chgData = chgStr.data(using: .utf8) {
+        if let chgData = loadOrMigrateCache(defaultsKey: "domikia.cachedChargerRowsJson", fileName: "charger_rows.json") {
             _chargerRows = parseMeterRows(from: chgData)
         }
-        if let homeStr = defaults.string(forKey: "domikia.cachedHomeRowsJson"),
-           let homeData = homeStr.data(using: .utf8) {
+        if let homeData = loadOrMigrateCache(defaultsKey: "domikia.cachedHomeRowsJson", fileName: "home_rows.json") {
             _homeRows = parseMeterRows(from: homeData)
         }
-        if let autoStr = defaults.string(forKey: "domikia.cachedAutomationsJson"),
-           let autoData = autoStr.data(using: .utf8) {
+        if let autoData = loadOrMigrateCache(defaultsKey: "domikia.cachedAutomationsJson", fileName: "automations.json") {
             let parsed = parseAutomations(from: autoData)
             _automations = parsed.rules
             _automationRuns = parsed.runs
@@ -286,7 +333,13 @@ public final class DomikiaStore {
     // MARK: - Demo & Preferences
 
     private func syncApiGate() {
-        api.syncTransportGate(demoBlocked: demoMode, modeEpoch: modeGen, pairEpoch: pairGen)
+        api.syncTransportGate(
+            demoBlocked: demoMode,
+            modeEpoch: modeGen,
+            pairEpoch: pairGen,
+            pairedOrigin: _pairedOrigin,
+            allowInsecureLanHttp: allowInsecureLanHttp
+        )
     }
 
     public func setDemoMode(_ enabled: Bool) {
@@ -322,8 +375,16 @@ public final class DomikiaStore {
     }
 
     public func setCustomBaseUrl(_ url: String) {
+        guard !demoMode else { return }
         _customBaseUrl = url.trimmingCharacters(in: .whitespacesAndNewlines)
         defaults.set(_customBaseUrl, forKey: "domikia.customBaseUrl")
+    }
+
+    public func setAllowInsecureLanHttp(_ enabled: Bool) {
+        guard !demoMode, allowInsecureLanHttp != enabled else { return }
+        allowInsecureLanHttp = enabled
+        defaults.set(enabled, forKey: "domikia.allowInsecureLanHttp")
+        syncApiGate()
     }
 
     public func clearToast() {
@@ -370,7 +431,7 @@ public final class DomikiaStore {
     }
 
     public func probeNetwork() async {
-        _probeResults = await endpoints.selectBestEndpoint(customBaseUrl: _customBaseUrl)
+        _probeResults = await endpoints.selectBestEndpoint(customBaseUrl: _customBaseUrl, allowInsecureLanHttp: allowInsecureLanHttp)
         pathLabel = endpoints.getLabel()
         pathLatencyMs = endpoints.getLatencyMs()
     }
@@ -400,6 +461,16 @@ public final class DomikiaStore {
     // MARK: - Pairing & Session
 
     public func pairDevice(code: String, deviceName: String) async throws {
+        guard !demoMode else {
+            throw ApiError(status: 0, code: "demo_mode_aborted", message: "演示模式下已禁止真实设备配对")
+        }
+        let entryModeGen = modeGen
+        let targetUrl = _customBaseUrl.isEmpty ? EndpointManager.defaultLanUrl : _customBaseUrl
+        let urlValidation = EndpointManager.validateAndNormalizeGatewayUrl(targetUrl, allowInsecureLanHttp: allowInsecureLanHttp)
+        guard urlValidation.url != nil else {
+            throw ApiError(status: 0, code: "insecure_transport", message: urlValidation.error ?? "不安全的网关地址")
+        }
+
         wsWantConnected = true
         loading = true
         lastError = ""
@@ -407,10 +478,24 @@ public final class DomikiaStore {
 
         do {
             await probeNetwork()
+            guard !demoMode && modeGen == entryModeGen else {
+                throw ApiError(status: 0, code: "demo_mode_aborted", message: "已切换至演示模式，已取消配对")
+            }
             guard endpoints.getLabel() != "离线" else {
                 throw ApiError(status: 0, code: "offline", message: "暂未探测到 Domikia 服务端，请确认网络或填写隧道地址")
             }
-            let outcome = try await api.pair(baseUrl: endpoints.getBaseUrl(), code: code, deviceName: deviceName)
+            let baseUrl = endpoints.getBaseUrl()
+            let outcome = try await api.pair(baseUrl: baseUrl, code: code, deviceName: deviceName)
+            guard !demoMode && modeGen == entryModeGen else {
+                throw ApiError(status: 0, code: "demo_mode_aborted", message: "已切换至演示模式，已取消配对")
+            }
+            guard KeychainSecretStore.write("accessToken", value: outcome.accessToken),
+                  KeychainSecretStore.write("refreshToken", value: outcome.refreshToken) else {
+                KeychainSecretStore.write("accessToken", value: "")
+                KeychainSecretStore.write("refreshToken", value: "")
+                throw ApiError(status: 0, code: "keychain_write_failed", message: "系统钥匙串写入失败，无法保存配对凭据")
+            }
+
             pairGen += 1
             _deviceId = outcome.deviceId
             _deviceName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -418,6 +503,7 @@ public final class DomikiaStore {
             actionKeyVersion = outcome.actionKeyVersion
             accessToken = outcome.accessToken
             refreshToken = outcome.refreshToken
+            _pairedOrigin = EndpointManager.origin(of: baseUrl) ?? ""
             api.setTokens(access: accessToken, refresh: refreshToken)
             syncApiGate()
 
@@ -425,12 +511,11 @@ public final class DomikiaStore {
             defaults.set(_deviceName, forKey: "domikia.deviceName")
             defaults.set(_actionKeyPolicy, forKey: "domikia.actionKeyPolicy")
             defaults.set(actionKeyVersion, forKey: "domikia.actionKeyVersion")
-            KeychainSecretStore.write("accessToken", value: accessToken)
-            KeychainSecretStore.write("refreshToken", value: refreshToken)
+            defaults.set(_pairedOrigin, forKey: "domikia.pairedOrigin")
 
             HapticEngine.trigger(.success)
             await syncAll(includeMeters: true)
-            if wsWantConnected {
+            if wsWantConnected && !demoMode {
                 await connectStream()
             }
             statusBanner = "硬件密钥配对成功"
@@ -453,6 +538,7 @@ public final class DomikiaStore {
         actionKeyVersion = 1
         accessToken = ""
         refreshToken = ""
+        _pairedOrigin = ""
         rawSnapshotObj = nil
         _snapshot = SnapshotData()
         _chargerRows = []
@@ -463,14 +549,16 @@ public final class DomikiaStore {
         syncApiGate()
 
         for key in [
-            "domikia.deviceId", "domikia.actionKeyPolicy", "domikia.actionKeyVersion",
+            "domikia.deviceId", "domikia.actionKeyPolicy", "domikia.actionKeyVersion", "domikia.pairedOrigin",
             "domikia.cachedSnapshotJson", "domikia.cachedChargerRowsJson",
             "domikia.cachedHomeRowsJson", "domikia.cachedAutomationsJson"
         ] {
             defaults.removeObject(forKey: key)
         }
+        ProtectedCacheStore.clearAll()
         KeychainSecretStore.write("accessToken", value: "")
         KeychainSecretStore.write("refreshToken", value: "")
+        DomikiaKeychainCrypto.shared.deleteDeviceKeys()
         activeModelFileUrl = nil
         if let cacheBase = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
             try? FileManager.default.removeItem(at: cacheBase.appendingPathComponent("domikia_models", isDirectory: true))
@@ -513,6 +601,7 @@ public final class DomikiaStore {
             if !savedAccess || !savedRefresh {
                 lastError = "令牌持久化失败，重启后可能需重新配对"
                 toastSeq += 1
+                return false
             }
             return !demoMode
         } catch let apiErr as ApiError {
@@ -547,9 +636,7 @@ public final class DomikiaStore {
             if let obj = try? JSONSerialization.jsonObject(with: snapData) as? [String: Any] {
                 rawSnapshotObj = obj
                 _snapshot = parseSnapshotDict(obj)
-                if let str = String(data: snapData, encoding: .utf8) {
-                    defaults.set(str, forKey: "domikia.cachedSnapshotJson")
-                }
+                ProtectedCacheStore.write("snapshot.json", data: snapData)
                 appleFeatures?.syncChargingLiveActivity(snapshot: _snapshot)
             }
 
@@ -557,16 +644,12 @@ public final class DomikiaStore {
                 let chgData = try await api.fetchMeterRaw(baseUrl: base, alias: "charger", liveFence: fence)
                 guard pGen == pairGen, mGen == modeGen, !demoMode else { return }
                 _chargerRows = parseMeterRows(from: chgData)
-                if let str = String(data: chgData, encoding: .utf8) {
-                    defaults.set(str, forKey: "domikia.cachedChargerRowsJson")
-                }
+                ProtectedCacheStore.write("charger_rows.json", data: chgData)
 
                 let homeData = try await api.fetchMeterRaw(baseUrl: base, alias: "home", liveFence: fence)
                 guard pGen == pairGen, mGen == modeGen, !demoMode else { return }
                 _homeRows = parseMeterRows(from: homeData)
-                if let str = String(data: homeData, encoding: .utf8) {
-                    defaults.set(str, forKey: "domikia.cachedHomeRowsJson")
-                }
+                ProtectedCacheStore.write("home_rows.json", data: homeData)
             }
 
             Task {
@@ -576,9 +659,7 @@ public final class DomikiaStore {
                 let parsed = parseAutomations(from: autoData)
                 self._automations = parsed.rules
                 self._automationRuns = parsed.runs
-                if let str = String(data: autoData, encoding: .utf8) {
-                    self.defaults.set(str, forKey: "domikia.cachedAutomationsJson")
-                }
+                ProtectedCacheStore.write("automations.json", data: autoData)
             }
 
             Task {
@@ -629,13 +710,24 @@ public final class DomikiaStore {
             !s.isEmpty && !s.contains("..") && s.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil
         }
         guard safeToken(pack.id), safeToken(pack.version) else { return }
+        let expectedSha = (pack.assetSha256["usdz"] ?? "").lowercased()
+        guard expectedSha.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else { return }
         let modelDir = cacheBase.appendingPathComponent("domikia_models", isDirectory: true).standardizedFileURL
         try? FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
         let localURL = modelDir.appendingPathComponent("\(pack.id)-\(pack.version).usdz").standardizedFileURL
         guard localURL.path.hasPrefix(modelDir.path + "/") else { return }
-        if !FileManager.default.fileExists(atPath: localURL.path) {
+        var hasValidLocal = false
+        if FileManager.default.fileExists(atPath: localURL.path),
+           let cachedBytes = try? Data(contentsOf: localURL),
+           sha256Hex(cachedBytes) == expectedSha {
+            hasValidLocal = true
+        } else {
+            try? FileManager.default.removeItem(at: localURL)
+        }
+        if !hasValidLocal {
             guard let bytes = try? await api.downloadModelAssetRaw(baseUrl: baseUrl, modelId: pack.id, platform: "ios", liveFence: fence),
-                  !demoMode, pGen == pairGen, mGen == modeGen, !bytes.isEmpty, bytes.count <= 64 * 1024 * 1024 else { return }
+                  !demoMode, pGen == pairGen, mGen == modeGen, !bytes.isEmpty, bytes.count <= 64 * 1024 * 1024,
+                  sha256Hex(bytes) == expectedSha else { return }
             let tmpURL = modelDir.appendingPathComponent(".\(pack.id)-\(pack.version).tmp")
             defer { try? FileManager.default.removeItem(at: tmpURL) }
             try? bytes.write(to: tmpURL, options: .atomic)
@@ -798,7 +890,8 @@ public final class DomikiaStore {
             return
         }
         let modId = jsonStr(frame, "module")
-        guard !modId.isEmpty,
+        let allowedModules: Set<String> = ["vehicle.primary", "charger.primary", "energy.summary", "room.entertainment", "room.living_room"]
+        guard allowedModules.contains(modId),
               var modObj = mods[modId] as? [String: Any],
               var dataObj = modObj["data"] as? [String: Any] else {
             Task { await syncAll(includeMeters: false) }
@@ -829,9 +922,8 @@ public final class DomikiaStore {
         rawSnapshotObj = root
         _snapshot = parseSnapshotDict(root)
 
-        if let serialized = try? JSONSerialization.data(withJSONObject: root),
-           let str = String(data: serialized, encoding: .utf8) {
-            defaults.set(str, forKey: "domikia.cachedSnapshotJson")
+        if let serialized = try? JSONSerialization.data(withJSONObject: root) {
+            ProtectedCacheStore.write("snapshot.json", data: serialized)
         }
         appleFeatures?.syncChargingLiveActivity(snapshot: _snapshot)
     }
@@ -1114,17 +1206,17 @@ public final class DomikiaStore {
     public func syncAutomations(showToastOnErr: Bool = false) async {
         guard !demoMode, isPaired else { return }
         let pGen = pairGen
+        let mGen = modeGen
+        let fence = LiveFence(modeEpoch: mGen, pairEpoch: pGen)
         do {
-            let raw = try await api.fetchAutomationsRaw(baseUrl: endpoints.getBaseUrl())
-            guard pGen == pairGen, !demoMode, isPaired else { return }
+            let raw = try await api.fetchAutomationsRaw(baseUrl: endpoints.getBaseUrl(), liveFence: fence)
+            guard pGen == pairGen, mGen == modeGen, !demoMode, isPaired else { return }
             let parsed = parseAutomations(from: raw)
             _automations = parsed.rules
             _automationRuns = parsed.runs
-            if let str = String(data: raw, encoding: .utf8) {
-                defaults.set(str, forKey: "domikia.cachedAutomationsJson")
-            }
+            ProtectedCacheStore.write("automations.json", data: raw)
         } catch {
-            if showToastOnErr {
+            if showToastOnErr && pGen == pairGen && mGen == modeGen && !demoMode {
                 lastError = formatErr(error, fallback: "读取自动化规则失败")
                 toastSeq += 1
             }
@@ -1150,22 +1242,28 @@ public final class DomikiaStore {
             HapticEngine.trigger(.confirm)
             return true
         }
+        let pGen = pairGen
+        let mGen = modeGen
+        let fence = LiveFence(modeEpoch: mGen, pairEpoch: pGen)
         do {
             let payload = serializeAutomationRule(mutableRule)
             let base = endpoints.getBaseUrl()
             if isCreate || mutableRule.id.isEmpty {
-                _ = try await api.createAutomationRaw(baseUrl: base, payload: payload)
+                _ = try await api.createAutomationRaw(baseUrl: base, payload: payload, liveFence: fence)
             } else {
-                _ = try await api.updateAutomationRaw(baseUrl: base, ruleId: mutableRule.id, payload: payload)
+                _ = try await api.updateAutomationRaw(baseUrl: base, ruleId: mutableRule.id, payload: payload, liveFence: fence)
             }
+            guard pGen == pairGen, mGen == modeGen, !demoMode else { return false }
             await syncAutomations()
             statusBanner = isCreate ? "已创建规则「\(mutableRule.name)」" : "已保存规则「\(mutableRule.name)」"
             toastSeq += 1
             HapticEngine.trigger(.confirm)
             return true
         } catch {
-            lastError = formatErr(error, fallback: "保存规则失败")
-            toastSeq += 1
+            if pGen == pairGen && mGen == modeGen && !demoMode {
+                lastError = formatErr(error, fallback: "保存规则失败")
+                toastSeq += 1
+            }
             return false
         }
     }
@@ -1178,13 +1276,19 @@ public final class DomikiaStore {
             HapticEngine.trigger(.tick)
             return
         }
+        let pGen = pairGen
+        let mGen = modeGen
+        let fence = LiveFence(modeEpoch: mGen, pairEpoch: pGen)
         do {
-            _ = try await api.toggleAutomationRaw(baseUrl: endpoints.getBaseUrl(), ruleId: ruleId, enabled: enabled)
+            _ = try await api.toggleAutomationRaw(baseUrl: endpoints.getBaseUrl(), ruleId: ruleId, enabled: enabled, liveFence: fence)
+            guard pGen == pairGen, mGen == modeGen, !demoMode else { return }
             await syncAutomations()
             HapticEngine.trigger(.tick)
         } catch {
-            lastError = formatErr(error, fallback: "切换规则状态失败")
-            toastSeq += 1
+            if pGen == pairGen && mGen == modeGen && !demoMode {
+                lastError = formatErr(error, fallback: "切换规则状态失败")
+                toastSeq += 1
+            }
         }
     }
 
@@ -1197,16 +1301,22 @@ public final class DomikiaStore {
             HapticEngine.trigger(.confirm)
             return true
         }
+        let pGen = pairGen
+        let mGen = modeGen
+        let fence = LiveFence(modeEpoch: mGen, pairEpoch: pGen)
         do {
-            _ = try await api.deleteAutomationRaw(baseUrl: endpoints.getBaseUrl(), ruleId: ruleId)
+            _ = try await api.deleteAutomationRaw(baseUrl: endpoints.getBaseUrl(), ruleId: ruleId, liveFence: fence)
+            guard pGen == pairGen, mGen == modeGen, !demoMode else { return false }
             await syncAutomations()
             statusBanner = "已删除自动化规则"
             toastSeq += 1
             HapticEngine.trigger(.confirm)
             return true
         } catch {
-            lastError = formatErr(error, fallback: "删除规则失败")
-            toastSeq += 1
+            if pGen == pairGen && mGen == modeGen && !demoMode {
+                lastError = formatErr(error, fallback: "删除规则失败")
+                toastSeq += 1
+            }
             return false
         }
     }
@@ -1241,10 +1351,14 @@ public final class DomikiaStore {
             return
         }
 
+        let pGen = pairGen
+        let mGen = modeGen
+        let fence = LiveFence(modeEpoch: mGen, pairEpoch: pGen)
         busyAction = true
         defer { busyAction = false }
         do {
-            let raw = try await api.runAutomationRaw(baseUrl: endpoints.getBaseUrl(), ruleId: rule.id, dryRun: dryRun)
+            let raw = try await api.runAutomationRaw(baseUrl: endpoints.getBaseUrl(), ruleId: rule.id, dryRun: dryRun, liveFence: fence)
+            guard pGen == pairGen, mGen == modeGen, !demoMode else { return }
             let rec = (try? JSONSerialization.jsonObject(with: raw) as? [String: Any]) ?? [:]
             statusBanner = jsonStr(rec, "summary", fallback: dryRun ? "演练完成" : "规则已执行")
             toastSeq += 1
@@ -1254,9 +1368,11 @@ public final class DomikiaStore {
                 Task { await syncAll(includeMeters: false) }
             }
         } catch {
-            lastError = formatErr(error, fallback: dryRun ? "演练失败" : "执行规则失败")
-            toastSeq += 1
-            HapticEngine.trigger(.failure)
+            if pGen == pairGen && mGen == modeGen && !demoMode {
+                lastError = formatErr(error, fallback: dryRun ? "演练失败" : "执行规则失败")
+                toastSeq += 1
+                HapticEngine.trigger(.failure)
+            }
         }
     }
 

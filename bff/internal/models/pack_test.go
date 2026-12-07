@@ -57,6 +57,9 @@ func TestImportResolveAndDeleteModelPack(t *testing.T) {
 	if summary.ID != "generic-ev" || len(summary.AvailablePlatforms) != 3 {
 		t.Fatalf("unexpected summary: %+v", summary)
 	}
+	if summary.AssetSize["glb"] != int64(len("GLB_BYTES")) || len(summary.AssetSHA256["glb"]) != 64 || len(summary.AssetSHA256["usdz"]) != 64 {
+		t.Fatalf("expected asset size and sha256 digests, got size=%+v sha=%+v", summary.AssetSize, summary.AssetSHA256)
+	}
 
 	glbPath, glbMime, etag1, err := reg.ResolveAsset("generic-ev", "harmony", "")
 	if err != nil {

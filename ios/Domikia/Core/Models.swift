@@ -320,8 +320,8 @@ public struct ValleyTariffStatus: Sendable, Equatable {
     public var windowText: String = "22:00 – 08:00"
     public var nextSwitchText: String = "22:00 转谷"
     public var countdownText: String = ""
-    public var priceText: String = "¥0.6153/度"
-    public var shortBadge: String = "峰 ¥0.6153"
+    public var priceText: String = "¥0.60/度"
+    public var shortBadge: String = "峰 ¥0.60"
 
     public init() {}
 }
@@ -408,11 +408,16 @@ public func jsonStr(_ dict: [String: Any]?, _ key: String, fallback: String = ""
     return s
 }
 
+public func safeRoundedInt(_ d: Double, fallback: Int = 0) -> Int {
+    guard d.isFinite && abs(d) < 9.0e15 else { return fallback }
+    return Int(d.rounded())
+}
+
 public func jsonNum(_ dict: [String: Any]?, _ key: String, fallback: Double = 0) -> Double {
     guard let raw = dict?[key] else { return fallback }
     if let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
         let d = n.doubleValue
-        return d.isNaN ? fallback : d
+        return d.isFinite ? d : fallback
     }
     return fallback
 }
@@ -420,8 +425,7 @@ public func jsonNum(_ dict: [String: Any]?, _ key: String, fallback: Double = 0)
 public func jsonInt(_ dict: [String: Any]?, _ key: String, fallback: Int = 0) -> Int {
     guard let raw = dict?[key] else { return fallback }
     if let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
-        let d = n.doubleValue
-        return d.isNaN ? fallback : Int(d.rounded())
+        return safeRoundedInt(n.doubleValue, fallback: fallback)
     }
     return fallback
 }
@@ -429,7 +433,7 @@ public func jsonInt(_ dict: [String: Any]?, _ key: String, fallback: Int = 0) ->
 public func jsonHasNum(_ dict: [String: Any]?, _ key: String) -> Bool {
     guard let raw = dict?[key] else { return false }
     if let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
-        return !n.doubleValue.isNaN
+        return n.doubleValue.isFinite
     }
     return false
 }
@@ -862,9 +866,8 @@ public func serializeAutomationRule(_ rule: AutomationRule) -> Data {
 
 public func computeValleyTariffStatus(now: Date = Date()) -> ValleyTariffStatus {
     var out = ValleyTariffStatus()
-    var bjCal = Calendar(identifier: .gregorian)
-    bjCal.timeZone = TimeZone(secondsFromGMT: 8 * 3600) ?? .gmt
-    let comps = bjCal.dateComponents([.hour, .minute], from: now)
+    let cal = Calendar.current
+    let comps = cal.dateComponents([.hour, .minute], from: now)
     let curMin = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
     let startMin = 22 * 60
     let endMin = 8 * 60
@@ -879,25 +882,25 @@ public func computeValleyTariffStatus(now: Date = Date()) -> ValleyTariffStatus 
 
     if out.inValley {
         out.tierLabel = "谷电"
-        out.priceText = "¥0.3353/度"
+        out.priceText = "¥0.30/度"
         out.nextSwitchText = "08:00 转峰"
-        out.shortBadge = "谷 ¥0.3353"
+        out.shortBadge = "谷 ¥0.30"
     } else {
         out.tierLabel = "峰电"
-        out.priceText = "¥0.6153/度"
+        out.priceText = "¥0.60/度"
         out.nextSwitchText = "22:00 转谷"
-        out.shortBadge = "峰 ¥0.6153"
+        out.shortBadge = "峰 ¥0.60"
     }
     return out
 }
 
 public struct ModelCameraConfig: Sendable, Equatable {
     public var heroYawDeg: Float = 38.0
-    public var heroPitchDeg: Float = 16.0
-    public var heroDistM: Float = 5.8
-    public var topYawDeg: Float = 0.0
-    public var topPitchDeg: Float = 82.0
-    public var topDistM: Float = 7.6
+    public var heroPitchDeg: Float = 15.0
+    public var heroDistM: Float = 9.2
+    public var topYawDeg: Float = 270.0
+    public var topPitchDeg: Float = 85.0
+    public var topDistM: Float = 12.6
     public var targetYM: Float = 0.54
 }
 
@@ -908,6 +911,8 @@ public struct ModelPackSummary: Sendable, Equatable {
     public var category: String = ""
     public var availablePlatforms: [String] = []
     public var assetPath: String = ""
+    public var assetSha256: [String: String] = [:]
+    public var assetSize: [String: Int] = [:]
     public var camera: ModelCameraConfig = ModelCameraConfig()
     public var parts: [String: String] = [:]
 }
@@ -927,13 +932,24 @@ public func parseModelPacks(from data: Data) -> [ModelPackSummary] {
         if let plats = item["availablePlatforms"] as? [String] {
             out.availablePlatforms = plats
         }
+        if let shaMap = item["assetSha256"] as? [String: String] {
+            out.assetSha256 = shaMap
+        }
+        if let szMap = item["assetSize"] as? [String: Any] {
+            var parsedSizes: [String: Int] = [:]
+            for k in szMap.keys {
+                let val = jsonInt(szMap, k, fallback: 0)
+                if val > 0 { parsedSizes[k] = val }
+            }
+            out.assetSize = parsedSizes
+        }
         if let cam = jsonDict(item["camera"]) {
             out.camera.heroYawDeg = Float(jsonNum(cam, "heroYawDeg", fallback: 38.0))
-            out.camera.heroPitchDeg = Float(jsonNum(cam, "heroPitchDeg", fallback: 16.0))
-            out.camera.heroDistM = Float(jsonNum(cam, "heroDistM", fallback: 5.8))
-            out.camera.topYawDeg = Float(jsonNum(cam, "topYawDeg", fallback: 0.0))
-            out.camera.topPitchDeg = Float(jsonNum(cam, "topPitchDeg", fallback: 82.0))
-            out.camera.topDistM = Float(jsonNum(cam, "topDistM", fallback: 7.6))
+            out.camera.heroPitchDeg = Float(jsonNum(cam, "heroPitchDeg", fallback: 15.0))
+            out.camera.heroDistM = Float(jsonNum(cam, "heroDistM", fallback: 9.2))
+            out.camera.topYawDeg = Float(jsonNum(cam, "topYawDeg", fallback: 270.0))
+            out.camera.topPitchDeg = Float(jsonNum(cam, "topPitchDeg", fallback: 85.0))
+            out.camera.topDistM = Float(jsonNum(cam, "topDistM", fallback: 12.6))
             out.camera.targetYM = Float(jsonNum(cam, "targetYM", fallback: 0.54))
         }
         if let parts = item["parts"] as? [String: String] {

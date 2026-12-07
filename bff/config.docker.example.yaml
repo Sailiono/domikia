@@ -5,10 +5,9 @@ server:
   admin_listen: "127.0.0.1:8091"
   public_base_urls:
     - "https://domikia.example.com"
-  # Add your reverse proxy container/gateway IP when behind Nginx/Caddy.
+  # Add exact reverse-proxy IP or CIDR (e.g. "172.18.0.2" or "172.18.0.0/24") when behind Nginx/Caddy.
   trusted_proxy_ips:
     - "127.0.0.1"
-    - "172.17.0.1"
   allowed_origins:
     - "https://domikia.example.com"
   sqlite_path: "/data/domikia.db"
@@ -17,8 +16,8 @@ server:
   min_client_version: "1.0.0"
 
 home_assistant:
-  ws_url: "ws://homeassistant.local:8123/api/websocket"
-  rest_url: "http://homeassistant.local:8123"
+  ws_url: "wss://homeassistant.local:8123/api/websocket"   # Use ws:// only on isolated loopback or trusted LAN dev
+  rest_url: "https://homeassistant.local:8123"             # Use http:// only on isolated loopback or trusted LAN dev
   token_env: "DOMIKIA_HA_TOKEN"
   token_file: ""
 
@@ -31,7 +30,7 @@ resources:
     title: "Home EVSE"
   meters:
     home_fast_charge_ref_rmb: 1.20
-    home_valley_price_rmb: 0.3353
+    home_valley_price_rmb: 0.30
 
 rooms:
   - id: "living_room"

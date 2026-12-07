@@ -25,7 +25,6 @@ const (
 var (
 	hhmmRe   = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d$`)
 	ruleIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{3,48}$`)
-	cstZone  = time.FixedZone("CST", 8*3600)
 )
 
 type TriggerSpec struct {
@@ -51,6 +50,7 @@ type ActionSpec struct {
 
 type RuleDTO struct {
 	ID              string          `json:"id"`
+	OwnerDeviceID   string          `json:"ownerDeviceId,omitempty"`
 	Name            string          `json:"name"`
 	Description     string          `json:"description"`
 	Category        string          `json:"category"`
@@ -80,6 +80,7 @@ type Engine struct {
 	proj     *projection.Engine
 	exec     *commands.Executor
 	nowFn    func() int64
+	loc      *time.Location
 	mu       sync.Mutex
 	inFlight map[string]bool
 
@@ -104,8 +105,16 @@ func NewEngine(st *store.Store, proj *projection.Engine, exec *commands.Executor
 		proj:        proj,
 		exec:        exec,
 		nowFn:       func() int64 { return time.Now().Unix() },
+		loc:         time.Local,
 		inFlight:    make(map[string]bool),
 		firedMinute: make(map[string]string),
+	}
+}
+
+// SetLocation configures the timezone used by schedule, valley-TOU, and evening-window evaluations.
+func (e *Engine) SetLocation(loc *time.Location) {
+	if loc != nil {
+		e.loc = loc
 	}
 }
 
@@ -214,7 +223,7 @@ func (e *Engine) ListRuns(limit int) ([]store.AutomationRun, error) {
 	return e.store.ListAutomationRuns(limit)
 }
 
-func (e *Engine) ValidateAndSave(dto RuleDTO, isCreate bool) (RuleDTO, error) {
+func (e *Engine) ValidateAndSave(actorDeviceID string, dto RuleDTO, isCreate bool) (RuleDTO, error) {
 	dto.Name = strings.TrimSpace(dto.Name)
 	dto.Description = strings.TrimSpace(dto.Description)
 	if dto.Name == "" || utf8.RuneCountInString(dto.Name) > 48 {
@@ -258,6 +267,7 @@ func (e *Engine) ValidateAndSave(dto RuleDTO, isCreate bool) (RuleDTO, error) {
 	}
 
 	now := e.nowFn()
+	dto.OwnerDeviceID = strings.TrimSpace(actorDeviceID)
 	if isCreate {
 		if dto.ID == "" {
 			dto.ID = fmt.Sprintf("auto_%d", time.Now().UnixNano())
@@ -316,8 +326,8 @@ func (e *Engine) ValidateAndSave(dto RuleDTO, isCreate bool) (RuleDTO, error) {
 	return recordToDTO(saved)
 }
 
-func (e *Engine) ToggleRule(id string, enabled bool) (RuleDTO, error) {
-	rec, err := e.store.SetAutomationEnabled(id, enabled, e.nowFn())
+func (e *Engine) ToggleRule(actorDeviceID, id string, enabled bool) (RuleDTO, error) {
+	rec, err := e.store.SetAutomationEnabledWithOwner(id, strings.TrimSpace(actorDeviceID), enabled, e.nowFn())
 	if err != nil {
 		return RuleDTO{}, err
 	}
@@ -379,11 +389,11 @@ func (e *Engine) EvaluateTick(ctx context.Context, nowUnix int64) int {
 	curCabTemp, okCabTemp := freshFloat(vehSnap, hasVeh, "cabinTempC", nowUnix, true)
 	curSoc, okSoc := freshFloat(vehSnap, hasVeh, "socPct", nowUnix, true)
 
-	cstNow := time.Unix(nowUnix, 0).In(cstZone)
-	curHHMM := cstNow.Format("15:04")
-	curDateMin := cstNow.Format("2006-01-02 15:04")
-	curWeekday := int(cstNow.Weekday())
-	inValley := isShanghaiValley(cstNow)
+	localNow := time.Unix(nowUnix, 0).In(e.loc)
+	curHHMM := localNow.Format("15:04")
+	curDateMin := localNow.Format("2006-01-02 15:04")
+	curWeekday := int(localNow.Weekday())
+	inValley := isValleyWindow(localNow)
 
 	e.mu.Lock()
 	if !e.prevInitialized {
@@ -432,6 +442,12 @@ func (e *Engine) EvaluateTick(ctx context.Context, nowUnix int64) int {
 	for _, rec := range records {
 		if !rec.Enabled {
 			continue
+		}
+		if rec.OwnerDeviceID != "" {
+			if _, devErr := e.store.GetActiveDevice(rec.OwnerDeviceID); devErr != nil {
+				_, _ = e.store.SetAutomationEnabled(rec.ID, false, nowUnix)
+				continue
+			}
 		}
 		dto, err := recordToDTO(rec)
 		if err != nil {
@@ -568,7 +584,7 @@ func (e *Engine) checkConditions(conds []ConditionSpec, nowUnix int64) (bool, st
 	}
 	vehSnap, hasVeh := e.proj.Module("vehicle.primary")
 	chgSnap, hasChg := e.proj.Module("charger.primary")
-	cstNow := time.Unix(nowUnix, 0).In(cstZone)
+	localNow := time.Unix(nowUnix, 0).In(e.loc)
 
 	for _, c := range conds {
 		switch c.Kind {
@@ -593,11 +609,11 @@ func (e *Engine) checkConditions(conds []ConditionSpec, nowUnix int64) (bool, st
 				return false, "家充桩未插枪"
 			}
 		case "in_valley":
-			if !isShanghaiValley(cstNow) {
+			if !isValleyWindow(localNow) {
 				return false, "当前非谷电时段 (22:00–08:00)"
 			}
 		case "evening_window":
-			min := cstNow.Hour()*60 + cstNow.Minute()
+			min := localNow.Hour()*60 + localNow.Minute()
 			if min < 18*60 || min > 23*60+30 {
 				return false, "当前不在夜间迎宾时段 (18:00–23:30)"
 			}
@@ -737,6 +753,7 @@ func dtoToRecord(dto RuleDTO) (store.AutomationRule, error) {
 	}
 	return store.AutomationRule{
 		ID:              dto.ID,
+		OwnerDeviceID:   dto.OwnerDeviceID,
 		Name:            dto.Name,
 		Description:     dto.Description,
 		Category:        dto.Category,
@@ -775,6 +792,7 @@ func recordToDTO(rec store.AutomationRule) (RuleDTO, error) {
 	}
 	return RuleDTO{
 		ID:              rec.ID,
+		OwnerDeviceID:   rec.OwnerDeviceID,
 		Name:            rec.Name,
 		Description:     rec.Description,
 		Category:        rec.Category,
@@ -792,7 +810,7 @@ func recordToDTO(rec store.AutomationRule) (RuleDTO, error) {
 	}, nil
 }
 
-func isShanghaiValley(t time.Time) bool {
+func isValleyWindow(t time.Time) bool {
 	h := t.Hour()
 	return h >= 22 || h < 8
 }

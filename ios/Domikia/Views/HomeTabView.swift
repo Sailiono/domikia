@@ -92,9 +92,9 @@ struct HomeTabView: View {
     }
 
     private func primaryRangeKm(_ v: VehicleState) -> Int {
-        if v.personalizedRangeKm > 0 { return Int(v.personalizedRangeKm.rounded()) }
-        if v.comprehensiveRangeKm > 0 { return Int(v.comprehensiveRangeKm.rounded()) }
-        return Int(v.cltcRangeKm.rounded())
+        if v.personalizedRangeKm > 0 { return safeRoundedInt(v.personalizedRangeKm) }
+        if v.comprehensiveRangeKm > 0 { return safeRoundedInt(v.comprehensiveRangeKm) }
+        return safeRoundedInt(v.cltcRangeKm)
     }
 
     private func heroTempText(_ v: VehicleState) -> String {
@@ -109,7 +109,7 @@ struct HomeTabView: View {
         if v.charging {
             parts.append(v.chargePowerKw > 0.05 ? String(format: "充电中 %.1f kW", v.chargePowerKw) : "正在充电")
         } else if v.moving {
-            parts.append(v.speedKmh > 0.5 ? "行驶中 \(Int(v.speedKmh.rounded())) km/h" : "行驶中")
+            parts.append(v.speedKmh > 0.5 ? "行驶中 \(safeRoundedInt(v.speedKmh)) km/h" : "行驶中")
         } else if v.hasLocked {
             parts.append(v.locked ? "已锁车" : "未锁车")
         } else {
@@ -122,16 +122,16 @@ struct HomeTabView: View {
             parts.append("外部插件直连")
         }
         if v.hasPm25 && v.insidePm25 >= 0 {
-            parts.append("PM2.5 \(Int(v.insidePm25.rounded()))")
+            parts.append("PM2.5 \(safeRoundedInt(v.insidePm25))")
         }
         return parts.joined(separator: " · ")
     }
 
     private func unifiedChargeSubtitle() -> String {
-        let tgt = Int((charger.targetSocPct > 0 ? charger.targetSocPct : vehicle.limitSocPct).rounded())
+        let tgt = safeRoundedInt(charger.targetSocPct > 0 ? charger.targetSocPct : vehicle.limitSocPct, fallback: 90)
         if vehicle.charging || charger.charging {
             let kw = charger.powerKw > 0.05 ? charger.powerKw : vehicle.chargePowerKw
-            let tail = "\(Int(vehicle.socPct.rounded()))% → \(tgt)%"
+            let tail = "\(safeRoundedInt(vehicle.socPct))% → \(tgt)%"
             return kw > 0.05 ? String(format: "正在充电 %.1f kW · %@", kw, tail) : "正在充电 · \(tail)"
         }
         return "\(charger.statusDesc) · 目标 \(tgt)% · \(charger.mode)"
@@ -182,7 +182,7 @@ struct HomeTabView: View {
             HapticEngine.trigger(.tick)
             readonlyTipTask?.cancel()
             withAnimation(DomikiaSprings.interactive) {
-                readonlyTipText = "已同步实时遥测，写入待车端接口验证后开放"
+                readonlyTipText = "已同步实时遥测，当前控制为只读状态"
             }
             readonlyTipTask = Task {
                 try? await Task.sleep(for: .seconds(2.2))
@@ -206,7 +206,7 @@ struct HomeTabView: View {
 
     private var currentFridgeTargetC: Int {
         let fallback = fridgeModeNormalized == "cool" ? fridgeCoolTempC : fridgeWarmTempC
-        let raw = vehicle.hasFridgeTargetTemp ? Int(vehicle.fridgeTargetTempC.rounded()) : fallback
+        let raw = vehicle.hasFridgeTargetTemp ? safeRoundedInt(vehicle.fridgeTargetTempC, fallback: fallback) : fallback
         if (fridgeMinTempC ... fridgeMaxTempC).contains(raw) { return raw }
         return fallback
     }
@@ -275,6 +275,13 @@ struct HomeTabView: View {
                 syncedTargetTemp = selectedTargetTemp
             }
         }
+        .onChange(of: vehicle.targetTempC) { _, val in
+            if val >= 16 && val <= 31 {
+                withAnimation(DomikiaSprings.interactive) {
+                    selectedTargetTemp = val
+                }
+            }
+        }
         .onChange(of: climateOpenTick) { _, tick in
             if tick > 0 {
                 withAnimation(DomikiaSprings.interactive) {
@@ -296,7 +303,7 @@ struct HomeTabView: View {
                 demoMode: store.demoMode,
                 isWideLayout: isWideLayout,
                 sunshadePosPct: effectiveSunshadePct,
-                stageHeight: 246,
+                stageHeight: isWideLayout ? 196 : 246,
                 sentryActive: vehicle.sentryActive,
                 pendingActionKey: store.pendingActionKey,
                 isTabActive: isTabActive,
@@ -530,6 +537,7 @@ struct HomeTabView: View {
                         .font(.system(size: 22, weight: .bold))
                         .monospacedDigit()
                         .foregroundStyle(palette.inkPrimary)
+                        .contentTransition(.numericText(value: selectedTargetTemp))
                     Text("设定温度")
                         .font(.system(size: 10.5))
                         .foregroundStyle(palette.inkMuted)

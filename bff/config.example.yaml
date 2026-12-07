@@ -18,8 +18,8 @@ server:
   min_client_version: "1.0.0"
 
 home_assistant:
-  ws_url: "ws://homeassistant.local:8123/api/websocket"
-  rest_url: "http://homeassistant.local:8123"
+  ws_url: "wss://homeassistant.local:8123/api/websocket"   # Use ws:// only on isolated loopback or trusted LAN dev
+  rest_url: "https://homeassistant.local:8123"             # Use http:// only on isolated loopback or trusted LAN dev
   token_env: "DOMIKIA_HA_TOKEN"
   token_file: ""
 
@@ -92,7 +92,7 @@ resources:
     charger_monthly_list: "sensor.grid_charger_recent_12_monthly"
     home_monthly_list: "sensor.grid_home_recent_12_monthly"
     home_fast_charge_ref_rmb: 1.20
-    home_valley_price_rmb: 0.3353
+    home_valley_price_rmb: 0.30
 
   entertainment:
     pc_online: "binary_sensor.home_pc_online"
@@ -112,8 +112,8 @@ resources:
       night: "switch.ent_mode_night"
     tv_player: "media_player.entertainment_oled"
     tv_remote: "remote.entertainment_oled"
-    atv_player: "media_player.entertainment_appletv"
-    atv_remote: "remote.entertainment_appletv"
+    atv_player: "media_player.entertainment_media_box"
+    atv_remote: "remote.entertainment_media_box"
     atv_keyboard_focus: "binary_sensor.entertainment_keyboard_focus"
     speaker_player: "media_player.entertainment_speaker"
 

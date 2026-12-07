@@ -159,10 +159,10 @@ struct AutomationTabView: View {
         case "schedule": return "定时 \(t.timeHhmm)"
         case "tou_valley": return "22:00 转谷电"
         case "geofence": return t.zone == "home" ? "定位回到家中" : "定位离开家中"
-        case "temp_below": return "车外 ≤ \(Int(t.thresholdC.rounded()))°C"
-        case "temp_above": return "座舱 ≥ \(Int(t.thresholdC.rounded()))°C"
+        case "temp_below": return "车外 ≤ \(safeRoundedInt(t.thresholdC))°C"
+        case "temp_above": return "座舱 ≥ \(safeRoundedInt(t.thresholdC))°C"
         case "charger_plugged": return "检测到插枪"
-        case "vehicle_soc_below": return "电量 ≤ \(Int(t.socPct.rounded()))%"
+        case "vehicle_soc_below": return "电量 ≤ \(safeRoundedInt(t.socPct))%"
         default: return "仅手动触发"
         }
     }

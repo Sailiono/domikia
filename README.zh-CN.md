@@ -84,7 +84,7 @@ go run ./cmd/domikia-bff --config ./config.example.yaml --demo
 
 - `server.public_base_urls` 与 `server.allowed_origins`：填入客户端实际访问的外部 HTTPS 地址（以及本地开发 HTTP 地址）。
 - `server.trusted_proxy_ips`：当位于 Nginx / Caddy 等反向代理后方时，加入代理所在网段/网关 IP。
-- `home_assistant`：配置 `ws_url`、`rest_url`，并通过环境变量 `DOMIKIA_HA_TOKEN`（或 `token_file`）提供 Home Assistant 长效访问令牌。
+- `home_assistant`：配置 `ws_url`（生产环境推荐 `wss://`）、`rest_url`（生产环境推荐 `https://`；`ws://` / `http://` 仅用于隔离回环或受信局域网开发），并通过环境变量 `DOMIKIA_HA_TOKEN`（或 `token_file`）提供 Home Assistant 长效访问令牌。
 - `resources` 与 `rooms`：将你的车辆、充电桩、电网电表、影音设备实体 ID 与房间卡片映射到 Domikia 契约字段。
 
 ### 2. 生产 Docker 启动建议
@@ -92,14 +92,14 @@ go run ./cmd/domikia-bff --config ./config.example.yaml --demo
 编辑 [docker-compose.yml](docker-compose.yml)：
 
 1. 去掉 `command` 中的 `--demo`（及 `--demo-fixture`），改为指向挂载配置 `["--config", "/data/config.yaml"]`。
-2. 挂载只读配置与独立的生产数据卷（例如 `./config.yaml:/data/config.yaml:ro` 和 `domikia_live_data:/data`），并通过环境文件传入 `DOMIKIA_HA_TOKEN`。
+2. 挂载只读配置与独立的生产数据卷（例如 `./config.yaml:/data/config.yaml:ro` 和 `domikia_live_data:/data`），并通过环境文件传入 `DOMIKIA_HA_TOKEN`（可选设置 `DOMIKIA_ADMIN_TOKEN` 为本地管理接口启用 Bearer 鉴权）。
 3. 使用 Nginx / Caddy 配置 TLS 证书，将 `https://` 与 WebSocket `wss://` 流量反代至 `127.0.0.1:8090`；管理端口 `8091` 保持回环隔离，需要管理时通过 SSH 端口转发或 `docker compose exec` 访问，严禁直接暴露到公网。
 
 ## 客户端构建与配对
 
 ### iOS 客户端
 
-> 依赖包含 **iOS 27.0 SDK** 的 Xcode 27（用于 RealityKit `EnvironmentResource(equirectangular:options:)` API）以及 [XcodeGen](https://github.com/yonaskolb/XcodeGen)。
+> 展示视频基于 iOS 26 真机实录；工程编译依赖包含 **iOS 27.0 SDK** 的 Xcode 27（用于 [ios/project.yml](ios/project.yml) 指定的 RealityKit `EnvironmentResource(equirectangular:options:)` 等新版 SDK 接口）以及 [XcodeGen](https://github.com/yonaskolb/XcodeGen)。
 
 ```bash
 cd ios
@@ -111,7 +111,7 @@ open Domikia.xcodeproj
 ### HarmonyOS 客户端
 
 1. 使用 **DevEco Studio** 打开 [harmony/](harmony/) 目录。
-2. 在项目结构 / `build-profile.json5` 中配置你的鸿蒙开发者签名证书。
+2. 将你的鸿蒙签名证书与 Profile 放在已忽略提交的 `harmony/.sign/` 目录（切勿把任何个人签名凭据或证书路径提交到跟踪文件 `harmony/build-profile.json5`）。
 3. 构建并运行 `entry` 模块到真机或模拟器。
 
 ### 配对与离线演示
@@ -123,15 +123,15 @@ open Domikia.xcodeproj
 
 - **运行充电桩 Mock Provider**：
   ```bash
-  python3 examples/mock-evse-provider/server.py --port 8092 --token demo-provider-token
+  python3 examples/mock-evse-provider/server.py --port 8092 --token "$(openssl rand -hex 16)"
   ```
-  在 `bff/config.yaml` 中开启 `direct_charger.enabled: true`，将 `base_url` 指向 `http://127.0.0.1:8092`，`token_file` 指向保存了 `demo-provider-token` 的文件（详见 [examples/mock-evse-provider/README.md](examples/mock-evse-provider/README.md)）。
+  在 `bff/config.yaml` 中开启 `direct_charger.enabled: true`，将 `base_url` 指向 `http://127.0.0.1:8092`，`token_file` 指向保存了上述随机令牌的文件（详见 [examples/mock-evse-provider/README.md](examples/mock-evse-provider/README.md)）。
 - **构建并打包跨平台 3D 模型包**（当本机安装 Blender 时，会同时自动生成 `.usdz` 并打包进 `.zip`）：
   ```bash
   python3 tools/generate_generic_ev_glb.py --out /tmp/generic_ev.glb
-  python3 tools/pack_model.py --glb /tmp/generic_ev.glb --id generic-ev --name "Generic EV" --out /tmp/generic-ev-pack.zip
+  python3 tools/pack_model.py --glb /tmp/generic_ev.glb --id generic-ev --name "Generic EV" --author "Domikia Community" --license "CC0-1.0" --out /tmp/generic-ev-pack.zip
   ```
-  在管理后台（或 `POST /admin/v1/models`）上传 `/tmp/generic-ev-pack.zip` 后，iOS 客户端会自动拉取 `.usdz`，HarmonyOS 客户端会自动拉取 `.glb`（统一入口 `/v1/models/{id}/asset`）。
+  在管理后台（或 `POST /admin/v1/models`）上传 `/tmp/generic-ev-pack.zip` 后，iOS 客户端会自动拉取 `.usdz`，HarmonyOS 客户端会自动拉取 `.glb` 并完成 SHA-256 完整性校验（统一入口 `/v1/models/{id}/asset`）。
 
 ## API 与安全模型速查
 
@@ -151,8 +151,8 @@ open Domikia.xcodeproj
 
 ### 安全边界说明
 
-- **传输安全**：明文 HTTP（如 `http://domikia.local:8090` 或 `http://127.0.0.1:8090`）仅用于受信任局域网或本机开发。生产环境请部署于 HTTPS / WSS 反向代理之后；客户端一旦配置自定义网关地址，绝不会静默回落到局域网明文 HTTP。
-- **L3 硬件密钥边界**：官方 iOS 与 HarmonyOS 客户端通过 Secure Enclave / HUKS 生物识别提示保护 `biometric_v2` 动作私钥。服务端验证已注册 P-256 公钥持有权与挑战签名（针对不可信第三方自制客户端的服务端强制 App Attest / HUKS 硬件证书证明暂未实现）。
+- **传输安全**：客户端默认拒绝非回环主机的明文 `http://` 与 `ws://`（除非开发者在设置中显式开启「允许局域网明文 HTTP」）。生产环境请部署于 HTTPS / WSS 反向代理之后，并建议 Home Assistant 上游链路同样启用 `wss://` / `https://`；配对完成后客户端自动锁定 `pairedOrigin`，拒绝向其他域名发送令牌。
+- **L3 硬件密钥边界**：官方 iOS 与 HarmonyOS 客户端通过 Secure Enclave / HUKS 生物识别提示保护 `biometric_v2` 动作私钥（HarmonyOS 强制要求 `ATL3+` 人脸或指纹，禁用降级或密码兜底）。服务端验证已注册 P-256 公钥持有权与挑战签名（针对不可信第三方自制客户端的服务端强制 App Attest / HUKS 硬件证书证明暂未实现）。
 
 ## 常见问题（FAQ）
 
@@ -166,6 +166,6 @@ open Domikia.xcodeproj
 ## 贡献与开源协议
 
 - 提交代码或 Adapter 前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)（包含反逆向/版权素材/隐私合规要求及本地自检命令）。
-- 本项目基于 [Apache License 2.0](LICENSE) 开源，仅用于个人智能家居、能源监控与标准开放协议自动化场景；接入任何外部数据源或 3D 资源包时，请自行确保遵守相关法律法规与第三方服务条款。
+- 本项目基于 [Apache License 2.0](LICENSE) 开源；依赖署名与内嵌素材来源详见 [NOTICE](NOTICE) 与 [ASSETS.md](ASSETS.md)。用户接入外部数据源、适配器或第三方 3D 资源包时，请自行确保遵守相关法律法规与第三方服务条款。
 - **不提供任何车辆控车连接方式**：本开源仓库**不提供、不内置、也不分发任何针对特定品牌或车型的车辆连接方式、车联网协议、私有控车接口或实车远程控制实现**。Domikia 仅提供开放 JSON 契约、自托管网关框架与跨端客户端界面；用户如需接入自有设备，请自行基于公开标准协议（如 Home Assistant、OCPP、MQTT、Modbus、OBD-II 或官方公开 API）合法合规地自行集成。
 - **演示素材与商标免责声明**：仓库演示视频与截图中展示的车辆外观、演示车牌（`沪A·888888`）、控车交互、电量、电费及智能家居状态均为**本地演示模式下的模拟示例**，仅用于直观展示界面交互与开放契约能力，**不代表任何汽车厂商、充电桩厂商或智能家居品牌的官方合作、授权、赞助或背书**；相关商标与外观知识产权均归各自权利人所有。本开源仓库仅包含程序化生成的通用开源 3D 车模（`generic_ev`）。

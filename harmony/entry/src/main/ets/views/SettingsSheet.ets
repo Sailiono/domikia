@@ -20,17 +20,22 @@ export struct SettingsSheet {
   @Prop actionKeyVersion: number = 1;
   @Prop foldLabel: string = '外屏';
   @Prop isDark: boolean = true;
-  @Prop demoMode: boolean = false;
+  @Prop @Watch('onDemoModeChange') demoMode: boolean = false;
   @Prop themeMode: string = 'auto';
   @Prop handOverride: string = 'auto';
   @Prop handStatusText: string = '智感 · 待识别';
   @Prop liveViewStatusText: string = '检测中';
   @Prop snapshot: SnapshotData = new SnapshotData();
 
+  @StorageProp('domikiaAllowInsecureLanHttp') private allowInsecureLanHttp: boolean = false;
   @State private customUrl: string = DomikiaStore.getInstance().getCustomBaseUrl();
   @State private liveViewMsg: string = '';
   @State private entered: boolean = false;
   onClose: () => void = () => {};
+
+  onDemoModeChange(): void {
+    this.customUrl = DomikiaStore.getInstance().getCustomBaseUrl();
+  }
 
   private readonly themeModes: Array<[string, string]> = [
     ['auto', '自动'],
@@ -376,7 +381,7 @@ export struct SettingsSheet {
           .shadow({ radius: 6, color: this.pal().cardShadow, offsetY: 1 })
 
           // Fallback Tunnel
-          Column({ space: 6 }) {
+          Column({ space: 8 }) {
             Text('保底隧道 URL')
               .fontSize(11)
               .fontColor(this.pal().inkSecondary)
@@ -389,10 +394,29 @@ export struct SettingsSheet {
               .backgroundColor(this.pal().cardFill)
               .border({ width: 0.5, color: this.pal().border })
               .borderRadius(10)
+              .enabled(!this.demoMode)
+              .opacity(this.demoMode ? 0.6 : 1)
               .onChange((v: string) => {
-                this.customUrl = v;
-                DomikiaStore.getInstance().setCustomBaseUrl(v);
+                if (!this.demoMode) {
+                  this.customUrl = v;
+                  DomikiaStore.getInstance().setCustomBaseUrl(v);
+                }
               })
+
+            if (!this.demoMode) {
+              Row() {
+                Text('允许局域网明文 HTTP（仅开发调试）')
+                  .fontSize(11.5)
+                  .fontColor(this.pal().inkSecondary)
+                Blank()
+                Toggle({ type: ToggleType.Switch, isOn: this.allowInsecureLanHttp })
+                  .selectedColor(this.pal().amber)
+                  .onChange((isOn: boolean) => {
+                    DomikiaStore.getInstance().setAllowInsecureLanHttp(isOn);
+                  })
+              }
+              .width('100%')
+            }
           }
 
           Button('退出配对')

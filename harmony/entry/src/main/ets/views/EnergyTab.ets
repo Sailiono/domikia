@@ -40,20 +40,20 @@ export struct EnergyTab {
     return getPalette(this.isDark);
   }
 
-  private nowMinutesShanghai(): number {
+  private nowMinutesLocal(): number {
     // Include minuteTick dependency so periodic updates refresh countdown cleanly.
     const _tick = this.minuteTick;
-    const utcMin = Math.floor(Date.now() / 60000) + 480 + (_tick >= 0 ? 0 : 0);
-    return ((utcMin % 1440) + 1440) % 1440;
+    const now = new Date();
+    return now.getHours() * 60 + now.getMinutes() + (_tick < 0 ? 0 : 0);
   }
 
   private isValleyNow(): boolean {
-    const mins = this.nowMinutesShanghai();
+    const mins = this.nowMinutesLocal();
     return mins >= 22 * 60 || mins < 8 * 60;
   }
 
   private periodCountdown(): string {
-    const mins = this.nowMinutesShanghai();
+    const mins = this.nowMinutesLocal();
     let remMin = 0;
     if (mins >= 22 * 60) {
       remMin = 24 * 60 - mins + 8 * 60;
@@ -85,7 +85,7 @@ export struct EnergyTab {
     if (cur >= tgt) {
       return '已达目标';
     }
-    const rate = this.isValleyNow() ? 0.3353 : 0.5653;
+    const rate = this.isValleyNow() ? 0.30 : 0.60;
     const eff = this.snapshot.charger.efficiencyPct > 50 ? this.snapshot.charger.efficiencyPct / 100.0 : 0.914;
     const estRmb = Math.max(0.5, ((tgt - cur) * 0.82 / eff) * rate);
     return `补至 ${tgt}% 约 ¥${estRmb.toFixed(1)}`;
@@ -145,7 +145,7 @@ export struct EnergyTab {
             .backgroundColor('#FFFFFF')
             .border({ width: 2.2, color: this.isValleyNow() ? this.pal().teal : this.pal().amber })
             .shadow({ radius: 6, color: this.pal().cardShadow })
-            .margin({ left: `${Math.min(96, Math.max(1, Math.round((this.nowMinutesShanghai() / 1440) * 100)))}%` })
+            .margin({ left: `${Math.min(96, Math.max(1, Math.round((this.nowMinutesLocal() / 1440) * 100)))}%` })
         }
         .width('100%')
         .height(12)
@@ -381,7 +381,7 @@ export struct EnergyTab {
           .height(7)
           .fill(this.isValleyNow() ? this.pal().teal : this.pal().amber)
           .flexShrink(0)
-        Text(`${this.isValleyNow() ? '谷电 ¥0.3353/度' : '峰电 ¥0.5653/度'} · ${this.periodCountdown()}`)
+        Text(`${this.isValleyNow() ? '谷电 ¥0.30/度' : '峰电 ¥0.60/度'} · ${this.periodCountdown()}`)
           .fontSize(11.5)
           .minFontSize(9.5)
           .maxFontSize(11.5)

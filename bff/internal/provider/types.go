@@ -85,11 +85,12 @@ type VehicleSnapshot struct {
 	MeasuredAt             *int64              `json:"measuredAt"`
 	ReceivedAt             int64               `json:"receivedAt"`
 	Moving                 bool                `json:"moving"`
-	MoveStatus             int                 `json:"moveStatus"`
+	Parked                 *bool               `json:"parked"`
+	MoveStatus             *int                `json:"moveStatus"`
 	MoveStatusKnown        bool                `json:"moveStatusKnown"`
-	SpeedKmh               float64             `json:"speedKmh"`
+	SpeedKmh               *float64            `json:"speedKmh"`
 	SpeedKnown             bool                `json:"speedKnown"`
-	Gear                   int                 `json:"gear"`
+	Gear                   *int                `json:"gear"`
 	GearKnown              bool                `json:"gearKnown"`
 	ChargePowerKw          *float64            `json:"chargePowerKw"`
 	ChargeVoltageV         *float64            `json:"chargeVoltageV"`

@@ -31,7 +31,19 @@ func TestDirectChargerPollAndAction(t *testing.T) {
 			return
 		}
 		switch r.URL.Path {
-		case "/v1/state":
+		case "/v1/manifest":
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"schemaVersion": 1,
+			"id":            "mock-evse",
+			"name":          "Mock EVSE",
+			"version":       "1.0.0",
+			"kind":          "energy.evse",
+			"capabilities": []map[string]any{
+				{"actionId": "start", "label": "Start", "level": "L2", "confirm": "slide", "requiresPrecondition": true},
+			},
+		})
+		return
+	case "/v1/state":
 			charging := started
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"connected":  true,
@@ -71,11 +83,14 @@ func TestDirectChargerPollAndAction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := cli.FetchManifest(context.Background()); err != nil || !cli.ManifestReady() {
+		t.Fatalf("expected valid charger manifest, err=%v ready=%v", err, cli.ManifestReady())
+	}
 	snap, err := cli.PollOnce(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !snap.Connected || !snap.Plugged || snap.Charging == nil || *snap.Charging {
+	if !snap.Connected || snap.Plugged == nil || !*snap.Plugged || snap.Charging == nil || *snap.Charging {
 		t.Fatalf("unexpected initial snap: %+v", snap)
 	}
 	if snap.GuestAllow != nil {
@@ -115,5 +130,34 @@ func TestDirectChargerEmptyTokenAnd504Uncertain(t *testing.T) {
 	var ind interface{ IsIndeterminate() bool }
 	if !errors.As(err, &ind) || !ind.IsIndeterminate() {
 		t.Fatalf("expected 504 response to return indeterminate error, got %v", err)
+	}
+}
+
+func TestDirectChargerKindMismatchAndMissingOKUncertain(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/manifest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"schemaVersion": 1, "id": "wrong-kind", "name": "Wrong", "version": "1.0.0",
+				"kind": "telemetry.mobility", "capabilities": []any{},
+			})
+		case "/v1/actions/start":
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": "missing ok and uncertain"})
+		}
+	}))
+	defer ts.Close()
+	tokFile := filepath.Join(t.TempDir(), "charger.token")
+	_ = os.WriteFile(tokFile, []byte("tok"), 0o600)
+	cli, err := charger.NewClient(ts.URL, tokFile, time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.FetchManifest(context.Background()); err == nil || cli.ManifestReady() {
+		t.Fatal("expected manifest kind mismatch to fail closed")
+	}
+	err = cli.ExecuteAction(context.Background(), "start", nil)
+	var ind interface{ IsIndeterminate() bool }
+	if !errors.As(err, &ind) || !ind.IsIndeterminate() {
+		t.Fatalf("expected missing ok/uncertain in 200 reply to return indeterminate error, got %v", err)
 	}
 }

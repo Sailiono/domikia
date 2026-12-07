@@ -11,7 +11,7 @@
     "required": ["ocpp_listen_port"],
     "properties": {
       "ocpp_listen_port": { "type": "integer", "default": 9000 },
-      "price_valley_rmb": { "type": "number", "default": 0.3353 }
+      "price_valley_rmb": { "type": "number", "default": 0.30 }
     }
   },
   "capabilities": [

@@ -188,7 +188,7 @@ export struct HomeTab {
     if (!this.demoMode) {
       DomikiaStore.getInstance().triggerHaptic(10);
       promptAction.showToast({
-        message: '已同步实时遥测，写入待车端接口验证后开放',
+        message: '已同步实时遥测，当前控制为只读状态',
         duration: 2000
       });
       return;

@@ -5,7 +5,7 @@ Reference adapter implementing **Domikia Provider Protocol v1** (`contract/schem
 ## Run
 
 ```bash
-python3 server.py --host 127.0.0.1 --port 8092 --token demo-provider-token
+python3 server.py --host 127.0.0.1 --port 8092 --token "$(openssl rand -hex 16)"
 ```
 
-Then enable `direct_charger` in your `bff/config.yaml` (pointing `token_file` to a file containing `demo-provider-token`).
+Then enable `direct_charger` in your `bff/config.yaml` (pointing `token_file` to a file containing the same bearer token).

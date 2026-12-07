@@ -68,9 +68,9 @@ func feedParkedVehicle(proj *projection.Engine, now int64, home, locked, moving 
 		Home:            &home,
 		Locked:          &locked,
 		Moving:          moving,
-		MoveStatus:      mStatus,
+		MoveStatus:      &mStatus,
 		MoveStatusKnown: true,
-		SpeedKmh:        spd,
+		SpeedKmh:        &spd,
 		SpeedKnown:      true,
 		OutsideTempC:    &outTemp,
 		CabinTempC:      &cabTemp,
@@ -116,7 +116,7 @@ func TestAllowlistRejectsHighRiskAndUnverifiedActions(t *testing.T) {
 			Trigger: TriggerSpec{Kind: "manual"},
 			Actions: []ActionSpec{a},
 		}
-		if _, err := eng.ValidateAndSave(dto, true); err == nil {
+		if _, err := eng.ValidateAndSave("dev_owner", dto, true); err == nil {
 			t.Fatalf("expected rejection for %s.%s", a.ResourceID, a.ActionID)
 		}
 	}
@@ -127,7 +127,7 @@ func TestParkingInterlockBlocksAutomatedExecutionWhileMoving(t *testing.T) {
 	now := time.Now().Unix()
 	feedParkedVehicle(proj, now, false, true, true, 10, 22, 70)
 
-	_, err := eng.ValidateAndSave(RuleDTO{
+	_, err := eng.ValidateAndSave("", RuleDTO{
 		ID:      "rule_ac_moving",
 		Name:    "行驶拦截测试",
 		Trigger: TriggerSpec{Kind: "manual"},
@@ -154,7 +154,7 @@ func TestGeofenceEdgeTriggerAndCooldown(t *testing.T) {
 	now := time.Now().Unix() - 120
 	eng.nowFn = func() int64 { return now }
 
-	_, err := eng.ValidateAndSave(RuleDTO{
+	_, err := eng.ValidateAndSave("", RuleDTO{
 		ID:          "rule_away_sentry",
 		Name:        "离家开哨兵",
 		Enabled:     true,
@@ -202,7 +202,7 @@ func TestDryRunDoesNotInvokeVehicle(t *testing.T) {
 	now := time.Now().Unix()
 	feedParkedVehicle(proj, now, true, true, false, 4, 10, 80)
 
-	_, err := eng.ValidateAndSave(RuleDTO{
+	_, err := eng.ValidateAndSave("", RuleDTO{
 		ID:         "rule_dry",
 		Name:       "冬季预热演练",
 		Trigger:    TriggerSpec{Kind: "manual"},
@@ -234,5 +234,48 @@ func TestDryRunDoesNotInvokeVehicle(t *testing.T) {
 	}
 	if vehCmd.count() != 0 {
 		t.Fatalf("revoked device must never execute upstream command")
+	}
+}
+
+func TestRevokingOwnerDeviceDisablesOwnedAutomation(t *testing.T) {
+	st, proj, _, vehCmd, eng := setupTestEnv(t)
+	now := time.Now().Unix() - 120
+	eng.nowFn = func() int64 { return now }
+	eng.SetLocation(time.UTC)
+
+	code, _, err := st.CreatePairingCode("OwnerPhone", time.Minute, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, err := st.RedeemPairingCode(code, "ios", "OwnerPhone", "sessPub", "actPub", "jkt", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = eng.ValidateAndSave(dev.ID, RuleDTO{
+		ID:          "owner_away_rule",
+		Name:        "Owner Away Sentry",
+		Enabled:     true,
+		Trigger:     TriggerSpec{Kind: "geofence", Zone: "away"},
+		Conditions:  []ConditionSpec{{Kind: "locked"}},
+		Actions:     []ActionSpec{{ResourceID: "vehicle.primary", ActionID: "sentry_on"}},
+		CooldownSec: 600,
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedParkedVehicle(proj, now, true, true, false, 15, 20, 80)
+	eng.EvaluateTick(context.Background(), now)
+
+	if err := st.RevokeDevice(dev.ID, now+10); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := st.GetAutomation("owner_away_rule")
+	if err != nil || rec.Enabled {
+		t.Fatalf("expected revoking owner device to disable rule immediately, rec=%+v err=%v", rec, err)
+	}
+	now += 30
+	feedParkedVehicle(proj, now, false, true, false, 15, 20, 78)
+	if fired := eng.EvaluateTick(context.Background(), now); fired != 0 || vehCmd.count() != 0 {
+		t.Fatalf("revoked owner rule must never fire: fired=%d calls=%d", fired, vehCmd.count())
 	}
 }

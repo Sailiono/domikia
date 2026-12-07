@@ -358,7 +358,7 @@ export struct RoomsTab {
   private buildRemoteCard() {
     Column({ space: 12 }) {
       Row({ space: 6 }) {
-        Text('电视 & ATV')
+        Text('电视 & 媒体盒')
           .fontSize(15)
           .fontWeight(FontWeight.Bold)
           .fontColor(this.pal().inkPrimary)

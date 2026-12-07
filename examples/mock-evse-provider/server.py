@@ -133,7 +133,12 @@ MANIFEST = {
     "capabilities": [
         {"actionId": "start", "label": "Start Charging", "level": "L2", "confirm": "slide", "requiresPrecondition": True},
         {"actionId": "stop", "label": "Stop Charging", "level": "L2", "confirm": "slide", "requiresPrecondition": True},
-        {"actionId": "guest_allow", "label": "Allow Guest", "level": "L3", "confirm": "slide", "requiresPrecondition": True},
+        {"actionId": "set_mode", "label": "Set Charge Mode", "level": "L1", "confirm": "none", "requiresPrecondition": False},
+        {"actionId": "set_target_soc", "label": "Set Target SOC", "level": "L1", "confirm": "none", "requiresPrecondition": False},
+        {"actionId": "guest_allow", "label": "Allow Guest", "level": "L3", "confirm": "page", "requiresPrecondition": True},
+        {"actionId": "guest_deny", "label": "Deny Guest", "level": "L2", "confirm": "slide", "requiresPrecondition": True},
+        {"actionId": "set_guest_limit", "label": "Set Guest Limit", "level": "L3", "confirm": "page", "requiresPrecondition": True},
+        {"actionId": "refresh", "label": "Refresh State", "level": "L1", "confirm": "none", "requiresPrecondition": False},
     ],
 }
 
@@ -192,7 +197,10 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Mock Domikia EVSE Provider")
     ap.add_argument("--host", default=os.environ.get("PROVIDER_HOST", "127.0.0.1"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("PROVIDER_PORT", "8092")))
-    ap.add_argument("--token", default=os.environ.get("PROVIDER_TOKEN", "demo-provider-token"))
+    ap.add_argument("--token", default=os.environ.get("PROVIDER_TOKEN", ""))
     args = ap.parse_args()
+    token = args.token.strip()
+    if len(token) < 8:
+        raise SystemExit("Error: pass --token or set PROVIDER_TOKEN (minimum 8 characters).")
     print(f"Mock EVSE Provider listening on http://{args.host}:{args.port}")
-    serve(args.host, args.port, args.token, MockEVSEState())
+    serve(args.host, args.port, token, MockEVSEState())

@@ -113,9 +113,9 @@ public final class AppleFeatures {
     private func makeContentState(snapshot: SnapshotData, isPreview: Bool) -> ChargingActivityAttributes.ContentState {
         let v = snapshot.vehicle
         let c = snapshot.charger
-        let soc = max(0, min(100, Int(v.socPct.rounded())))
-        let limit = max(50, min(100, Int((c.effectiveMaxSocPct > 0 ? c.effectiveMaxSocPct : v.limitSocPct).rounded())))
-        let rangeKm = Int((v.hasPersonalizedRange ? v.personalizedRangeKm : v.cltcRangeKm).rounded())
+        let soc = max(0, min(100, safeRoundedInt(v.socPct)))
+        let limit = max(50, min(100, safeRoundedInt(c.effectiveMaxSocPct > 0 ? c.effectiveMaxSocPct : v.limitSocPct, fallback: 90)))
+        let rangeKm = safeRoundedInt(v.hasPersonalizedRange ? v.personalizedRangeKm : v.cltcRangeKm)
         let kw = c.powerKw > 0.05 ? c.powerKw : v.chargePowerKw
         let charging = c.charging || v.charging
         return ChargingActivityAttributes.ContentState(
@@ -125,7 +125,7 @@ public final class AppleFeatures {
             plugged: c.plugged || v.acPlugged || v.dcPlugged,
             charging: charging,
             powerKw: kw,
-            remainChargeMin: Int(v.remainChargeMin.rounded()),
+            remainChargeMin: safeRoundedInt(v.remainChargeMin),
             statusDesc: charging ? "充电中" : c.statusDesc,
             mode: c.mode.isEmpty ? "谷电定时(22:00)" : c.mode,
             isPreview: isPreview && !charging

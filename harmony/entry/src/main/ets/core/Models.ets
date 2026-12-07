@@ -251,8 +251,8 @@ export class ValleyTariffStatus {
   windowText: string = '22:00 – 08:00';
   nextSwitchText: string = '22:00 转谷';
   countdownText: string = '';
-  priceText: string = '¥0.5653/度';
-  shortBadge: string = '峰 ¥0.5653';
+  priceText: string = '¥0.60/度';
+  shortBadge: string = '峰 ¥0.60';
 }
 
 export class AutomationTrigger {
@@ -502,7 +502,7 @@ export function numVal(rec: Record<string, Object> | undefined, key: string, fal
     return fallback;
   }
   const v: Object | undefined = rec[key];
-  if (typeof v === 'number' && !Number.isNaN(v)) {
+  if (typeof v === 'number' && Number.isFinite(v)) {
     return v;
   }
   return fallback;
@@ -513,7 +513,7 @@ export function hasNumVal(rec: Record<string, Object> | undefined, key: string):
     return false;
   }
   const v: Object | undefined = rec[key];
-  return typeof v === 'number' && !Number.isNaN(v);
+  return typeof v === 'number' && Number.isFinite(v);
 }
 
 export function boolVal(rec: Record<string, Object> | undefined, key: string, fallback: boolean = false): boolean {
@@ -847,8 +847,7 @@ export function parseMeterRowsJson(rawText: string): Array<MeterMonthRow> {
 
 export function computeValleyTariffStatus(now: Date): ValleyTariffStatus {
   const out = new ValleyTariffStatus();
-  const bjHour = (now.getUTCHours() + 8) % 24;
-  const curMin = bjHour * 60 + now.getUTCMinutes();
+  const curMin = now.getHours() * 60 + now.getMinutes();
   const startMin = 22 * 60;
   const endMin = 8 * 60;
   out.windowText = '22:00 – 08:00';
@@ -866,14 +865,14 @@ export function computeValleyTariffStatus(now: Date): ValleyTariffStatus {
 
   if (out.inValley) {
     out.tierLabel = '谷电';
-    out.priceText = '¥0.3353/度';
+    out.priceText = '¥0.30/度';
     out.nextSwitchText = '08:00 转峰';
-    out.shortBadge = '谷 ¥0.3353';
+    out.shortBadge = '谷 ¥0.30';
   } else {
     out.tierLabel = '峰电';
-    out.priceText = '¥0.5653/度';
+    out.priceText = '¥0.60/度';
     out.nextSwitchText = '22:00 转谷';
-    out.shortBadge = '峰 ¥0.5653';
+    out.shortBadge = '峰 ¥0.60';
   }
   return out;
 }
@@ -895,6 +894,8 @@ export class ModelPackSummary {
   category: string = '';
   availablePlatforms: Array<string> = [];
   assetPath: string = '';
+  assetSha256: Record<string, string> = {};
+  assetSize: Record<string, number> = {};
   camera: ModelCameraConfig = new ModelCameraConfig();
   parts: Record<string, string> = {};
 }
@@ -923,6 +924,26 @@ export function parseModelPacksJson(raw: string): Array<ModelPackSummary> {
         for (let j = 0; j < plats.length; j++) {
           if (typeof plats[j] === 'string') {
             item.availablePlatforms.push(plats[j] as string);
+          }
+        }
+      }
+      const shaRec = asRecord(rec['assetSha256']);
+      if (shaRec !== undefined) {
+        const shaKeys = Object.keys(shaRec);
+        for (let k = 0; k < shaKeys.length; k++) {
+          const val = shaRec[shaKeys[k]];
+          if (typeof val === 'string') {
+            item.assetSha256[shaKeys[k]] = val;
+          }
+        }
+      }
+      const sizeRec = asRecord(rec['assetSize']);
+      if (sizeRec !== undefined) {
+        const sizeKeys = Object.keys(sizeRec);
+        for (let k = 0; k < sizeKeys.length; k++) {
+          const val = numVal(sizeRec, sizeKeys[k], 0);
+          if (val > 0) {
+            item.assetSize[sizeKeys[k]] = val;
           }
         }
       }

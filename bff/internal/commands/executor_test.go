@@ -28,6 +28,10 @@ import (
 	"github.com/Sailiono/domikia/bff/internal/store"
 )
 
+func intPtr(v int) *int         { return &v }
+func floatPtr(v float64) *float64 { return &v }
+func boolPtr(v bool) *bool        { return &v }
+
 type fakeUpstream struct {
 	mu    sync.Mutex
 	calls []string
@@ -543,11 +547,12 @@ func TestDirectVehicleAndChargerRoutingBypassHA(t *testing.T) {
 	chgCmd := &fakeDirectCmd{}
 	exec.SetDirectProviders(vehCmd, chgCmd)
 
-	// Seed a fresh parked sleeping EV snapshot (online=false, gear=15, moveStatus=0, speed=0)
+	// Seed a fresh parked sleeping EV snapshot with fresh MeasuredAt
 	nowTS := time.Now().Unix()
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
-		Connected: true, Online: false, MoveStatus: 0, MoveStatusKnown: true,
-		SpeedKmh: 0, SpeedKnown: true, Gear: 15, GearKnown: true, ReceivedAt: nowTS,
+		Connected: true, Online: false, MoveStatus: intPtr(0), MoveStatusKnown: true,
+		SpeedKmh: floatPtr(0), SpeedKnown: true, Gear: intPtr(15), GearKnown: true,
+		MeasuredAt: &nowTS, ReceivedAt: nowTS,
 	})
 	vehRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
 
@@ -636,14 +641,17 @@ func TestVehicleParkingInterlockBoolStrictnessAndActionKeyRotation(t *testing.T)
 
 	// Unchanged provider poll updates ObservedAt without changing ControlRev/Rev, and HA update does not freshen vehicle ObservedAt
 	t0 := time.Now().Unix()
+	meas0 := t0
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
-		Connected: true, Online: false, MoveStatus: 0, MoveStatusKnown: true,
-		SpeedKmh: 0, SpeedKnown: true, Gear: 15, GearKnown: true, ReceivedAt: t0 - 20,
+		Connected: true, Online: false, MoveStatus: intPtr(0), MoveStatusKnown: true,
+		SpeedKmh: floatPtr(0), SpeedKnown: true, Gear: intPtr(15), GearKnown: true,
+		MeasuredAt: &meas0, ReceivedAt: t0 - 20,
 	})
 	m0 := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"]
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
-		Connected: true, Online: false, MoveStatus: 0, MoveStatusKnown: true,
-		SpeedKmh: 0, SpeedKnown: true, Gear: 15, GearKnown: true, ReceivedAt: t0,
+		Connected: true, Online: false, MoveStatus: intPtr(0), MoveStatusKnown: true,
+		SpeedKmh: floatPtr(0), SpeedKnown: true, Gear: intPtr(15), GearKnown: true,
+		MeasuredAt: &meas0, ReceivedAt: t0,
 	})
 	m1 := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"]
 	if m1.Rev != m0.Rev || m1.ControlRev != m0.ControlRev || m1.ObservedAt != t0 {
@@ -735,7 +743,8 @@ func TestVehicleParkingInterlockBoolStrictnessAndActionKeyRotation(t *testing.T)
 
 	// 3. Parking interlock: stale, moving, unknown -> 412
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
-		Connected: true, Online: true, MoveStatus: 1, MoveStatusKnown: true, SpeedKmh: 12, SpeedKnown: true, ReceivedAt: t0,
+		Connected: true, Online: true, MoveStatus: intPtr(1), MoveStatusKnown: true, SpeedKmh: floatPtr(12), SpeedKnown: true,
+		MeasuredAt: &t0, ReceivedAt: t0,
 	})
 	movingRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
 	rMoving := doJSON("POST", "/v1/commands", map[string]any{
@@ -748,7 +757,7 @@ func TestVehicleParkingInterlockBoolStrictnessAndActionKeyRotation(t *testing.T)
 	}
 
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
-		Connected: true, Online: true, MoveStatusKnown: false, SpeedKnown: false, ReceivedAt: t0,
+		Connected: true, Online: true, MoveStatusKnown: false, SpeedKnown: false, MeasuredAt: &t0, ReceivedAt: t0,
 	})
 	unkRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
 	rUnk := doJSON("POST", "/v1/commands", map[string]any{
@@ -761,7 +770,7 @@ func TestVehicleParkingInterlockBoolStrictnessAndActionKeyRotation(t *testing.T)
 	}
 
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
-		Connected: true, Online: false, MoveStatus: 0, MoveStatusKnown: true, SpeedKmh: 0, SpeedKnown: true, Gear: 15, ReceivedAt: t0 - 300,
+		Connected: true, Online: false, MoveStatus: intPtr(0), MoveStatusKnown: true, SpeedKmh: floatPtr(0), SpeedKnown: true, Gear: intPtr(15), ReceivedAt: t0 - 300,
 	})
 	staleRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
 	rStale := doJSON("POST", "/v1/commands", map[string]any{
@@ -776,7 +785,7 @@ func TestVehicleParkingInterlockBoolStrictnessAndActionKeyRotation(t *testing.T)
 	// Restore stale awake telemetry (>180s measuredAt while online=true) -> 412 vehicle_state_stale
 	oldMeasured := time.Now().Unix() - 300
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
-		Connected: true, Online: true, MoveStatus: 0, MoveStatusKnown: true, SpeedKmh: 0, SpeedKnown: true,
+		Connected: true, Online: true, MoveStatus: intPtr(0), MoveStatusKnown: true, SpeedKmh: floatPtr(0), SpeedKnown: true,
 		MeasuredAt: &oldMeasured, ReceivedAt: time.Now().Unix(),
 	})
 	awakeStaleRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
@@ -791,7 +800,7 @@ func TestVehicleParkingInterlockBoolStrictnessAndActionKeyRotation(t *testing.T)
 
 	// Online=true with nil MeasuredAt must also fail closed with 412 vehicle_state_stale
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
-		Connected: true, Online: true, MoveStatus: 0, MoveStatusKnown: true, SpeedKmh: 0, SpeedKnown: true,
+		Connected: true, Online: true, MoveStatus: intPtr(0), MoveStatusKnown: true, SpeedKmh: floatPtr(0), SpeedKnown: true,
 		MeasuredAt: nil, ReceivedAt: time.Now().Unix(),
 	})
 	nilMeasRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
@@ -825,8 +834,10 @@ func TestVehicleParkingInterlockBoolStrictnessAndActionKeyRotation(t *testing.T)
 	}
 
 	// Restore fresh parked sleeping vehicle
+	freshMeas := time.Now().Unix()
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
-		Connected: true, Online: false, MoveStatus: 0, MoveStatusKnown: true, SpeedKmh: 0, SpeedKnown: true, Gear: 15, GearKnown: true, ReceivedAt: time.Now().Unix(),
+		Connected: true, Online: false, MoveStatus: intPtr(0), MoveStatusKnown: true, SpeedKmh: floatPtr(0), SpeedKnown: true, Gear: intPtr(15), GearKnown: true,
+		MeasuredAt: &freshMeas, ReceivedAt: freshMeas,
 	})
 	parkedRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
 
@@ -1118,7 +1129,7 @@ func TestDirectChargerSetGuestLimitRequiresKnownFalse(t *testing.T) {
 	}
 
 	// 1. Direct charger omits guest_allow (GuestAllow == nil) -> must require L3 (403)
-	eng.OnDirectCharger(charger.Snapshot{Connected: true, Plugged: true, StatusCode: 102, PlugCycleID: "cyc_d1"})
+	eng.OnDirectCharger(charger.Snapshot{Connected: true, ObservedAt: time.Now().Unix(), Plugged: boolPtr(true), StatusCode: 102, PlugCycleID: "cyc_d1"})
 	revNil := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
 	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
 		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 15.0},
@@ -1131,7 +1142,7 @@ func TestDirectChargerSetGuestLimitRequiresKnownFalse(t *testing.T) {
 
 	// 2. Explicit GuestAllow=false -> allows L2 without challenge
 	f := false
-	eng.OnDirectCharger(charger.Snapshot{Connected: true, Plugged: true, StatusCode: 102, PlugCycleID: "cyc_d1", GuestAllow: &f})
+	eng.OnDirectCharger(charger.Snapshot{Connected: true, ObservedAt: time.Now().Unix(), Plugged: boolPtr(true), StatusCode: 102, PlugCycleID: "cyc_d1", GuestAllow: &f})
 	revFalse := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
 	if revFalse == revNil {
 		t.Fatalf("expected controlRev increment when provider reports explicit guest_allow=false")
@@ -1146,7 +1157,7 @@ func TestDirectChargerSetGuestLimitRequiresKnownFalse(t *testing.T) {
 
 	// 3. Explicit GuestAllow=true -> escalates back to L3 (403 without challenge)
 	tr := true
-	eng.OnDirectCharger(charger.Snapshot{Connected: true, Plugged: true, StatusCode: 102, PlugCycleID: "cyc_d1", GuestAllow: &tr})
+	eng.OnDirectCharger(charger.Snapshot{Connected: true, ObservedAt: time.Now().Unix(), Plugged: boolPtr(true), StatusCode: 102, PlugCycleID: "cyc_d1", GuestAllow: &tr})
 	revTrue := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
 	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
 		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 20.0},
@@ -1155,5 +1166,166 @@ func TestDirectChargerSetGuestLimitRequiresKnownFalse(t *testing.T) {
 		t.Fatal("expected L3 challenge required when provider reports guest_allow=true")
 	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 {
 		t.Fatalf("expected 403 when provider reports guest_allow=true, got %+v", ae)
+	}
+}
+
+type unknownAdminUpstream struct {
+	fakeUpstream
+}
+
+func (u *unknownAdminUpstream) IsAdminKnown() (bool, bool) {
+	return false, false
+}
+
+func (u *unknownAdminUpstream) RefreshAdminStatus(context.Context) (bool, bool) {
+	return false, false
+}
+
+func TestHardenedSecurityFailClosedMatrix(t *testing.T) {
+	cfg := config.Config{
+		DirectVehicle: config.DirectVehicleConfig{Enabled: true, BaseURL: "http://127.0.0.1:8093"},
+		DirectCharger: config.DirectChargerConfig{Enabled: true, BaseURL: "http://127.0.0.1:8092"},
+		Resources: config.ResourcesConfig{
+			Vehicle: config.VehicleMapping{ID: "vehicle.primary"},
+			Charger: config.ChargerMapping{ID: "charger.primary"},
+			Entertainment: config.EntertainmentMapping{
+				PCScript: "script.pc_toggle",
+			},
+		},
+		Rooms: []config.RoomConfig{
+			{
+				ID: "living_room", Name: "Living Room",
+				Cards: []config.CardConfig{
+					{
+						ID: "front_door_cover", Type: "control.cover", Entity: "cover.front_door",
+						Rules: []config.RuleConfig{
+							{When: config.RuleWhen{State: "open"}, Then: config.RuleThen{EscalateTo: "L3"}},
+						},
+					},
+				},
+			},
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	up := &fakeUpstream{}
+	exec := commands.NewExecutor(cfg, st, eng, up)
+	vehCmd := &fakeDirectCmd{}
+	chgCmd := &fakeDirectCmd{}
+	exec.SetDirectProviders(vehCmd, chgCmd)
+
+	now := time.Now().Unix()
+	code, _, _ := st.CreatePairingCode("HardeningPhone", time.Minute, now)
+	_, sessPub, jkt := newKeypair(t)
+	_, actPub, _ := newKeypair(t)
+	dev, _ := st.RedeemPairingCodeWithPolicy(code, "ios", "HardeningPhone", sessPub, actPub, jkt, "biometric_v2", now)
+
+	// 1. EscalateLevel rejects unknown levels to L4
+	if got := commands.EscalateLevel("L1", "UNKNOWN"); got != "L4" {
+		t.Fatalf("expected unknown EscalateLevel to fail closed to L4, got %q", got)
+	}
+
+	// 2. Room action with unknown/stale state triggers L3 escalation from state-dependent rule
+	eng.OnUpstreamStatus(false)
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "room.living_room", ActionID: "cover_open", Params: map[string]any{"cardId": "front_door_cover"},
+		ExpectedControlRev: 1, IdempotencyKey: "idem-room-stale-l3",
+	}); err == nil {
+		t.Fatal("expected room action with unknown state to escalate/fail closed")
+	}
+
+	// 3. PC shutdown fails closed when HA admin status is unknown
+	eng.OnUpstreamStatus(true)
+	eng.OnEntitySnapshot(map[string]ha.EntityState{})
+	entRev := eng.Snapshot([]string{"room.entertainment"}).Modules["room.entertainment"].ControlRev
+	unkAdmin := &unknownAdminUpstream{}
+	execUnkAdmin := commands.NewExecutor(cfg, st, eng, unkAdmin)
+	if _, err := execUnkAdmin.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "room.entertainment", ActionID: "pc_power_off",
+		ExpectedControlRev: entRev, IdempotencyKey: "idem-pc-off-unk-admin",
+	}); err == nil {
+		t.Fatal("expected pc_power_off to fail closed when HA admin status is unknown")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 || ae.Code != "ha_admin_unknown" {
+		t.Fatalf("expected 403 ha_admin_unknown, got %+v", ae)
+	}
+	if len(unkAdmin.calls) != 0 {
+		t.Fatalf("expected 0 upstream calls when HA admin unknown, got %v", unkAdmin.calls)
+	}
+
+	// 4. Sleeping EV with gear=15 MUST still fail closed without fresh MeasuredAt
+	eng.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: false, MoveStatus: intPtr(0), MoveStatusKnown: true,
+		SpeedKmh: floatPtr(0), SpeedKnown: true, Gear: intPtr(15), GearKnown: true,
+		MeasuredAt: nil, ReceivedAt: now,
+	})
+	vehRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "vehicle.primary", ActionID: "ac_off",
+		ExpectedControlRev: vehRev, IdempotencyKey: "idem-sleep-no-meas",
+	}); err == nil {
+		t.Fatal("expected sleeping EV with nil MeasuredAt to fail closed")
+	} else if ae := err.(*commands.ActionError); ae.Code != "vehicle_state_stale" {
+		t.Fatalf("expected vehicle_state_stale, got %+v", ae)
+	}
+
+	// 5. Charger start/stop requires non-empty PlugCycleID and known plugged/charging, and unrelated HA delta must not freshen ObservedAt
+	staleChgTS := now - 200
+	eng.OnDirectCharger(charger.Snapshot{
+		Connected: true, ObservedAt: staleChgTS, Plugged: boolPtr(true), Charging: boolPtr(false), PlugCycleID: "cyc_stale",
+	})
+	// Unrelated HA update should keep charger ObservedAt == staleChgTS!
+	eng.OnEntityDelta(map[string]ha.EntityState{}, nil, nil)
+	eng.OnUpstreamStatus(true)
+	chgMod := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+	if chgMod.ObservedAt != staleChgTS {
+		t.Fatalf("unrelated update overwrote charger ObservedAt: got %d want %d", chgMod.ObservedAt, staleChgTS)
+	}
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "start",
+		ExpectedControlRev: chgMod.ControlRev, PlugCycleID: "cyc_stale", IdempotencyKey: "idem-chg-stale-obs",
+	}); err == nil {
+		t.Fatal("expected stale charger ObservedAt to fail closed")
+	}
+	_ = entRev
+
+	// 6. Direct vehicle param sanitization strips unexpected params and provider policy forces L4 for undeclared actions
+	exec.SetProviderPolicy("vehicle.primary", func(actionID string) (provider.Capability, bool) {
+		if actionID == "ac_on" {
+			return provider.Capability{
+				ActionID: "ac_on", Label: "AC", Level: "L2", Confirm: "slide", RequiresPrecondition: true,
+				ParamsSchema: map[string]any{
+					"type": "object", "additionalProperties": false,
+					"properties": map[string]any{"tempC": map[string]any{"type": "number", "minimum": 16, "maximum": 31}},
+				},
+			}, true
+		}
+		return provider.Capability{}, false
+	})
+	measNow := time.Now().Unix()
+	eng.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: true, MoveStatus: intPtr(0), MoveStatusKnown: true,
+		SpeedKmh: floatPtr(0), SpeedKnown: true, MeasuredAt: &measNow, ReceivedAt: measNow,
+	})
+	vehRev = eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "vehicle.primary", ActionID: "ac_on", Params: map[string]any{"tempC": 22.0, "evil": "x"},
+		ExpectedControlRev: vehRev, IdempotencyKey: "idem-schema-extra",
+	}); err == nil {
+		t.Fatal("expected manifest additionalProperties=false to reject extra param")
+	}
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "vehicle.primary", ActionID: "ac_off",
+		ExpectedControlRev: vehRev, IdempotencyKey: "idem-undeclared-l4",
+	}); err == nil {
+		t.Fatal("expected undeclared provider action to fail closed as L4")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 || ae.Code != "l4_forbidden" {
+		t.Fatalf("expected 403 l4_forbidden for undeclared action, got %+v", ae)
 	}
 }

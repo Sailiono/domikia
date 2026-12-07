@@ -7,13 +7,16 @@ import { vibrator } from '@kit.SensorServiceKit';
 import { formBindingData, formProvider } from '@kit.FormKit';
 import {
   canonicalParamsSha256Hex,
+  deleteDeviceKeys,
   exportBioActionPublicKeyBase64,
   getBioActionPubHashHex,
   hasControlNewline,
   randomBase64Url,
+  sha256Hex,
   signActionKeyRotation,
   signL3Challenge
 } from './CryptoHuks';
+import { deleteSecureToken, readSecureToken, writeSecureToken } from './SecureTokenStore';
 import {
   applyDemoCommand,
   buildDemoAutomationRuns,
@@ -48,6 +51,12 @@ import {
 } from './Models';
 
 const PREF_NAME = 'domikia_state_v1';
+const SECURE_ACCESS_TOKEN_KEY = 'domikia_access_token_v1';
+const SECURE_REFRESH_TOKEN_KEY = 'domikia_refresh_token_v1';
+
+function isValidGlbMagic(bytes: Uint8Array): boolean {
+  return bytes.length >= 4 && bytes[0] === 0x67 && bytes[1] === 0x6c && bytes[2] === 0x54 && bytes[3] === 0x46;
+}
 
 class GenStreamListener implements StreamListener {
   private readonly store: DomikiaStore;
@@ -82,6 +91,8 @@ export class DomikiaStore implements StreamListener {
   private accessToken: string = '';
   private refreshToken: string = '';
   private customBaseUrl: string = '';
+  private pairedOrigin: string = '';
+  private allowInsecureLanHttp: boolean = false;
   private formIds: Array<string> = [];
 
   private rawSnapshotObj: Record<string, Object> | undefined = undefined;
@@ -150,9 +161,26 @@ export class DomikiaStore implements StreamListener {
     this.deviceName = this.prefs.getSync('deviceName', '') as string;
     this.actionKeyPolicy = this.prefs.getSync('actionKeyPolicy', 'legacy') as string;
     this.actionKeyVersion = Number(this.prefs.getSync('actionKeyVersion', '1') as string) || 1;
-    this.accessToken = this.prefs.getSync('accessToken', '') as string;
-    this.refreshToken = this.prefs.getSync('refreshToken', '') as string;
+    let secureAccess = readSecureToken(SECURE_ACCESS_TOKEN_KEY);
+    let secureRefresh = readSecureToken(SECURE_REFRESH_TOKEN_KEY);
+    const legacyAccess = this.prefs.getSync('accessToken', '') as string;
+    const legacyRefresh = this.prefs.getSync('refreshToken', '') as string;
+    if (legacyAccess.length > 0 || legacyRefresh.length > 0) {
+      if (secureAccess.length === 0 && legacyAccess.length > 0 && writeSecureToken(SECURE_ACCESS_TOKEN_KEY, legacyAccess)) {
+        secureAccess = legacyAccess;
+      }
+      if (secureRefresh.length === 0 && legacyRefresh.length > 0 && writeSecureToken(SECURE_REFRESH_TOKEN_KEY, legacyRefresh)) {
+        secureRefresh = legacyRefresh;
+      }
+      this.prefs.putSync('accessToken', '');
+      this.prefs.putSync('refreshToken', '');
+      this.flushPrefs().catch(() => {});
+    }
+    this.accessToken = secureAccess;
+    this.refreshToken = secureRefresh;
     this.customBaseUrl = this.prefs.getSync('customBaseUrl', '') as string;
+    this.pairedOrigin = this.prefs.getSync('pairedOrigin', '') as string;
+    this.allowInsecureLanHttp = (this.prefs.getSync('allowInsecureLanHttp', 'false') as string) === 'true';
     const formRaw = this.prefs.getSync('formIds', '[]') as string;
     try {
       const parsedForms = JSON.parse(formRaw) as Array<string>;
@@ -203,6 +231,7 @@ export class DomikiaStore implements StreamListener {
     this.demoMode = (this.prefs.getSync('demoMode', 'false') as string) === 'true';
     this.syncApiGate();
     AppStorage.setOrCreate('domikiaDemoMode', this.demoMode);
+    AppStorage.setOrCreate('domikiaAllowInsecureLanHttp', this.allowInsecureLanHttp);
     this.bump();
   }
 
@@ -277,7 +306,7 @@ export class DomikiaStore implements StreamListener {
   }
 
   private syncApiGate(): void {
-    this.api.syncTransportGate(this.demoMode, this.modeGen, this.pairGen);
+    this.api.syncTransportGate(this.demoMode, this.modeGen, this.pairGen, this.pairedOrigin, this.allowInsecureLanHttp);
   }
 
   setDemoMode(enabled: boolean): void {
@@ -423,8 +452,26 @@ export class DomikiaStore implements StreamListener {
   }
 
   setCustomBaseUrl(url: string): void {
+    if (this.demoMode) {
+      return;
+    }
     this.customBaseUrl = url.trim();
     this.savePref('customBaseUrl', this.customBaseUrl);
+    this.bump();
+  }
+
+  isAllowInsecureLanHttp(): boolean {
+    return this.allowInsecureLanHttp;
+  }
+
+  setAllowInsecureLanHttp(enabled: boolean): void {
+    if (this.demoMode || this.allowInsecureLanHttp === enabled) {
+      return;
+    }
+    this.allowInsecureLanHttp = enabled;
+    this.savePref('allowInsecureLanHttp', enabled ? 'true' : 'false');
+    AppStorage.setOrCreate('domikiaAllowInsecureLanHttp', enabled);
+    this.syncApiGate();
     this.bump();
   }
 
@@ -452,8 +499,8 @@ export class DomikiaStore implements StreamListener {
     const ent = snap.entertainment;
     const now = new Date();
     const valley = computeValleyTariffStatus(now);
-    const bjH = ((now.getUTCHours() + 8) % 24).toString().padStart(2, '0');
-    const bjM = now.getUTCMinutes().toString().padStart(2, '0');
+    const bjH = now.getHours().toString().padStart(2, '0');
+    const bjM = now.getMinutes().toString().padStart(2, '0');
     const widgetObj: Record<string, Object> = {
       'socPct': Math.round(v.socPct),
       'limitSocPct': c.effectiveMaxSocPct,
@@ -537,7 +584,7 @@ export class DomikiaStore implements StreamListener {
   }
 
   async probeNetwork(): Promise<void> {
-    this.probeResults = await this.endpoints.selectBestEndpoint(this.customBaseUrl);
+    this.probeResults = await this.endpoints.selectBestEndpoint(this.customBaseUrl, this.allowInsecureLanHttp);
     this.bump();
   }
 
@@ -571,16 +618,40 @@ export class DomikiaStore implements StreamListener {
   }
 
   async pairDevice(code: string, deviceName: string): Promise<void> {
+    if (this.demoMode) {
+      throw new Error('演示模式下已禁止真实设备配对');
+    }
+    const entryModeGen = this.modeGen;
+    const targetUrl = this.customBaseUrl.length > 0 ? this.customBaseUrl : EndpointManager.DEFAULT_LAN_URL;
+    const urlCheck = EndpointManager.validateAndNormalizeGatewayUrl(targetUrl, this.allowInsecureLanHttp);
+    if (!urlCheck.ok) {
+      throw new Error(urlCheck.error.length > 0 ? urlCheck.error : '不安全的网关地址');
+    }
+
     this.wsWantConnected = true;
     this.loading = true;
     this.lastError = '';
     this.bump();
     try {
       await this.probeNetwork();
+      if (this.demoMode || this.modeGen !== entryModeGen) {
+        throw new Error('已切换至演示模式，已取消配对');
+      }
       if (this.endpoints.getLabel() === '离线') {
         throw new Error('暂未探测到 Domikia 服务端，请确认网络或填写隧道地址');
       }
-      const outcome = await this.api.pair(this.endpoints.getBaseUrl(), code, deviceName);
+      const baseUrl = this.endpoints.getBaseUrl();
+      const outcome = await this.api.pair(baseUrl, code, deviceName);
+      if (this.demoMode || this.modeGen !== entryModeGen) {
+        throw new Error('已切换至演示模式，已取消配对');
+      }
+      if (!writeSecureToken(SECURE_ACCESS_TOKEN_KEY, outcome.accessToken) ||
+        !writeSecureToken(SECURE_REFRESH_TOKEN_KEY, outcome.refreshToken)) {
+        deleteSecureToken(SECURE_ACCESS_TOKEN_KEY);
+        deleteSecureToken(SECURE_REFRESH_TOKEN_KEY);
+        throw new Error('系统密钥资产库写入失败，无法保存配对凭据');
+      }
+      const originCheck = EndpointManager.validateRequestTransport(baseUrl, this.allowInsecureLanHttp);
       this.pairGen++;
       this.deviceId = outcome.deviceId;
       this.deviceName = deviceName.trim();
@@ -588,19 +659,21 @@ export class DomikiaStore implements StreamListener {
       this.actionKeyVersion = outcome.actionKeyVersion;
       this.accessToken = outcome.accessToken;
       this.refreshToken = outcome.refreshToken;
+      this.pairedOrigin = originCheck.ok ? originCheck.origin : '';
       this.api.setTokens(this.accessToken, this.refreshToken);
       this.syncApiGate();
       this.savePref('deviceId', this.deviceId);
       this.savePref('deviceName', this.deviceName);
       this.savePref('actionKeyPolicy', this.actionKeyPolicy);
       this.savePref('actionKeyVersion', `${this.actionKeyVersion}`);
-      this.savePref('accessToken', this.accessToken);
-      this.savePref('refreshToken', this.refreshToken);
+      this.savePref('pairedOrigin', this.pairedOrigin);
+      this.savePref('accessToken', '');
+      this.savePref('refreshToken', '');
       await this.flushPrefs();
 
       this.triggerHaptic(35);
       await this.syncAll(true);
-      if (this.wsWantConnected) {
+      if (this.wsWantConnected && !this.demoMode) {
         await this.connectStream();
       }
       this.statusBanner = '硬件密钥配对成功';
@@ -625,6 +698,7 @@ export class DomikiaStore implements StreamListener {
     this.actionKeyVersion = 1;
     this.accessToken = '';
     this.refreshToken = '';
+    this.pairedOrigin = '';
     this.rawSnapshotObj = undefined;
     this.snapshot = new SnapshotData();
     this.chargerRows = [];
@@ -633,15 +707,20 @@ export class DomikiaStore implements StreamListener {
     this.automationRuns = [];
     this.api.setTokens('', '');
     this.syncApiGate();
+    deleteSecureToken(SECURE_ACCESS_TOKEN_KEY);
+    deleteSecureToken(SECURE_REFRESH_TOKEN_KEY);
+    deleteDeviceKeys().catch(() => {});
     this.savePref('deviceId', '');
     this.savePref('actionKeyPolicy', 'legacy');
     this.savePref('actionKeyVersion', '1');
+    this.savePref('pairedOrigin', '');
     this.savePref('accessToken', '');
     this.savePref('refreshToken', '');
     this.savePref('cachedSnapshotJson', '');
     this.savePref('cachedChargerRowsJson', '');
     this.savePref('cachedHomeRowsJson', '');
     this.savePref('cachedAutomationsJson', '');
+    this.flushPrefs().catch(() => {});
     this.activeModelUri = '';
     if (this.ctx !== undefined) {
       try {
@@ -683,14 +762,12 @@ export class DomikiaStore implements StreamListener {
       this.accessToken = next.accessToken;
       this.refreshToken = next.refreshToken;
       this.api.setTokens(this.accessToken, this.refreshToken);
-      this.savePref('accessToken', this.accessToken);
-      this.savePref('refreshToken', this.refreshToken);
-      try {
-        await this.flushPrefs();
-      } catch (_flushErr) {
+      if (!writeSecureToken(SECURE_ACCESS_TOKEN_KEY, this.accessToken) ||
+        !writeSecureToken(SECURE_REFRESH_TOKEN_KEY, this.refreshToken)) {
         this.lastError = '令牌持久化失败，重启后可能需重新配对';
         this.toastSeq++;
         this.bump();
+        return false;
       }
       return !this.demoMode;
     } catch (e) {
@@ -814,21 +891,50 @@ export class DomikiaStore implements StreamListener {
     if (!tokenSafe(chosen.id) || !tokenSafe(chosen.version)) {
       return;
     }
+    const expectedSha = (chosen.assetSha256['glb'] ?? '').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(expectedSha)) {
+      return;
+    }
     const dir = `${this.ctx.filesDir}/domikia_models`;
     try {
       fileIo.mkdirSync(dir);
     } catch (_e) {
     }
     const localPath = `${dir}/${chosen.id}-${chosen.version}.glb`;
-    let exists = false;
+    let hasValidLocal = false;
     try {
-      exists = fileIo.accessSync(localPath);
+      if (fileIo.accessSync(localPath)) {
+        const st = fileIo.statSync(localPath);
+        if (st.size >= 4 && st.size <= 64 * 1024 * 1024) {
+          const rf = fileIo.openSync(localPath, fileIo.OpenMode.READ_ONLY);
+          try {
+            const cachedAb = new ArrayBuffer(st.size);
+            const readLen = fileIo.readSync(rf.fd, cachedAb);
+            if (readLen === st.size) {
+              const cachedBytes = new Uint8Array(cachedAb);
+              if (isValidGlbMagic(cachedBytes) && sha256Hex(cachedBytes) === expectedSha) {
+                hasValidLocal = true;
+              }
+            }
+          } finally {
+            fileIo.closeSync(rf);
+          }
+        }
+      }
     } catch (_e) {
-      exists = false;
+      hasValidLocal = false;
     }
-    if (!exists) {
+    if (!hasValidLocal) {
+      try {
+        fileIo.unlinkSync(localPath);
+      } catch (_e) {
+      }
       const buf = await this.api.downloadModelAssetBytes(base, chosen.id, 'harmony', fence);
-      if (pGen !== this.pairGen || mGen !== this.modeGen || this.demoMode || buf.byteLength === 0 || buf.byteLength > 64 * 1024 * 1024) {
+      if (pGen !== this.pairGen || mGen !== this.modeGen || this.demoMode || buf.byteLength < 4 || buf.byteLength > 64 * 1024 * 1024) {
+        return;
+      }
+      const dlBytes = new Uint8Array(buf);
+      if (!isValidGlbMagic(dlBytes) || sha256Hex(dlBytes) !== expectedSha) {
         return;
       }
       const tmpPath = `${localPath}.tmp`;
@@ -1052,8 +1158,9 @@ export class DomikiaStore implements StreamListener {
       return;
     }
     const modId = strVal(frame, 'module', '');
+    const allowedMods = ['vehicle.primary', 'charger.primary', 'energy.summary', 'room.entertainment', 'room.living_room'];
     const mods = asRecord(this.rawSnapshotObj['modules']);
-    if (mods === undefined || modId.length === 0) {
+    if (mods === undefined || allowedMods.indexOf(modId) < 0) {
       return;
     }
     const modObj = asRecord(mods[modId]);
@@ -1072,6 +1179,9 @@ export class DomikiaStore implements StreamListener {
       const keys = Object.keys(changed);
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
+        if (k === '__proto__' || k === 'prototype' || k === 'constructor') {
+          continue;
+        }
         if (k === 'stale') {
           modObj['stale'] = changed[k];
         } else {
@@ -1432,9 +1542,11 @@ export class DomikiaStore implements StreamListener {
       return;
     }
     const pGen = this.pairGen;
+    const mGen = this.modeGen;
+    const fence = new LiveFence(mGen, pGen);
     try {
-      const raw = await this.api.fetchAutomationsRaw(this.endpoints.getBaseUrl());
-      if (pGen !== this.pairGen || this.demoMode || !this.isPaired()) {
+      const raw = await this.api.fetchAutomationsRaw(this.endpoints.getBaseUrl(), fence);
+      if (pGen !== this.pairGen || mGen !== this.modeGen || this.demoMode || !this.isPaired()) {
         return;
       }
       const parsed = parseAutomationsJson(raw);
@@ -1443,7 +1555,7 @@ export class DomikiaStore implements StreamListener {
       this.savePref('cachedAutomationsJson', raw);
       this.bump();
     } catch (e) {
-      if (showToastOnErr) {
+      if (showToastOnErr && pGen === this.pairGen && mGen === this.modeGen && !this.demoMode) {
         this.lastError = this.formatErr(e as Object, '读取自动化规则失败');
         this.toastSeq++;
         this.bump();
@@ -1477,13 +1589,19 @@ export class DomikiaStore implements StreamListener {
       this.bump();
       return true;
     }
+    const pGen = this.pairGen;
+    const mGen = this.modeGen;
+    const fence = new LiveFence(mGen, pGen);
     try {
       const payload = serializeAutomationRuleJson(rule);
       const base = this.endpoints.getBaseUrl();
       if (isCreate || rule.id.length === 0) {
-        await this.api.createAutomationRaw(base, payload);
+        await this.api.createAutomationRaw(base, payload, fence);
       } else {
-        await this.api.updateAutomationRaw(base, rule.id, payload);
+        await this.api.updateAutomationRaw(base, rule.id, payload, fence);
+      }
+      if (pGen !== this.pairGen || mGen !== this.modeGen || this.demoMode) {
+        return false;
       }
       await this.syncAutomations(false);
       this.statusBanner = isCreate ? `已创建规则「${rule.name}」` : `已保存规则「${rule.name}」`;
@@ -1492,9 +1610,11 @@ export class DomikiaStore implements StreamListener {
       this.bump();
       return true;
     } catch (e) {
-      this.lastError = this.formatErr(e as Object, '保存规则失败');
-      this.toastSeq++;
-      this.bump();
+      if (pGen === this.pairGen && mGen === this.modeGen && !this.demoMode) {
+        this.lastError = this.formatErr(e as Object, '保存规则失败');
+        this.toastSeq++;
+        this.bump();
+      }
       return false;
     }
   }
@@ -1512,14 +1632,22 @@ export class DomikiaStore implements StreamListener {
       this.bump();
       return;
     }
+    const pGen = this.pairGen;
+    const mGen = this.modeGen;
+    const fence = new LiveFence(mGen, pGen);
     try {
-      await this.api.toggleAutomationRaw(this.endpoints.getBaseUrl(), ruleId, enabled);
+      await this.api.toggleAutomationRaw(this.endpoints.getBaseUrl(), ruleId, enabled, fence);
+      if (pGen !== this.pairGen || mGen !== this.modeGen || this.demoMode) {
+        return;
+      }
       await this.syncAutomations(false);
       this.triggerHaptic(12);
     } catch (e) {
-      this.lastError = this.formatErr(e as Object, '切换规则状态失败');
-      this.toastSeq++;
-      this.bump();
+      if (pGen === this.pairGen && mGen === this.modeGen && !this.demoMode) {
+        this.lastError = this.formatErr(e as Object, '切换规则状态失败');
+        this.toastSeq++;
+        this.bump();
+      }
     }
   }
 
@@ -1538,8 +1666,14 @@ export class DomikiaStore implements StreamListener {
       this.bump();
       return true;
     }
+    const pGen = this.pairGen;
+    const mGen = this.modeGen;
+    const fence = new LiveFence(mGen, pGen);
     try {
-      await this.api.deleteAutomationRaw(this.endpoints.getBaseUrl(), ruleId);
+      await this.api.deleteAutomationRaw(this.endpoints.getBaseUrl(), ruleId, fence);
+      if (pGen !== this.pairGen || mGen !== this.modeGen || this.demoMode) {
+        return false;
+      }
       await this.syncAutomations(false);
       this.statusBanner = '已删除自动化规则';
       this.toastSeq++;
@@ -1547,9 +1681,11 @@ export class DomikiaStore implements StreamListener {
       this.bump();
       return true;
     } catch (e) {
-      this.lastError = this.formatErr(e as Object, '删除规则失败');
-      this.toastSeq++;
-      this.bump();
+      if (pGen === this.pairGen && mGen === this.modeGen && !this.demoMode) {
+        this.lastError = this.formatErr(e as Object, '删除规则失败');
+        this.toastSeq++;
+        this.bump();
+      }
       return false;
     }
   }
@@ -1597,23 +1733,31 @@ export class DomikiaStore implements StreamListener {
       this.bump();
       return;
     }
+    const pGen = this.pairGen;
+    const mGen = this.modeGen;
+    const fence = new LiveFence(mGen, pGen);
     this.busyAction = true;
     this.bump();
     try {
-      const raw = await this.api.runAutomationRaw(this.endpoints.getBaseUrl(), rule.id, dryRun);
+      const raw = await this.api.runAutomationRaw(this.endpoints.getBaseUrl(), rule.id, dryRun, fence);
+      if (pGen !== this.pairGen || mGen !== this.modeGen || this.demoMode) {
+        return;
+      }
       const rec = asRecord(JSON.parse(raw) as Object);
       const summary = strVal(rec, 'summary', dryRun ? '演练完成' : '规则已执行');
       this.statusBanner = summary;
       this.toastSeq++;
       this.triggerHaptic(24);
       await this.syncAutomations(false);
-      if (!dryRun) {
+      if (!dryRun && pGen === this.pairGen && mGen === this.modeGen && !this.demoMode) {
         this.syncAll(false);
       }
     } catch (e) {
-      this.lastError = this.formatErr(e as Object, dryRun ? '演练失败' : '执行规则失败');
-      this.toastSeq++;
-      this.triggerHaptic(40);
+      if (pGen === this.pairGen && mGen === this.modeGen && !this.demoMode) {
+        this.lastError = this.formatErr(e as Object, dryRun ? '演练失败' : '执行规则失败');
+        this.toastSeq++;
+        this.triggerHaptic(40);
+      }
     } finally {
       this.busyAction = false;
       this.bump();

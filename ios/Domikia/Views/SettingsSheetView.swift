@@ -223,7 +223,7 @@ struct SettingsSheetView: View {
                     .domikiaCard(palette, radius: 16)
 
                     // Fallback Tunnel URL
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Text("保底隧道 URL")
                             .font(.system(size: 11))
                             .foregroundStyle(palette.inkSecondary)
@@ -232,14 +232,29 @@ struct SettingsSheetView: View {
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .disabled(store.demoMode)
+                            .opacity(store.demoMode ? 0.6 : 1.0)
                             .padding(.horizontal, 12)
                             .frame(height: 38)
                             .font(.system(size: 13))
                             .foregroundStyle(palette.inkPrimary)
                             .background(RoundedRectangle(cornerRadius: 10).fill(palette.surfaceElevated))
                             .onChange(of: customUrl) { _, val in
-                                store.setCustomBaseUrl(val)
+                                if !store.demoMode {
+                                    store.setCustomBaseUrl(val)
+                                }
                             }
+                        if !store.demoMode {
+                            Toggle(isOn: Binding(
+                                get: { store.allowInsecureLanHttp },
+                                set: { store.setAllowInsecureLanHttp($0) }
+                            )) {
+                                Text("允许局域网明文 HTTP（仅开发调试）")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(palette.inkSecondary)
+                            }
+                            .tint(palette.amber)
+                        }
                     }
 
                     Button {
@@ -273,6 +288,9 @@ struct SettingsSheetView: View {
             .onAppear {
                 customUrl = store.customBaseUrl
                 appleFeatures.refreshLiveActivityCapability()
+            }
+            .onChange(of: store.demoMode) { _, _ in
+                customUrl = store.customBaseUrl
             }
         }
     }

@@ -36,6 +36,8 @@ public final class ApiClient: @unchecked Sendable {
     private var demoBlocked: Bool = false
     private var modeEpoch: Int = 0
     private var pairEpoch: Int = 0
+    private var pairedOrigin: String = ""
+    private var allowInsecureLanHttp: Bool = false
     private var refreshHandler: (@Sendable () async -> Bool)?
 
     private let redirectBlocker = NoRedirectDelegate()
@@ -56,11 +58,19 @@ public final class ApiClient: @unchecked Sendable {
         }
     }
 
-    public func syncTransportGate(demoBlocked: Bool, modeEpoch: Int, pairEpoch: Int) {
+    public func syncTransportGate(
+        demoBlocked: Bool,
+        modeEpoch: Int,
+        pairEpoch: Int,
+        pairedOrigin: String = "",
+        allowInsecureLanHttp: Bool = false
+    ) {
         lock.withLock {
             self.demoBlocked = demoBlocked
             self.modeEpoch = modeEpoch
             self.pairEpoch = pairEpoch
+            self.pairedOrigin = pairedOrigin
+            self.allowInsecureLanHttp = allowInsecureLanHttp
         }
     }
 
@@ -80,6 +90,18 @@ public final class ApiClient: @unchecked Sendable {
         }
         if let fence, (modeEpoch != fence.modeEpoch || pairEpoch != fence.pairEpoch) {
             throw ApiError(status: 0, code: "demo_mode_aborted", message: "会话状态已变更，已取消本次请求")
+        }
+    }
+
+    private func assertTransportPolicyLocked(rawUrl: String, requirePairedOrigin: Bool) throws {
+        let validation = EndpointManager.validateRequestTransport(rawUrl, allowInsecureLanHttp: allowInsecureLanHttp)
+        guard let origin = validation.origin else {
+            throw ApiError(status: 0, code: "insecure_transport", message: validation.error ?? "不安全的网关传输协议")
+        }
+        if requirePairedOrigin && !pairedOrigin.isEmpty {
+            guard origin == pairedOrigin else {
+                throw ApiError(status: 0, code: "origin_mismatch", message: "当前网关地址与已配对来源不一致，已拒绝发送会话凭据")
+            }
         }
     }
 
@@ -103,10 +125,14 @@ public final class ApiClient: @unchecked Sendable {
         body: Data?,
         withAuth: Bool,
         timeoutSec: TimeInterval,
-        liveFence: LiveFence? = nil
+        liveFence: LiveFence? = nil,
+        requirePairedOrigin: Bool = false
     ) async throws -> (status: Int, body: Data) {
-        if withAuth {
-            try assertLiveFence(liveFence)
+        try lock.withLock {
+            try assertTransportPolicyLocked(rawUrl: fullUrl, requirePairedOrigin: withAuth || requirePairedOrigin)
+            if withAuth {
+                try assertLiveFenceLocked(liveFence)
+            }
         }
         guard let url = URL(string: fullUrl) else {
             throw ApiError(status: 0, code: "bad_url", message: "无效网关地址")
@@ -281,7 +307,7 @@ public final class ApiClient: @unchecked Sendable {
 
     public func refresh(baseUrl: String, currentRefreshToken: String) async throws -> RefreshOutcome {
         let payload = try JSONSerialization.data(withJSONObject: ["refreshToken": currentRefreshToken])
-        let resp = try await requestRaw(method: "POST", fullUrl: "\(baseUrl)/v1/session/refresh", body: payload, withAuth: false, timeoutSec: 6.0)
+        let resp = try await requestRaw(method: "POST", fullUrl: "\(baseUrl)/v1/session/refresh", body: payload, withAuth: false, timeoutSec: 6.0, requirePairedOrigin: true)
         guard (200 ..< 300).contains(resp.status) else {
             throw parseApiError(status: resp.status, data: resp.body)
         }
@@ -304,30 +330,42 @@ public final class ApiClient: @unchecked Sendable {
         try await authedRequest(method: "GET", fullUrl: "\(baseUrl)/v1/automations", timeoutSec: 8.0, liveFence: liveFence)
     }
 
-    public func createAutomationRaw(baseUrl: String, payload: Data) async throws -> Data {
-        try await authedRequest(method: "POST", fullUrl: "\(baseUrl)/v1/automations", body: payload, timeoutSec: 8.0)
+    public func createAutomationRaw(baseUrl: String, payload: Data, liveFence: LiveFence? = nil) async throws -> Data {
+        try await authedRequest(method: "POST", fullUrl: "\(baseUrl)/v1/automations", body: payload, timeoutSec: 8.0, liveFence: liveFence)
     }
 
-    public func updateAutomationRaw(baseUrl: String, ruleId: String, payload: Data) async throws -> Data {
+    public func updateAutomationRaw(baseUrl: String, ruleId: String, payload: Data, liveFence: LiveFence? = nil) async throws -> Data {
         let encodedId = ruleId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ruleId
-        return try await authedRequest(method: "PUT", fullUrl: "\(baseUrl)/v1/automations/\(encodedId)", body: payload, timeoutSec: 8.0)
+        return try await authedRequest(method: "PUT", fullUrl: "\(baseUrl)/v1/automations/\(encodedId)", body: payload, timeoutSec: 8.0, liveFence: liveFence)
     }
 
-    public func deleteAutomationRaw(baseUrl: String, ruleId: String) async throws -> Data {
+    public func deleteAutomationRaw(baseUrl: String, ruleId: String, liveFence: LiveFence? = nil) async throws -> Data {
         let encodedId = ruleId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ruleId
-        return try await authedRequest(method: "DELETE", fullUrl: "\(baseUrl)/v1/automations/\(encodedId)", timeoutSec: 8.0)
+        return try await authedRequest(method: "DELETE", fullUrl: "\(baseUrl)/v1/automations/\(encodedId)", timeoutSec: 8.0, liveFence: liveFence)
     }
 
-    public func toggleAutomationRaw(baseUrl: String, ruleId: String, enabled: Bool) async throws -> Data {
+    public func toggleAutomationRaw(baseUrl: String, ruleId: String, enabled: Bool, liveFence: LiveFence? = nil) async throws -> Data {
         let encodedId = ruleId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ruleId
         let body = try JSONSerialization.data(withJSONObject: ["enabled": enabled])
-        return try await authedRequest(method: "POST", fullUrl: "\(baseUrl)/v1/automations/\(encodedId)/toggle", body: body, timeoutSec: 8.0)
+        return try await authedRequest(method: "POST", fullUrl: "\(baseUrl)/v1/automations/\(encodedId)/toggle", body: body, timeoutSec: 8.0, liveFence: liveFence)
     }
 
-    public func runAutomationRaw(baseUrl: String, ruleId: String, dryRun: Bool) async throws -> Data {
+    public func runAutomationRaw(baseUrl: String, ruleId: String, dryRun: Bool, liveFence: LiveFence? = nil) async throws -> Data {
         let encodedId = ruleId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ruleId
         let body = try JSONSerialization.data(withJSONObject: ["dryRun": dryRun])
-        return try await authedRequest(method: "POST", fullUrl: "\(baseUrl)/v1/automations/\(encodedId)/run", body: body, timeoutSec: 15.0)
+        return try await authedRequest(method: "POST", fullUrl: "\(baseUrl)/v1/automations/\(encodedId)/run", body: body, timeoutSec: 15.0, liveFence: liveFence)
+    }
+
+    private func parseParamsObject(_ paramsJson: String) throws -> [String: Any] {
+        let trimmed = paramsJson.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "{}" {
+            return [:]
+        }
+        guard let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ApiError(status: 0, code: "invalid_params", message: "指令参数格式无效")
+        }
+        return obj
     }
 
     public func requestChallenge(
@@ -340,8 +378,17 @@ public final class ApiClient: @unchecked Sendable {
         idemKey: String,
         liveFence: LiveFence? = nil
     ) async throws -> ChallengeResult {
-        let bodyStr = "{\"resourceId\":\(jsonEncodedString(resourceId)),\"actionId\":\(jsonEncodedString(actionId)),\"params\":\(paramsJson),\"expectedControlRev\":\(expectedControlRev),\"plugCycleId\":\(jsonEncodedString(plugCycleId)),\"idempotencyKey\":\(jsonEncodedString(idemKey))}"
-        let raw = try await authedRequest(method: "POST", fullUrl: "\(baseUrl)/v1/commands/challenge", body: Data(bodyStr.utf8), timeoutSec: 8.0, liveFence: liveFence)
+        let paramsObj = try parseParamsObject(paramsJson)
+        let bodyObj: [String: Any] = [
+            "resourceId": resourceId,
+            "actionId": actionId,
+            "params": paramsObj,
+            "expectedControlRev": expectedControlRev,
+            "plugCycleId": plugCycleId,
+            "idempotencyKey": idemKey,
+        ]
+        let bodyData = try JSONSerialization.data(withJSONObject: bodyObj)
+        let raw = try await authedRequest(method: "POST", fullUrl: "\(baseUrl)/v1/commands/challenge", body: bodyData, timeoutSec: 8.0, liveFence: liveFence)
         let rec = try JSONSerialization.jsonObject(with: raw) as? [String: Any]
         var out = ChallengeResult()
         out.challengeId = jsonStr(rec, "challengeId")
@@ -365,12 +412,21 @@ public final class ApiClient: @unchecked Sendable {
         actionSignature: String,
         liveFence: LiveFence? = nil
     ) async throws -> CommandResult {
-        var bodyStr = "{\"resourceId\":\(jsonEncodedString(resourceId)),\"actionId\":\(jsonEncodedString(actionId)),\"params\":\(paramsJson),\"expectedControlRev\":\(expectedControlRev),\"plugCycleId\":\(jsonEncodedString(plugCycleId)),\"idempotencyKey\":\(jsonEncodedString(idemKey))"
+        let paramsObj = try parseParamsObject(paramsJson)
+        var bodyObj: [String: Any] = [
+            "resourceId": resourceId,
+            "actionId": actionId,
+            "params": paramsObj,
+            "expectedControlRev": expectedControlRev,
+            "plugCycleId": plugCycleId,
+            "idempotencyKey": idemKey,
+        ]
         if !challengeId.isEmpty && !actionSignature.isEmpty {
-            bodyStr += ",\"challengeId\":\(jsonEncodedString(challengeId)),\"signature\":\(jsonEncodedString(actionSignature))"
+            bodyObj["challengeId"] = challengeId
+            bodyObj["signature"] = actionSignature
         }
-        bodyStr += "}"
-        let raw = try await authedRequest(method: "POST", fullUrl: "\(baseUrl)/v1/commands", body: Data(bodyStr.utf8), timeoutSec: 15.0, liveFence: liveFence)
+        let bodyData = try JSONSerialization.data(withJSONObject: bodyObj)
+        let raw = try await authedRequest(method: "POST", fullUrl: "\(baseUrl)/v1/commands", body: bodyData, timeoutSec: 15.0, liveFence: liveFence)
         let rec = try JSONSerialization.jsonObject(with: raw) as? [String: Any]
         var out = CommandResult()
         out.commandId = jsonStr(rec, "commandId")
@@ -388,16 +444,79 @@ public final class ApiClient: @unchecked Sendable {
     }
 
     public func downloadModelAssetRaw(baseUrl: String, modelId: String, platform: String = "ios", liveFence: LiveFence? = nil) async throws -> Data {
+        let maxAssetBytes = 64 * 1024 * 1024
+        let fence = liveFence ?? currentLiveFence()
         let safeId = modelId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? modelId
-        return try await authedRequest(
-            method: "GET",
-            fullUrl: "\(baseUrl)/v1/models/\(safeId)/asset?platform=\(platform)",
-            timeoutSec: 30.0,
-            liveFence: liveFence
-        )
+        let fullUrl = "\(baseUrl)/v1/models/\(safeId)/asset?platform=\(platform)"
+        guard let url = URL(string: fullUrl) else {
+            throw ApiError(status: 0, code: "bad_url", message: "无效模型地址")
+        }
+
+        func fetchStreamOnce() async throws -> (status: Int, data: Data) {
+            try lock.withLock {
+                try assertTransportPolicyLocked(rawUrl: fullUrl, requirePairedOrigin: true)
+                try assertLiveFenceLocked(fence)
+            }
+            let tok = currentAccessToken()
+            let proof = try DomikiaKeychainCrypto.shared.buildDPoPProof(method: "GET", fullUrl: fullUrl, accessToken: tok)
+            try assertLiveFence(fence)
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30.0)
+            req.httpMethod = "GET"
+            req.setValue(proof, forHTTPHeaderField: "DPoP")
+            req.setValue("DPoP \(tok)", forHTTPHeaderField: "Authorization")
+
+            let (bytes, resp) = try await session.bytes(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let expectedLen = resp.expectedContentLength
+            if expectedLen > Int64(maxAssetBytes) {
+                throw ApiError(status: 413, code: "asset_too_large", message: "模型文件超过 64MB 安全限制")
+            }
+            guard (200 ..< 300).contains(status) else {
+                var errData = Data()
+                for try await b in bytes {
+                    errData.append(b)
+                    if errData.count >= 16 * 1024 { break }
+                }
+                return (status, errData)
+            }
+            var out = Data()
+            if expectedLen > 0 && expectedLen <= Int64(maxAssetBytes) {
+                out.reserveCapacity(Int(expectedLen))
+            }
+            for try await chunk in bytes {
+                try assertLiveFence(fence)
+                out.append(chunk)
+                if out.count > maxAssetBytes {
+                    throw ApiError(status: 413, code: "asset_too_large", message: "模型下载大小超过 64MB 限制")
+                }
+            }
+            return (status, out)
+        }
+
+        var resp = try await fetchStreamOnce()
+        if resp.status == 401, let handler = currentRefreshHandler() {
+            let authErr = parseApiError(status: resp.status, data: resp.data)
+            if authErr.code == "invalid_token" || authErr.code == "unauthorized" {
+                try assertLiveFence(fence)
+                let ok = await handler()
+                try assertLiveFence(fence)
+                if ok {
+                    resp = try await fetchStreamOnce()
+                }
+            }
+        }
+        guard (200 ..< 300).contains(resp.status) else {
+            throw parseApiError(status: resp.status, data: resp.data)
+        }
+        return resp.data
     }
 
     public func openStream(wsUrl: String, httpAuthUrl: String, listener: StreamListener) throws -> URLSessionWebSocketTask {
+        try lock.withLock {
+            try assertLiveFenceLocked(nil)
+            try assertTransportPolicyLocked(rawUrl: wsUrl, requirePairedOrigin: true)
+            try assertTransportPolicyLocked(rawUrl: httpAuthUrl, requirePairedOrigin: true)
+        }
         guard let url = URL(string: wsUrl) else {
             throw ApiError(status: 0, code: "bad_ws_url", message: "无效 WebSocket 地址")
         }
@@ -510,7 +629,7 @@ private final class LockedTaskBox: @unchecked Sendable {
     }
 }
 
-private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,

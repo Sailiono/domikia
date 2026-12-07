@@ -26,6 +26,7 @@ var (
 	ErrActionKeyChallengeInvalid = errors.New("action key rotation challenge invalid, expired, or mismatched")
 	ErrRuleLimit                 = errors.New("automation rule limit reached")
 	ErrRuleExists                = errors.New("automation rule already exists")
+	ErrTooManyChallenges         = errors.New("too many pending challenges for device")
 )
 
 type Device struct {
@@ -98,6 +99,7 @@ type MeterMonthRecord struct {
 
 type AutomationRule struct {
 	ID              string `json:"id"`
+	OwnerDeviceID   string `json:"ownerDeviceId,omitempty"`
 	Name            string `json:"name"`
 	Description     string `json:"description"`
 	Category        string `json:"category"`
@@ -267,6 +269,7 @@ CREATE TABLE IF NOT EXISTS meter_monthly (
 );
 CREATE TABLE IF NOT EXISTS automations (
 	id TEXT PRIMARY KEY,
+	owner_device_id TEXT NOT NULL DEFAULT '',
 	name TEXT NOT NULL,
 	description TEXT NOT NULL DEFAULT '',
 	category TEXT NOT NULL DEFAULT 'linkage',
@@ -309,20 +312,25 @@ func (s *Store) ensureAutomationsVersionColumn() error {
 	if err != nil {
 		return err
 	}
-	hasVersion := false
+	cols := make(map[string]bool)
 	for rows.Next() {
 		var cid int
 		var name, ctype string
 		var notnull, pk int
 		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == "version" {
-			hasVersion = true
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil {
+			cols[name] = true
 		}
 	}
 	_ = rows.Close()
-	if !hasVersion {
+	if !cols["version"] {
 		if _, err := s.db.Exec(`ALTER TABLE automations ADD COLUMN version INTEGER NOT NULL DEFAULT 1`); err != nil {
 			return fmt.Errorf("add automations.version: %w", err)
+		}
+	}
+	if !cols["owner_device_id"] {
+		if _, err := s.db.Exec(`ALTER TABLE automations ADD COLUMN owner_device_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add automations.owner_device_id: %w", err)
 		}
 	}
 	return nil
@@ -517,6 +525,9 @@ func (s *Store) RevokeDevice(deviceID string, now int64) error {
 	if _, err := tx.Exec(`UPDATE refresh_tokens SET revoked_at = ? WHERE device_id = ? AND revoked_at = 0`, now, deviceID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`UPDATE automations SET enabled = 0, version = version + 1, updated_at = ? WHERE owner_device_id = ? AND enabled = 1`, now, deviceID); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -622,6 +633,21 @@ func (s *Store) RotateRefreshToken(rawToken string, ttl time.Duration, now int64
 
 // CreateChallenge persists a single-use L3 signing challenge bound to payload & precondition.
 func (s *Store) CreateChallenge(deviceID, resourceID, actionID, paramsHash string, expectedControlRev int64, plugCycleID, idemKey string, now int64) (ChallengeRecord, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return ChallengeRecord{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, _ = tx.Exec(`DELETE FROM challenges WHERE expires_at < ? OR (consumed_at > 0 AND consumed_at < ?)`, now-300, now-3600)
+	var pending int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM challenges WHERE device_id = ? AND consumed_at = 0 AND expires_at >= ?`, deviceID, now).Scan(&pending); err != nil {
+		return ChallengeRecord{}, err
+	}
+	if pending >= 16 {
+		return ChallengeRecord{}, ErrTooManyChallenges
+	}
+
 	ch := ChallengeRecord{
 		ID:                 "chg_" + randomHex(12),
 		DeviceID:           deviceID,
@@ -634,12 +660,14 @@ func (s *Store) CreateChallenge(deviceID, resourceID, actionID, paramsHash strin
 		Nonce:              randomHex(16),
 		ExpiresAt:          now + 60,
 	}
-	_, err := s.db.Exec(
+	if _, err := tx.Exec(
 		`INSERT INTO challenges (id, device_id, resource_id, action_id, params_hash, expected_control_rev, plug_cycle_id, idempotency_key, nonce, expires_at, consumed_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
 		ch.ID, ch.DeviceID, ch.ResourceID, ch.ActionID, ch.ParamsHash, ch.ExpectedControlRev, ch.PlugCycleID, ch.IdempotencyKey, ch.Nonce, ch.ExpiresAt,
-	)
-	if err != nil {
+	); err != nil {
+		return ChallengeRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return ChallengeRecord{}, err
 	}
 	return ch, nil
@@ -647,6 +675,21 @@ func (s *Store) CreateChallenge(deviceID, resourceID, actionID, paramsHash strin
 
 // CreateActionKeyChallenge persists a single-use action-key rotation challenge isolated from L3 command challenges.
 func (s *Store) CreateActionKeyChallenge(deviceID, newActionPub, newPubHash string, oldKeyVersion int, now int64) (ActionKeyChallengeRecord, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return ActionKeyChallengeRecord{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, _ = tx.Exec(`DELETE FROM action_key_challenges WHERE expires_at < ? OR (consumed_at > 0 AND consumed_at < ?)`, now-300, now-3600)
+	var pending int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM action_key_challenges WHERE device_id = ? AND consumed_at = 0 AND expires_at >= ?`, deviceID, now).Scan(&pending); err != nil {
+		return ActionKeyChallengeRecord{}, err
+	}
+	if pending >= 16 {
+		return ActionKeyChallengeRecord{}, ErrTooManyChallenges
+	}
+
 	ch := ActionKeyChallengeRecord{
 		ID:            "akc_" + randomHex(12),
 		DeviceID:      deviceID,
@@ -656,12 +699,14 @@ func (s *Store) CreateActionKeyChallenge(deviceID, newActionPub, newPubHash stri
 		Nonce:         randomHex(16),
 		ExpiresAt:     now + 60,
 	}
-	_, err := s.db.Exec(
+	if _, err := tx.Exec(
 		`INSERT INTO action_key_challenges (id, device_id, new_action_pub, new_pub_hash, old_key_version, nonce, expires_at, consumed_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
 		ch.ID, ch.DeviceID, ch.NewActionPub, ch.NewPubHash, ch.OldKeyVersion, ch.Nonce, ch.ExpiresAt,
-	)
-	if err != nil {
+	); err != nil {
+		return ActionKeyChallengeRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return ActionKeyChallengeRecord{}, err
 	}
 	return ch, nil
@@ -1013,7 +1058,7 @@ func (s *Store) RecordAudit(deviceID, resourceID, actionID, level, decision, rea
 
 func (s *Store) ListAutomations() ([]AutomationRule, error) {
 	rows, err := s.db.Query(
-		`SELECT id, name, description, category, enabled, trigger_json, conditions_json, actions_json,
+		`SELECT id, owner_device_id, name, description, category, enabled, trigger_json, conditions_json, actions_json,
 		        cooldown_sec, last_triggered_at, last_status, last_message, version, created_at, updated_at
 		 FROM automations ORDER BY created_at ASC, id ASC`,
 	)
@@ -1026,7 +1071,7 @@ func (s *Store) ListAutomations() ([]AutomationRule, error) {
 		var r AutomationRule
 		var enabledInt int
 		if err := rows.Scan(
-			&r.ID, &r.Name, &r.Description, &r.Category, &enabledInt,
+			&r.ID, &r.OwnerDeviceID, &r.Name, &r.Description, &r.Category, &enabledInt,
 			&r.TriggerJSON, &r.ConditionsJSON, &r.ActionsJSON,
 			&r.CooldownSec, &r.LastTriggeredAt, &r.LastStatus, &r.LastMessage,
 			&r.Version, &r.CreatedAt, &r.UpdatedAt,
@@ -1043,12 +1088,12 @@ func (s *Store) GetAutomation(id string) (AutomationRule, error) {
 	var r AutomationRule
 	var enabledInt int
 	err := s.db.QueryRow(
-		`SELECT id, name, description, category, enabled, trigger_json, conditions_json, actions_json,
+		`SELECT id, owner_device_id, name, description, category, enabled, trigger_json, conditions_json, actions_json,
 		        cooldown_sec, last_triggered_at, last_status, last_message, version, created_at, updated_at
 		 FROM automations WHERE id = ?`,
 		id,
 	).Scan(
-		&r.ID, &r.Name, &r.Description, &r.Category, &enabledInt,
+		&r.ID, &r.OwnerDeviceID, &r.Name, &r.Description, &r.Category, &enabledInt,
 		&r.TriggerJSON, &r.ConditionsJSON, &r.ActionsJSON,
 		&r.CooldownSec, &r.LastTriggeredAt, &r.LastStatus, &r.LastMessage,
 		&r.Version, &r.CreatedAt, &r.UpdatedAt,
@@ -1069,9 +1114,10 @@ func (s *Store) UpsertAutomation(rule AutomationRule) error {
 		enabledInt = 1
 	}
 	_, err := s.db.Exec(
-		`INSERT INTO automations (id, name, description, category, enabled, trigger_json, conditions_json, actions_json, cooldown_sec, last_triggered_at, last_status, last_message, version, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+		`INSERT INTO automations (id, owner_device_id, name, description, category, enabled, trigger_json, conditions_json, actions_json, cooldown_sec, last_triggered_at, last_status, last_message, version, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
+		   owner_device_id=CASE WHEN excluded.owner_device_id != '' THEN excluded.owner_device_id ELSE automations.owner_device_id END,
 		   name=excluded.name,
 		   description=excluded.description,
 		   category=excluded.category,
@@ -1082,7 +1128,7 @@ func (s *Store) UpsertAutomation(rule AutomationRule) error {
 		   cooldown_sec=excluded.cooldown_sec,
 		   version=automations.version + 1,
 		   updated_at=excluded.updated_at`,
-		rule.ID, rule.Name, rule.Description, rule.Category, enabledInt,
+		rule.ID, rule.OwnerDeviceID, rule.Name, rule.Description, rule.Category, enabledInt,
 		rule.TriggerJSON, rule.ConditionsJSON, rule.ActionsJSON,
 		rule.CooldownSec, rule.LastTriggeredAt, rule.LastStatus, rule.LastMessage,
 		rule.CreatedAt, rule.UpdatedAt,
@@ -1116,9 +1162,9 @@ func (s *Store) CreateAutomationAtomic(rule AutomationRule, maxRules int) error 
 		enabledInt = 1
 	}
 	if _, err := tx.Exec(
-		`INSERT INTO automations (id, name, description, category, enabled, trigger_json, conditions_json, actions_json, cooldown_sec, last_triggered_at, last_status, last_message, version, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', 1, ?, ?)`,
-		rule.ID, rule.Name, rule.Description, rule.Category, enabledInt,
+		`INSERT INTO automations (id, owner_device_id, name, description, category, enabled, trigger_json, conditions_json, actions_json, cooldown_sec, last_triggered_at, last_status, last_message, version, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', 1, ?, ?)`,
+		rule.ID, rule.OwnerDeviceID, rule.Name, rule.Description, rule.Category, enabledInt,
 		rule.TriggerJSON, rule.ConditionsJSON, rule.ActionsJSON,
 		rule.CooldownSec, rule.CreatedAt, rule.UpdatedAt,
 	); err != nil {
@@ -1141,11 +1187,23 @@ func (s *Store) TryReserveAutomationExecution(id string, now, minAllowedPrevTs, 
 }
 
 func (s *Store) SetAutomationEnabled(id string, enabled bool, now int64) (AutomationRule, error) {
+	return s.SetAutomationEnabledWithOwner(id, "", enabled, now)
+}
+
+func (s *Store) SetAutomationEnabledWithOwner(id, ownerDeviceID string, enabled bool, now int64) (AutomationRule, error) {
 	enabledInt := 0
 	if enabled {
 		enabledInt = 1
 	}
-	res, err := s.db.Exec(`UPDATE automations SET enabled = ?, version = version + 1, updated_at = ? WHERE id = ?`, enabledInt, now, id)
+	res, err := s.db.Exec(
+		`UPDATE automations
+		 SET enabled = ?,
+		     owner_device_id = CASE WHEN ? != '' AND owner_device_id = '' THEN ? ELSE owner_device_id END,
+		     version = version + 1,
+		     updated_at = ?
+		 WHERE id = ?`,
+		enabledInt, ownerDeviceID, ownerDeviceID, now, id,
+	)
 	if err != nil {
 		return AutomationRule{}, err
 	}

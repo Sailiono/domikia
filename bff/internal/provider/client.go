@@ -21,6 +21,8 @@ import (
 
 var manifestIDRegexp = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,63}$`)
 
+const manifestTTLSec = 300
+
 // VehicleClient talks to an external mobility provider over Domikia Provider Protocol v1.
 type VehicleClient struct {
 	baseURL      string
@@ -30,12 +32,13 @@ type VehicleClient struct {
 	httpCli      *http.Client
 	nowFn        func() int64
 
-	mu            sync.Mutex
-	lastSnap      VehicleSnapshot
-	manifest      *Manifest
-	manifestReady bool
-	lastError     string
-	wakeCh        chan struct{}
+	mu                sync.Mutex
+	lastSnap          VehicleSnapshot
+	manifest          *Manifest
+	manifestReady     bool
+	manifestFetchedAt int64
+	lastError         string
+	wakeCh            chan struct{}
 }
 
 func NewVehicleClient(baseURL, tokenFile string, pollInterval time.Duration, sink VehicleSink) (*VehicleClient, error) {
@@ -134,6 +137,7 @@ func (c *VehicleClient) invalidateManifest() {
 	c.mu.Lock()
 	c.manifest = nil
 	c.manifestReady = false
+	c.manifestFetchedAt = 0
 	c.mu.Unlock()
 }
 
@@ -179,18 +183,24 @@ func (c *VehicleClient) FetchManifest(ctx context.Context) (*Manifest, error) {
 		c.invalidateManifest()
 		return nil, errors.New("manifest body contains trailing JSON data")
 	}
-	if err := validateManifest(&m); err != nil {
+	if err := validateManifest(&m, KindTelemetryMobility); err != nil {
 		c.invalidateManifest()
 		return nil, err
 	}
 	c.mu.Lock()
 	c.manifest = &m
 	c.manifestReady = true
+	c.manifestFetchedAt = c.nowFn()
 	c.mu.Unlock()
 	return &m, nil
 }
 
-func validateManifest(m *Manifest) error {
+// ValidateManifest enforces Domikia Provider Protocol v1 manifest structure and expected kind.
+func ValidateManifest(m *Manifest, expectedKind ProviderKind) error {
+	return validateManifest(m, expectedKind)
+}
+
+func validateManifest(m *Manifest, expectedKind ProviderKind) error {
 	if m.SchemaVersion != 1 || !manifestIDRegexp.MatchString(m.ID) {
 		return errors.New("manifest invalid schemaVersion or id")
 	}
@@ -201,6 +211,9 @@ func validateManifest(m *Manifest) error {
 	case KindEnergyMeter, KindEnergyEVSE, KindSpaceDevice, KindMediaHub, KindTelemetryMobility:
 	default:
 		return fmt.Errorf("manifest unknown kind %q", m.Kind)
+	}
+	if expectedKind != "" && m.Kind != expectedKind {
+		return fmt.Errorf("manifest kind %q does not match expected %q", m.Kind, expectedKind)
 	}
 	if m.PollIntervalSec != nil && (*m.PollIntervalSec < 1 || *m.PollIntervalSec > 3600) {
 		return fmt.Errorf("manifest invalid pollIntervalSec %d", *m.PollIntervalSec)
@@ -270,6 +283,24 @@ func (c *VehicleClient) PollOnce(ctx context.Context) (VehicleSnapshot, error) {
 	return snap, nil
 }
 
+func applyMotionKnownFlags(snap *VehicleSnapshot, rawMap map[string]json.RawMessage) {
+	if snap.MoveStatus == nil {
+		snap.MoveStatusKnown = false
+	} else if _, hasKnown := rawMap["moveStatusKnown"]; !hasKnown {
+		snap.MoveStatusKnown = true
+	}
+	if snap.SpeedKmh == nil {
+		snap.SpeedKnown = false
+	} else if _, hasKnown := rawMap["speedKnown"]; !hasKnown {
+		snap.SpeedKnown = true
+	}
+	if snap.Gear == nil {
+		snap.GearKnown = false
+	} else if _, hasKnown := rawMap["gearKnown"]; !hasKnown {
+		snap.GearKnown = true
+	}
+}
+
 func decodeVehicleState(raw []byte, now int64) (VehicleSnapshot, error) {
 	var env StateEnvelope
 	if err := json.Unmarshal(raw, &env); err == nil && len(bytes.TrimSpace(env.Data)) > 0 {
@@ -277,6 +308,9 @@ func decodeVehicleState(raw []byte, now int64) (VehicleSnapshot, error) {
 		if err := json.Unmarshal(env.Data, &snap); err != nil {
 			return VehicleSnapshot{}, err
 		}
+		var dataMap map[string]json.RawMessage
+		_ = json.Unmarshal(env.Data, &dataMap)
+		applyMotionKnownFlags(&snap, dataMap)
 		snap.Connected = env.Connected
 		if snap.MeasuredAt == nil && env.MeasuredAt != nil {
 			snap.MeasuredAt = env.MeasuredAt
@@ -296,6 +330,7 @@ func decodeVehicleState(raw []byte, now int64) (VehicleSnapshot, error) {
 	if err := json.Unmarshal(raw, &snap); err != nil {
 		return VehicleSnapshot{}, err
 	}
+	applyMotionKnownFlags(&snap, rawMap)
 	if _, hasConnected := rawMap["connected"]; !hasConnected {
 		snap.Connected = true
 	}
@@ -319,14 +354,21 @@ func (c *VehicleClient) markDisconnected(errMsg string) {
 // ExecuteAction dispatches POST /v1/actions/{action} using Domikia Provider Protocol v1.
 func (c *VehicleClient) ExecuteAction(ctx context.Context, action string, params map[string]any) error {
 	cleanParams := make(map[string]any, len(params))
+	idemKey := ""
 	for k, v := range params {
-		if k == "idempotencyKey" {
+		if k == "_idempotencyKey" || k == "idempotencyKey" {
+			if s, ok := v.(string); ok && len(s) >= 8 && len(s) <= 128 {
+				idemKey = s
+			}
 			continue
 		}
 		cleanParams[k] = v
 	}
+	if idemKey == "" {
+		idemKey = newRandomHex(12)
+	}
 	payload := map[string]any{
-		"idempotencyKey": newRandomHex(12),
+		"idempotencyKey": idemKey,
 		"params":         cleanParams,
 	}
 	body, err := json.Marshal(payload)
@@ -347,40 +389,48 @@ func (c *VehicleClient) ExecuteAction(ctx context.Context, action string, params
 	defer resp.Body.Close()
 
 	var out struct {
-		OK        bool   `json:"ok"`
-		Uncertain bool   `json:"uncertain"`
+		OK        *bool  `json:"ok"`
+		Uncertain *bool  `json:"uncertain"`
 		Message   string `json:"message"`
 		Error     string `json:"error"`
 	}
 	decErr := json.NewDecoder(io.LimitReader(resp.Body, 128*1024)).Decode(&out)
-	if resp.StatusCode == http.StatusGatewayTimeout || out.Uncertain {
+	if resp.StatusCode == http.StatusGatewayTimeout || resp.StatusCode >= 500 || (out.Uncertain != nil && *out.Uncertain) {
 		msg := out.Error
 		if msg == "" {
-			msg = fmt.Sprintf("provider action %s timed out HTTP %d", action, resp.StatusCode)
+			msg = fmt.Sprintf("provider action %s indeterminate HTTP %d", action, resp.StatusCode)
 		}
 		return &IndeterminateError{Cause: errors.New(msg)}
 	}
-	if decErr != nil && (resp.StatusCode >= 200 && resp.StatusCode < 300 || resp.StatusCode >= 500) {
-		return &IndeterminateError{Cause: fmt.Errorf("provider action %s unreadable reply (HTTP %d): %w", action, resp.StatusCode, decErr)}
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !out.OK {
-		if out.Error != "" {
-			return errors.New(out.Error)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if decErr != nil || out.OK == nil || out.Uncertain == nil {
+			return &IndeterminateError{Cause: fmt.Errorf("provider action %s incomplete reply (HTTP %d)", action, resp.StatusCode)}
 		}
-		return fmt.Errorf("provider action %s failed HTTP %d", action, resp.StatusCode)
+		if !*out.OK {
+			if out.Error != "" {
+				return errors.New(out.Error)
+			}
+			return fmt.Errorf("provider action %s returned ok=false", action)
+		}
+		select {
+		case c.wakeCh <- struct{}{}:
+		default:
+		}
+		return nil
 	}
-
-	select {
-	case c.wakeCh <- struct{}{}:
-	default:
+	if out.Error != "" {
+		return errors.New(out.Error)
 	}
-	return nil
+	return fmt.Errorf("provider action %s failed HTTP %d", action, resp.StatusCode)
 }
 
 func (c *VehicleClient) ManifestReady() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.manifestReady
+	if !c.manifestReady || c.manifest == nil {
+		return false
+	}
+	return c.nowFn()-c.manifestFetchedAt <= manifestTTLSec
 }
 
 func (c *VehicleClient) Manifest() *Manifest {

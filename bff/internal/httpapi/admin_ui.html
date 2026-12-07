@@ -83,6 +83,7 @@
     <div class="row" id="statusBadges">
       <span class="badge" id="modeBadge">Loading...</span>
       <span class="badge" id="haBadge">HA: ...</span>
+      <input type="password" id="adminTokenInput" placeholder="Admin Bearer Token (optional)" style="max-width:210px;display:none">
     </div>
   </header>
 
@@ -150,7 +151,14 @@ function el(tag, cls, text) {
 }
 
 async function apiJSON(url, opts) {
-  const res = await fetch(url, opts);
+  const nextOpts = Object.assign({}, opts || {});
+  const hdrs = Object.assign({}, nextOpts.headers || {});
+  const tokEl = $("adminTokenInput");
+  const tok = tokEl ? tokEl.value.trim() : "";
+  if (tok) hdrs["Authorization"] = "Bearer " + tok;
+  nextOpts.headers = hdrs;
+  const res = await fetch(url, nextOpts);
+  if (res.status === 401 && tokEl) tokEl.style.display = "inline-block";
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
   return data;

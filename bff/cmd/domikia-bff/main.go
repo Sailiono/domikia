@@ -103,25 +103,37 @@ func main() {
 	}
 	exec.SetDirectProviders(vehicleCmd, chargerCmd)
 	if vehCli != nil {
-		exec.SetVehicleLevelOverride(func(actionID string) string {
+		exec.SetProviderPolicy(cfg.Resources.Vehicle.ID, func(actionID string) (provider.Capability, bool) {
 			if !vehCli.ManifestReady() {
-				return "L4"
+				return provider.Capability{}, false
 			}
 			m := vehCli.Manifest()
 			if m == nil {
-				return "L4"
+				return provider.Capability{}, false
 			}
 			for _, cap := range m.Capabilities {
 				if cap.ActionID == actionID {
-					switch cap.Level {
-					case "L0", "L1", "L2", "L3":
-						return cap.Level
-					default:
-						return "L4"
-					}
+					return cap, true
 				}
 			}
-			return "L4"
+			return provider.Capability{}, false
+		})
+	}
+	if chgCli != nil {
+		exec.SetProviderPolicy(cfg.Resources.Charger.ID, func(actionID string) (provider.Capability, bool) {
+			if !chgCli.ManifestReady() {
+				return provider.Capability{}, false
+			}
+			m := chgCli.Manifest()
+			if m == nil {
+				return provider.Capability{}, false
+			}
+			for _, cap := range m.Capabilities {
+				if cap.ActionID == actionID {
+					return cap, true
+				}
+			}
+			return provider.Capability{}, false
 		})
 	}
 
@@ -190,6 +202,7 @@ func main() {
 		Addr:              cfg.Server.AppListen,
 		Handler:           apiSrv.AppHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 		IdleTimeout:       120 * time.Second,
 	}
 	adminHTTP := &http.Server{
@@ -197,6 +210,7 @@ func main() {
 		Handler:           apiSrv.AdminHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       15 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 		IdleTimeout:       120 * time.Second,
 	}
 

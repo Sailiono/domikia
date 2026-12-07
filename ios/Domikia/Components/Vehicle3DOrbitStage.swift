@@ -29,11 +29,11 @@ private enum VehicleStagePreviewCache {
 
 private enum VehicleStageConst {
     static let heroYawDeg: Float = 38.0
-    static let heroPitchDeg: Float = 16.0
-    static let heroDistM: Float = 5.8
-    static let topYawDeg: Float = 0.0
-    static let topPitchDeg: Float = 82.0
-    static let topDistM: Float = 7.6
+    static let heroPitchDeg: Float = 15.0
+    static let heroDistM: Float = 9.2
+    static let topYawDeg: Float = 270.0
+    static let topPitchDeg: Float = 85.0
+    static let topDistM: Float = 12.6
     static let targetYM: Float = 0.54
 }
 
@@ -197,7 +197,9 @@ private final class VehicleARViewCoordinator: NSObject, UIGestureRecognizerDeleg
             rootEntity = model
             lastLoadedModelKey = target.key
             bindSceneNodes(from: model)
-            applyUnlitStageMaterials(from: model, initialDark: initialDark)
+            if target.key != "bundle:generic_ev" {
+                applyUnlitStageMaterials(from: model, initialDark: initialDark)
+            }
 
             if envDay == nil, let dayImg = Self.makeHDRStudioEquirectImage(isDark: false) {
                 let loadedDay = try? await EnvironmentResource(equirectangular: dayImg, options: .init(samplingQuality: .normal))
@@ -487,7 +489,7 @@ private final class VehicleARViewCoordinator: NSObject, UIGestureRecognizerDeleg
         let cp = cos(pRad)
         let pitchT = max(0, (sp - 0.24) / 0.76)
         let effectiveDist = isTopDown ? distM : (distM + 3.65 * pow(pitchT, 0.75))
-        let tx = 0.62 * cos(yRad) * cp
+        let tx: Float = 0
         let ex = tx + effectiveDist * cp * cos(yRad)
         let ey = cameraConfig.targetYM + effectiveDist * sp
         let ez = effectiveDist * cp * sin(yRad)
@@ -620,7 +622,7 @@ private final class VehicleARViewCoordinator: NSObject, UIGestureRecognizerDeleg
             stopCameraAnimation()
             pinchStartDist = distM
         case .changed:
-            distM = max(5.2, min(11.5, pinchStartDist / Float(max(0.5, pinch.scale))))
+            distM = max(5.2, min(13.5, pinchStartDist / Float(max(0.5, pinch.scale))))
             applyCameraPose(isTopDown: isTopDown)
         case .ended, .cancelled:
             pinchStartDist = distM

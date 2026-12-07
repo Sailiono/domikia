@@ -153,8 +153,13 @@ func (e *Engine) OnUpstreamStatus(connected bool) {
 
 var vehicleControlKeys = []string{
 	"online", "home", "socPct", "limitSocPct", "chargingState", "prepareActive", "sentryActive",
-	"acActive", "targetTempC", "rapidCool", "rapidHeat", "defrostActive", "moving", "moveStatus", "moveStatusKnown",
-	"speedKmh", "speedKnown", "chargePortOpen", "trunkOpen", "sunshadeOpen", "fridgeActive",
+	"acActive", "targetTempC", "rapidCool", "rapidHeat", "defrostActive", "moving", "parked", "parkedKnown",
+	"moveStatus", "moveStatusKnown", "speedKmh", "speedKnown", "chargePortOpen", "trunkOpen", "sunshadeOpen", "fridgeActive",
+}
+
+var chargerControlKeys = []string{
+	"statusCode", "plugged", "pluggedKnown", "charging", "chargingKnown", "mode", "targetSocPct",
+	"effectiveMaxSocPct", "guestAllow", "guestAllowKnown", "guestAlert", "guestLimitKwh", "plugCycleId",
 }
 
 func (e *Engine) OnDirectVehicle(snap provider.VehicleSnapshot) {
@@ -166,16 +171,15 @@ func (e *Engine) OnDirectVehicle(snap provider.VehicleSnapshot) {
 	vehObservedAt := cp.ReceivedAt
 	veh := e.projectVehicleLocked()
 	e.applyModuleUpdateLocked(e.cfg.Resources.Vehicle.ID, vehObservedAt, veh.data, veh.measuredAt, !snap.Connected, vehicleControlKeys)
-	// Re-project charger effectiveMaxSocPct since vehicle limitSocPct may have changed
+	// Re-project charger effectiveMaxSocPct since vehicle limitSocPct may have changed without advancing charger ObservedAt.
 	chg := e.projectChargerLocked()
 	chgStale := !e.upstreamConnected
+	chgObservedAt := now
 	if e.directCharger != nil {
 		chgStale = !e.directCharger.Connected
+		chgObservedAt = e.directCharger.ObservedAt
 	}
-	e.applyModuleUpdateLocked(e.cfg.Resources.Charger.ID, now, chg.data, chg.measuredAt, chgStale, []string{
-		"statusCode", "plugged", "charging", "mode", "targetSocPct", "effectiveMaxSocPct",
-		"guestAllow", "guestAllowKnown", "guestAlert", "guestLimitKwh", "plugCycleId",
-	})
+	e.applyModuleUpdateLocked(e.cfg.Resources.Charger.ID, chgObservedAt, chg.data, chg.measuredAt, chgStale, chargerControlKeys)
 }
 
 func (e *Engine) OnDirectCharger(snap charger.Snapshot) {
@@ -185,12 +189,13 @@ func (e *Engine) OnDirectCharger(snap charger.Snapshot) {
 	cp := snap
 	e.directCharger = &cp
 	now := e.nowFn()
+	chgObservedAt := cp.ObservedAt
+	if chgObservedAt <= 0 {
+		chgObservedAt = now
+	}
 
 	chg := e.projectChargerLocked()
-	e.applyModuleUpdateLocked(e.cfg.Resources.Charger.ID, now, chg.data, chg.measuredAt, !snap.Connected, []string{
-		"statusCode", "plugged", "charging", "mode", "targetSocPct", "effectiveMaxSocPct",
-		"guestAllow", "guestAllowKnown", "guestAlert", "guestLimitKwh", "plugCycleId",
-	})
+	e.applyModuleUpdateLocked(e.cfg.Resources.Charger.ID, chgObservedAt, chg.data, chg.measuredAt, !snap.Connected, chargerControlKeys)
 
 	recompute := prev == nil || prev.CurrentMonth != snap.CurrentMonth || !jsonEqual(prev.MonthChargerKwh, snap.MonthChargerKwh) || !jsonEqual(prev.MonthlyHistory, snap.MonthlyHistory) || !jsonEqual(prev.ExternalMonthly, snap.ExternalMonthly)
 	if recompute {
@@ -426,13 +431,12 @@ func (e *Engine) reprojectAllLocked(now int64, recomputeEnergy, forceAll bool) {
 
 	chg := e.projectChargerLocked()
 	chgStale := !e.upstreamConnected
+	chgObservedAt := now
 	if e.directCharger != nil {
 		chgStale = !e.directCharger.Connected
+		chgObservedAt = e.directCharger.ObservedAt
 	}
-	e.applyModuleUpdateLocked(e.cfg.Resources.Charger.ID, now, chg.data, chg.measuredAt, chgStale, []string{
-		"statusCode", "plugged", "charging", "mode", "targetSocPct", "effectiveMaxSocPct",
-		"guestAllow", "guestAllowKnown", "guestAlert", "guestLimitKwh", "plugCycleId",
-	})
+	e.applyModuleUpdateLocked(e.cfg.Resources.Charger.ID, chgObservedAt, chg.data, chg.measuredAt, chgStale, chargerControlKeys)
 
 	if recomputeEnergy || forceAll {
 		e.meterRecomputes++
@@ -534,12 +538,14 @@ func (e *Engine) projectVehicleLocked() projectedModule {
 				"prepareActive":          dv.PrepareActive,
 				"sentryActive":           dv.SentryActive,
 				"moving":                 dv.Moving,
-				"moveStatus":             dv.MoveStatus,
-				"moveStatusKnown":        dv.MoveStatusKnown,
-				"speedKmh":               dv.SpeedKmh,
-				"speedKnown":             dv.SpeedKnown,
-				"gear":                   dv.Gear,
-				"gearKnown":              dv.GearKnown,
+				"parked":                 derefBoolPtr(dv.Parked),
+				"parkedKnown":            dv.Parked != nil,
+				"moveStatus":             derefInt(dv.MoveStatus),
+				"moveStatusKnown":        dv.MoveStatus != nil && dv.MoveStatusKnown,
+				"speedKmh":               derefFloat(dv.SpeedKmh),
+				"speedKnown":             dv.SpeedKnown && dv.SpeedKmh != nil,
+				"gear":                   derefInt(dv.Gear),
+				"gearKnown":              dv.GearKnown && dv.Gear != nil,
 				"chargePowerKw":          derefFloat(dv.ChargePowerKw),
 				"chargeVoltageV":         derefFloat(dv.ChargeVoltageV),
 				"chargeCurrentA":         derefFloat(dv.ChargeCurrentA),
@@ -647,6 +653,9 @@ func (e *Engine) projectChargerLocked() projectedModule {
 
 	if e.directCharger != nil {
 		dc := e.directCharger
+		pluggedKnown := dc.Connected && dc.Plugged != nil
+		plugged := dc.Plugged != nil && *dc.Plugged
+		chargingKnown := dc.Connected && dc.Charging != nil
 		charging := dc.Charging != nil && *dc.Charging
 		var powerW any = nil
 		if dc.PowerKw != nil {
@@ -663,12 +672,15 @@ func (e *Engine) projectChargerLocked() projectedModule {
 		guestAllowVal := dc.GuestAllow != nil && *dc.GuestAllow
 		guestAllowKnown := e.directCharger.Connected && dc.GuestAllow != nil
 		return projectedModule{
+			measuredAt: dc.MeasuredAt,
 			data: map[string]any{
 				"source":             "provider",
 				"statusCode":         dc.StatusCode,
 				"statusDesc":         nonEmptyOrDefault(dc.StatusDesc, "未知"),
-				"plugged":            dc.Plugged,
+				"plugged":            plugged,
+				"pluggedKnown":       pluggedKnown,
 				"charging":           charging,
+				"chargingKnown":      chargingKnown,
 				"vehicleTag":         nonEmptyOrDefault(dc.Vehicle, "idle"),
 				"vehicleLabel":       nonEmptyOrDefault(dc.VehicleLabel, "未插枪"),
 				"mode":               nonEmptyOrNil(dc.Mode),
@@ -692,10 +704,17 @@ func (e *Engine) projectChargerLocked() projectedModule {
 	}
 
 	st := e.raw[ch.Status]
-	statusCode := int(derefFloatOrZero(numAttrOrNil(st.Attributes["status_code"])))
+	statusCodeVal := numAttrOrNil(st.Attributes["status_code"])
+	statusCode := int(derefFloatOrZero(statusCodeVal))
 	statusDesc := nonEmptyOrDefault(st.State, "未知")
-	plugged := e.raw[ch.Plugged].State == "on" || statusCode == 102 || statusCode == 104 || statusCode == 201
-	charging := e.raw[ch.Charging].State == "on" || statusCode == 104
+	pluggedState := strings.TrimSpace(e.raw[ch.Plugged].State)
+	chargingState := strings.TrimSpace(e.raw[ch.Charging].State)
+	plugged := pluggedState == "on" || statusCode == 102 || statusCode == 104 || statusCode == 201
+	charging := chargingState == "on" || statusCode == 104
+	pluggedKnown := pluggedState == "on" || pluggedState == "off" ||
+		(statusCodeVal != nil && (statusCode == 101 || statusCode == 102 || statusCode == 104 || statusCode == 201))
+	chargingKnown := chargingState == "on" || chargingState == "off" ||
+		(statusCodeVal != nil && (statusCode == 101 || statusCode == 102 || statusCode == 104 || statusCode == 201))
 
 	targetSoc := derefFloat(numAttrOrState(e.raw[ch.TargetSOC]))
 
@@ -736,7 +755,9 @@ func (e *Engine) projectChargerLocked() projectedModule {
 			"statusCode":         statusCode,
 			"statusDesc":         statusDesc,
 			"plugged":            plugged,
+			"pluggedKnown":       pluggedKnown,
 			"charging":           charging,
+			"chargingKnown":      chargingKnown,
 			"vehicleTag":         vehicleTag,
 			"vehicleLabel":       vehicleLbl,
 			"mode":               nonEmptyOrNil(e.raw[ch.Mode].State),

@@ -105,7 +105,7 @@ struct PairingView: View {
                             .background(RoundedRectangle(cornerRadius: 12).fill(palette.surfaceElevated))
                     }
 
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Text("网关地址 (BFF URL)")
                             .font(.system(size: 12))
                             .foregroundStyle(palette.inkSecondary)
@@ -114,13 +114,28 @@ struct PairingView: View {
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .disabled(store.demoMode)
+                            .opacity(store.demoMode ? 0.6 : 1.0)
                             .padding(.horizontal, 12)
                             .frame(height: 40)
                             .foregroundStyle(palette.inkPrimary)
                             .background(RoundedRectangle(cornerRadius: 12).fill(palette.surfaceElevated))
                             .onChange(of: customUrl) { _, val in
-                                store.setCustomBaseUrl(val)
+                                if !store.demoMode {
+                                    store.setCustomBaseUrl(val)
+                                }
                             }
+                        if !store.demoMode {
+                            Toggle(isOn: Binding(
+                                get: { store.allowInsecureLanHttp },
+                                set: { store.setAllowInsecureLanHttp($0) }
+                            )) {
+                                Text("允许局域网明文 HTTP（仅开发调试）")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(palette.inkSecondary)
+                            }
+                            .tint(palette.amber)
+                        }
                     }
 
                     if !store.lastError.isEmpty {
@@ -141,6 +156,7 @@ struct PairingView: View {
                     .tint(palette.teal)
                     .disabled(
                         store.loading
+                            || store.demoMode
                             || pairCode.trimmingCharacters(in: .whitespacesAndNewlines).count < 4
                             || deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     )
@@ -153,6 +169,9 @@ struct PairingView: View {
             .padding(.bottom, 32)
         }
         .onAppear {
+            customUrl = store.customBaseUrl
+        }
+        .onChange(of: store.demoMode) { _, _ in
             customUrl = store.customBaseUrl
         }
     }
