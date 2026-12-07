@@ -752,6 +752,38 @@ func (s *Store) HasUnrevokedRefreshToken(rawToken string, now int64) (bool, erro
 	return true, nil
 }
 
+func verifyActiveSessionTx(tx *sql.Tx, deviceID, sessionFamilyID string, now int64) error {
+	if sessionFamilyID == "" {
+		return nil
+	}
+	if deviceID == "" {
+		return ErrSessionRevoked
+	}
+	var devRevoked int64
+	err := tx.QueryRow(`SELECT revoked_at FROM devices WHERE id = ?`, deviceID).Scan(&devRevoked)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && devRevoked > 0) {
+		return ErrDeviceRevoked
+	}
+	if err != nil {
+		return err
+	}
+	var revokedCount, activeCount int
+	if err := tx.QueryRow(
+		`SELECT
+			COALESCE(SUM(CASE WHEN revoked_at > 0 THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN revoked_at = 0 AND consumed_at = 0 AND expires_at >= ? THEN 1 ELSE 0 END), 0)
+		FROM refresh_tokens
+		WHERE device_id = ? AND family_id = ?`,
+		now, deviceID, sessionFamilyID,
+	).Scan(&revokedCount, &activeCount); err != nil {
+		return err
+	}
+	if revokedCount > 0 || activeCount == 0 {
+		return ErrSessionRevoked
+	}
+	return nil
+}
+
 // IsSessionFamilyActive verifies that the device is active and its refresh-token family has not been revoked or expired.
 func (s *Store) IsSessionFamilyActive(deviceID, familyID string, now int64) (bool, error) {
 	if deviceID == "" || familyID == "" {
@@ -1307,12 +1339,19 @@ func (s *Store) UpsertAutomation(rule AutomationRule) error {
 }
 
 func (s *Store) CreateAutomationAtomic(rule AutomationRule, maxRules int) error {
+	return s.CreateAutomationAtomicWithSession(rule, maxRules, "", rule.UpdatedAt)
+}
+
+func (s *Store) CreateAutomationAtomicWithSession(rule AutomationRule, maxRules int, sessionFamilyID string, now int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := verifyActiveSessionTx(tx, rule.OwnerDeviceID, sessionFamilyID, now); err != nil {
+		return err
+	}
 	var cnt int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM automations`).Scan(&cnt); err != nil {
 		return err
@@ -1344,12 +1383,19 @@ func (s *Store) CreateAutomationAtomic(rule AutomationRule, maxRules int) error 
 }
 
 func (s *Store) UpdateAutomationOwned(rule AutomationRule, actorDeviceID string, expectedVersion int64) error {
+	return s.UpdateAutomationOwnedWithSession(rule, actorDeviceID, "", expectedVersion, rule.UpdatedAt)
+}
+
+func (s *Store) UpdateAutomationOwnedWithSession(rule AutomationRule, actorDeviceID, sessionFamilyID string, expectedVersion, now int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := verifyActiveSessionTx(tx, actorDeviceID, sessionFamilyID, now); err != nil {
+		return err
+	}
 	enabledInt := 0
 	if rule.Enabled {
 		enabledInt = 1
@@ -1414,11 +1460,24 @@ func (s *Store) SetAutomationEnabled(id string, enabled bool, now int64) (Automa
 }
 
 func (s *Store) SetAutomationEnabledWithOwner(id, ownerDeviceID string, enabled bool, now int64) (AutomationRule, error) {
+	return s.SetAutomationEnabledWithSession(id, ownerDeviceID, "", enabled, now)
+}
+
+func (s *Store) SetAutomationEnabledWithSession(id, ownerDeviceID, sessionFamilyID string, enabled bool, now int64) (AutomationRule, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return AutomationRule{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := verifyActiveSessionTx(tx, ownerDeviceID, sessionFamilyID, now); err != nil {
+		return AutomationRule{}, err
+	}
 	enabledInt := 0
 	if enabled {
 		enabledInt = 1
 	}
-	res, err := s.db.Exec(
+	res, err := tx.Exec(
 		`UPDATE automations
 		 SET enabled = ?,
 		     owner_device_id = CASE WHEN ? != '' AND owner_device_id = '' THEN ? ELSE owner_device_id END,
@@ -1433,7 +1492,7 @@ func (s *Store) SetAutomationEnabledWithOwner(id, ownerDeviceID string, enabled 
 	n, _ := res.RowsAffected()
 	if n == 0 {
 		var curOwner string
-		qErr := s.db.QueryRow(`SELECT owner_device_id FROM automations WHERE id = ?`, id).Scan(&curOwner)
+		qErr := tx.QueryRow(`SELECT owner_device_id FROM automations WHERE id = ?`, id).Scan(&curOwner)
 		if errors.Is(qErr, sql.ErrNoRows) {
 			return AutomationRule{}, ErrNotFound
 		}
@@ -1441,6 +1500,9 @@ func (s *Store) SetAutomationEnabledWithOwner(id, ownerDeviceID string, enabled 
 			return AutomationRule{}, qErr
 		}
 		return AutomationRule{}, ErrForbidden
+	}
+	if err := tx.Commit(); err != nil {
+		return AutomationRule{}, err
 	}
 	return s.GetAutomation(id)
 }
@@ -1458,7 +1520,20 @@ func (s *Store) DeleteAutomation(id string) error {
 }
 
 func (s *Store) DeleteAutomationOwned(id, actorDeviceID string) error {
-	res, err := s.db.Exec(
+	return s.DeleteAutomationOwnedWithSession(id, actorDeviceID, "", 0)
+}
+
+func (s *Store) DeleteAutomationOwnedWithSession(id, actorDeviceID, sessionFamilyID string, now int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := verifyActiveSessionTx(tx, actorDeviceID, sessionFamilyID, now); err != nil {
+		return err
+	}
+	res, err := tx.Exec(
 		`DELETE FROM automations WHERE id = ? AND (owner_device_id = '' OR owner_device_id = ?)`,
 		id, actorDeviceID,
 	)
@@ -1466,10 +1541,10 @@ func (s *Store) DeleteAutomationOwned(id, actorDeviceID string) error {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 1 {
-		return nil
+		return tx.Commit()
 	}
 	var curOwner string
-	qErr := s.db.QueryRow(`SELECT owner_device_id FROM automations WHERE id = ?`, id).Scan(&curOwner)
+	qErr := tx.QueryRow(`SELECT owner_device_id FROM automations WHERE id = ?`, id).Scan(&curOwner)
 	if errors.Is(qErr, sql.ErrNoRows) {
 		return ErrNotFound
 	}

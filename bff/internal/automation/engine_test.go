@@ -537,3 +537,123 @@ func TestManualAutomationRunRejectedAfterSessionFamilyRevoked(t *testing.T) {
 		t.Fatalf("expected 0 charger dispatches after session family revocation, got %d", chgCmd.count())
 	}
 }
+
+func TestAutomationMutationsRejectedAfterSessionFamilyRevoked(t *testing.T) {
+	cfg := config.Config{
+		DirectCharger: config.DirectChargerConfig{Enabled: true},
+		Resources: config.ResourcesConfig{
+			Vehicle: config.VehicleMapping{ID: "vehicle.primary"},
+			Charger: config.ChargerMapping{ID: "charger.primary"},
+		},
+	}
+	_ = cfg.NormalizeAndValidate()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	proj := projection.NewEngine(cfg, st)
+	exec := commands.NewExecutor(cfg, st, proj, nil)
+	eng := NewEngine(st, proj, exec)
+	now := time.Now().Unix()
+	eng.nowFn = func() int64 { return now }
+	genKey := func() (string, string) {
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spki, err := x509.MarshalPKIXPublicKey(&k.PublicKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := sha256.Sum256(spki)
+		return base64.StdEncoding.EncodeToString(spki), hex.EncodeToString(h[:])
+	}
+	sessPub, jkt := genKey()
+	actPub, _ := genKey()
+
+	code, _, err := st.CreatePairingCodeWithOptions("AutoMutPhone", time.Minute, false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, err := st.RedeemPairingCodeWithPolicy(code, "ios", "AutoMutPhone", sessPub, actPub, jkt, "legacy", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt1, famID, _, err := st.IssueRefreshToken(dev.ID, "", 24*time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := st.RotateRefreshToken(rt1, 24*time.Hour, now+1, nil); err != nil {
+		t.Fatalf("clean rotation failed: %v", err)
+	}
+
+	created, err := eng.ValidateAndSaveWithSession(dev.ID, famID, RuleDTO{
+		ID:          "rule_mut_fam_rev",
+		Name:        "自动停充规则",
+		Enabled:     true,
+		Trigger:     TriggerSpec{Kind: "manual"},
+		Actions:     []ActionSpec{{ResourceID: "charger.primary", ActionID: "stop"}},
+		CooldownSec: 60,
+	}, true)
+	if err != nil {
+		t.Fatalf("create rule with active family failed: %v", err)
+	}
+
+	// Revoke famID by replaying rt1 (keeps dev active, disables owned enabled rules)
+	if _, _, _, err := st.RotateRefreshToken(rt1, 24*time.Hour, now+2, nil); err != store.ErrTokenReuse {
+		t.Fatalf("expected ErrTokenReuse, got %v", err)
+	}
+
+	var actErr *commands.ActionError
+
+	if _, err := eng.ToggleRuleWithSession(dev.ID, famID, created.ID, true); !errors.As(err, &actErr) || actErr.HTTPStatus != http.StatusUnauthorized || actErr.Code != "session_revoked" {
+		t.Fatalf("expected 401 session_revoked on ToggleRuleWithSession, got err=%v", err)
+	}
+	recAfterToggle, err := st.GetAutomation(created.ID)
+	if err != nil || recAfterToggle.Enabled {
+		t.Fatalf("expected rule to remain disabled after revoked toggle, rec=%+v err=%v", recAfterToggle, err)
+	}
+
+	if _, err := eng.ValidateAndSaveWithSession(dev.ID, famID, RuleDTO{
+		ID:          "rule_mut_new_blocked",
+		Name:        "拦截新建规则",
+		Enabled:     true,
+		Trigger:     TriggerSpec{Kind: "manual"},
+		Actions:     []ActionSpec{{ResourceID: "charger.primary", ActionID: "stop"}},
+		CooldownSec: 60,
+	}, true); !errors.As(err, &actErr) || actErr.HTTPStatus != http.StatusUnauthorized || actErr.Code != "session_revoked" {
+		t.Fatalf("expected 401 session_revoked on create with revoked family, got err=%v", err)
+	}
+	if _, err := st.GetAutomation("rule_mut_new_blocked"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected blocked rule not to be persisted, got err=%v", err)
+	}
+
+	reEnableDTO := created
+	reEnableDTO.Enabled = true
+	if _, err := eng.ValidateAndSaveWithSession(dev.ID, famID, reEnableDTO, false); !errors.As(err, &actErr) || actErr.HTTPStatus != http.StatusUnauthorized || actErr.Code != "session_revoked" {
+		t.Fatalf("expected 401 session_revoked on update with revoked family, got err=%v", err)
+	}
+	recAfterUpdate, err := st.GetAutomation(created.ID)
+	if err != nil || recAfterUpdate.Enabled {
+		t.Fatalf("expected rule to remain disabled after revoked update, rec=%+v err=%v", recAfterUpdate, err)
+	}
+
+	if err := eng.DeleteRuleWithSession(dev.ID, famID, created.ID); !errors.As(err, &actErr) || actErr.HTTPStatus != http.StatusUnauthorized || actErr.Code != "session_revoked" {
+		t.Fatalf("expected 401 session_revoked on delete with revoked family, got err=%v", err)
+	}
+	if _, err := st.GetAutomation(created.ID); err != nil {
+		t.Fatalf("expected rule still to exist after revoked delete, got err=%v", err)
+	}
+
+	// New active session family on the same active device CAN re-enable the rule
+	_, famID2, _, err := st.IssueRefreshToken(dev.ID, "", 24*time.Hour, now+3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reEnabled, err := eng.ToggleRuleWithSession(dev.ID, famID2, created.ID, true)
+	if err != nil || !reEnabled.Enabled {
+		t.Fatalf("expected active session family to toggle rule on, err=%v rule=%+v", err, reEnabled)
+	}
+}

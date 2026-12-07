@@ -679,11 +679,16 @@ func (s *Server) handleCreateAutomation(w http.ResponseWriter, r *http.Request, 
 		writeErr(w, http.StatusServiceUnavailable, "automation_unavailable", "自动化引擎未启用")
 		return
 	}
+	sess, ok := authSessionFromContext(r.Context())
+	if !ok || sess.FamilyID == "" {
+		writeErr(w, http.StatusUnauthorized, "invalid_token", "访问令牌无效或已过期")
+		return
+	}
 	var req automation.RuleDTO
 	if !s.decodeJSON(w, r, &req) {
 		return
 	}
-	saved, err := s.auto.ValidateAndSave(dev.ID, req, true)
+	saved, err := s.auto.ValidateAndSaveWithSession(dev.ID, sess.FamilyID, req, true)
 	if err != nil {
 		s.writeCmdErr(w, err)
 		return
@@ -696,12 +701,17 @@ func (s *Server) handleUpdateAutomation(w http.ResponseWriter, r *http.Request, 
 		writeErr(w, http.StatusServiceUnavailable, "automation_unavailable", "自动化引擎未启用")
 		return
 	}
+	sess, ok := authSessionFromContext(r.Context())
+	if !ok || sess.FamilyID == "" {
+		writeErr(w, http.StatusUnauthorized, "invalid_token", "访问令牌无效或已过期")
+		return
+	}
 	var req automation.RuleDTO
 	if !s.decodeJSON(w, r, &req) {
 		return
 	}
 	req.ID = r.PathValue("id")
-	saved, err := s.auto.ValidateAndSave(dev.ID, req, false)
+	saved, err := s.auto.ValidateAndSaveWithSession(dev.ID, sess.FamilyID, req, false)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "not_found", "规则不存在")
@@ -718,7 +728,12 @@ func (s *Server) handleDeleteAutomation(w http.ResponseWriter, r *http.Request, 
 		writeErr(w, http.StatusServiceUnavailable, "automation_unavailable", "自动化引擎未启用")
 		return
 	}
-	if err := s.auto.DeleteRule(dev.ID, r.PathValue("id")); err != nil {
+	sess, ok := authSessionFromContext(r.Context())
+	if !ok || sess.FamilyID == "" {
+		writeErr(w, http.StatusUnauthorized, "invalid_token", "访问令牌无效或已过期")
+		return
+	}
+	if err := s.auto.DeleteRuleWithSession(dev.ID, sess.FamilyID, r.PathValue("id")); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "not_found", "规则不存在")
 			return
@@ -734,13 +749,18 @@ func (s *Server) handleToggleAutomation(w http.ResponseWriter, r *http.Request, 
 		writeErr(w, http.StatusServiceUnavailable, "automation_unavailable", "自动化引擎未启用")
 		return
 	}
+	sess, ok := authSessionFromContext(r.Context())
+	if !ok || sess.FamilyID == "" {
+		writeErr(w, http.StatusUnauthorized, "invalid_token", "访问令牌无效或已过期")
+		return
+	}
 	var body struct {
 		Enabled bool `json:"enabled"`
 	}
 	if !s.decodeJSON(w, r, &body) {
 		return
 	}
-	updated, err := s.auto.ToggleRule(dev.ID, r.PathValue("id"), body.Enabled)
+	updated, err := s.auto.ToggleRuleWithSession(dev.ID, sess.FamilyID, r.PathValue("id"), body.Enabled)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "not_found", "规则不存在")

@@ -1910,6 +1910,9 @@ export class DomikiaStore implements StreamListener {
         return false;
       }
       await this.syncAutomations(false);
+      if (pGen !== this.pairGen || mGen !== this.modeGen || this.demoMode) {
+        return false;
+      }
       this.statusBanner = isCreate ? `已创建规则「${rule.name}」` : `已保存规则「${rule.name}」`;
       this.toastSeq++;
       this.triggerHaptic(18);
@@ -1947,6 +1950,9 @@ export class DomikiaStore implements StreamListener {
         return;
       }
       await this.syncAutomations(false);
+      if (pGen !== this.pairGen || mGen !== this.modeGen || this.demoMode) {
+        return;
+      }
       this.triggerHaptic(12);
     } catch (e) {
       if (pGen === this.pairGen && mGen === this.modeGen && !this.demoMode) {
@@ -1981,6 +1987,9 @@ export class DomikiaStore implements StreamListener {
         return false;
       }
       await this.syncAutomations(false);
+      if (pGen !== this.pairGen || mGen !== this.modeGen || this.demoMode) {
+        return false;
+      }
       this.statusBanner = '已删除自动化规则';
       this.toastSeq++;
       this.triggerHaptic(18);

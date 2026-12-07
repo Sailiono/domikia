@@ -224,6 +224,10 @@ func (e *Engine) ListRuns(limit int) ([]store.AutomationRun, error) {
 }
 
 func (e *Engine) ValidateAndSave(actorDeviceID string, dto RuleDTO, isCreate bool) (RuleDTO, error) {
+	return e.ValidateAndSaveWithSession(actorDeviceID, "", dto, isCreate)
+}
+
+func (e *Engine) ValidateAndSaveWithSession(actorDeviceID, sessionFamilyID string, dto RuleDTO, isCreate bool) (RuleDTO, error) {
 	dto.Name = strings.TrimSpace(dto.Name)
 	dto.Description = strings.TrimSpace(dto.Description)
 	if dto.Name == "" || utf8.RuneCountInString(dto.Name) > 48 {
@@ -284,14 +288,14 @@ func (e *Engine) ValidateAndSave(actorDeviceID string, dto RuleDTO, isCreate boo
 		if err != nil {
 			return RuleDTO{}, err
 		}
-		if err := e.store.CreateAutomationAtomic(rec, MaxAutomationRules); err != nil {
+		if err := e.store.CreateAutomationAtomicWithSession(rec, MaxAutomationRules, sessionFamilyID, now); err != nil {
 			if errors.Is(err, store.ErrRuleLimit) {
 				return RuleDTO{}, &commands.ActionError{HTTPStatus: 400, Code: "too_many_rules", Message: "最多保存 50 条自动化规则"}
 			}
 			if errors.Is(err, store.ErrRuleExists) {
 				return RuleDTO{}, &commands.ActionError{HTTPStatus: 409, Code: "rule_exists", Message: "规则 ID 已存在"}
 			}
-			return RuleDTO{}, err
+			return RuleDTO{}, mapStoreErr(err)
 		}
 		saved, err := e.store.GetAutomation(dto.ID)
 		if err != nil {
@@ -325,7 +329,7 @@ func (e *Engine) ValidateAndSave(actorDeviceID string, dto RuleDTO, isCreate boo
 	if err != nil {
 		return RuleDTO{}, err
 	}
-	if err := e.store.UpdateAutomationOwned(rec, actor, prev.Version); err != nil {
+	if err := e.store.UpdateAutomationOwnedWithSession(rec, actor, sessionFamilyID, prev.Version, now); err != nil {
 		return RuleDTO{}, mapStoreErr(err)
 	}
 	saved, err := e.store.GetAutomation(dto.ID)
@@ -336,6 +340,12 @@ func (e *Engine) ValidateAndSave(actorDeviceID string, dto RuleDTO, isCreate boo
 }
 
 func mapStoreErr(err error) error {
+	if errors.Is(err, store.ErrSessionRevoked) {
+		return &commands.ActionError{HTTPStatus: 401, Code: "session_revoked", Message: "会话已失效或已被撤销，请重新配对"}
+	}
+	if errors.Is(err, store.ErrDeviceRevoked) {
+		return &commands.ActionError{HTTPStatus: 401, Code: "device_revoked", Message: "设备未授权或已被撤销"}
+	}
 	if errors.Is(err, store.ErrForbidden) {
 		return &commands.ActionError{HTTPStatus: 403, Code: "forbidden", Message: "无权修改其他设备创建的自动化规则"}
 	}
@@ -346,8 +356,12 @@ func mapStoreErr(err error) error {
 }
 
 func (e *Engine) ToggleRule(actorDeviceID, id string, enabled bool) (RuleDTO, error) {
+	return e.ToggleRuleWithSession(actorDeviceID, "", id, enabled)
+}
+
+func (e *Engine) ToggleRuleWithSession(actorDeviceID, sessionFamilyID, id string, enabled bool) (RuleDTO, error) {
 	actor := strings.TrimSpace(actorDeviceID)
-	rec, err := e.store.SetAutomationEnabledWithOwner(id, actor, enabled, e.nowFn())
+	rec, err := e.store.SetAutomationEnabledWithSession(id, actor, sessionFamilyID, enabled, e.nowFn())
 	if err != nil {
 		return RuleDTO{}, mapStoreErr(err)
 	}
@@ -355,7 +369,11 @@ func (e *Engine) ToggleRule(actorDeviceID, id string, enabled bool) (RuleDTO, er
 }
 
 func (e *Engine) DeleteRule(actorDeviceID, id string) error {
-	return mapStoreErr(e.store.DeleteAutomationOwned(id, strings.TrimSpace(actorDeviceID)))
+	return e.DeleteRuleWithSession(actorDeviceID, "", id)
+}
+
+func (e *Engine) DeleteRuleWithSession(actorDeviceID, sessionFamilyID, id string) error {
+	return mapStoreErr(e.store.DeleteAutomationOwnedWithSession(id, strings.TrimSpace(actorDeviceID), sessionFamilyID, e.nowFn()))
 }
 
 func (e *Engine) RunRuleNow(ctx context.Context, actorDeviceID, id string, dryRun bool) (RunResult, error) {

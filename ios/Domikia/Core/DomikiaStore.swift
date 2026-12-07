@@ -1342,6 +1342,7 @@ public final class DomikiaStore {
             }
             guard pGen == pairGen, mGen == modeGen, !demoMode else { return false }
             await syncAutomations()
+            guard pGen == pairGen, mGen == modeGen, !demoMode else { return false }
             statusBanner = isCreate ? "已创建规则「\(mutableRule.name)」" : "已保存规则「\(mutableRule.name)」"
             toastSeq += 1
             HapticEngine.trigger(.confirm)
@@ -1370,6 +1371,7 @@ public final class DomikiaStore {
             _ = try await api.toggleAutomationRaw(baseUrl: endpoints.getBaseUrl(), ruleId: ruleId, enabled: enabled, liveFence: fence)
             guard pGen == pairGen, mGen == modeGen, !demoMode else { return }
             await syncAutomations()
+            guard pGen == pairGen, mGen == modeGen, !demoMode else { return }
             HapticEngine.trigger(.tick)
         } catch {
             if pGen == pairGen && mGen == modeGen && !demoMode {
@@ -1395,6 +1397,7 @@ public final class DomikiaStore {
             _ = try await api.deleteAutomationRaw(baseUrl: endpoints.getBaseUrl(), ruleId: ruleId, liveFence: fence)
             guard pGen == pairGen, mGen == modeGen, !demoMode else { return false }
             await syncAutomations()
+            guard pGen == pairGen, mGen == modeGen, !demoMode else { return false }
             statusBanner = "已删除自动化规则"
             toastSeq += 1
             HapticEngine.trigger(.confirm)
@@ -1451,7 +1454,7 @@ public final class DomikiaStore {
             toastSeq += 1
             HapticEngine.trigger(.success)
             await syncAutomations()
-            if !dryRun {
+            if !dryRun && pGen == pairGen && mGen == modeGen && !demoMode {
                 Task { await syncAll(includeMeters: false) }
             }
         } catch {
