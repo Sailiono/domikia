@@ -45,7 +45,11 @@ func main() {
 		cfg.Server.SQLitePath = filepath.Join(demoDir, "demo.db")
 		cfg.Server.JWTSecretFile = filepath.Join(demoDir, "demo-jwt.secret")
 		cfg.Server.AdminTokenFile = filepath.Join(demoDir, "demo-admin.token")
+		cfg.Server.AdminTokenEnv = "DOMIKIA_DEMO_ADMIN_TOKEN"
 		cfg.Server.ModelsDir = filepath.Join(demoDir, "models")
+		cfg.Resources.Vehicle.Title = "My EV"
+		cfg.Resources.Charger.Title = "Home EVSE"
+		cfg.Rooms = nil
 		log.Printf("demo mode isolated storage: dir=%s", demoDir)
 	}
 	envAdminName := strings.TrimSpace(cfg.Server.AdminTokenEnv)

@@ -2730,3 +2730,180 @@ func TestHACompressedAttributeRemovalRejectsChargerPreconditions(t *testing.T) {
 		t.Fatalf("expected 0 HA upstream calls across attribute removal cases, got %v", up.calls)
 	}
 }
+
+func TestSetTargetSOCRequiresFreshAuthoritativeVehicleLimit(t *testing.T) {
+	now := time.Now()
+	nowUnix := now.Unix()
+	nowISO := now.UTC().Format(time.RFC3339)
+
+	// 1. DirectVehicle enabled + DirectCharger enabled: HA limit must NEVER be used as fallback, and disconnected/stale DirectVehicle fails closed.
+	dvCfg := config.Config{
+		DirectVehicle: config.DirectVehicleConfig{Enabled: true, BaseURL: "http://127.0.0.1:8093"},
+		DirectCharger: config.DirectChargerConfig{Enabled: true, BaseURL: "http://127.0.0.1:8092"},
+		Resources: config.ResourcesConfig{
+			Vehicle: config.VehicleMapping{ID: "vehicle.primary", LimitSOC: "sensor.ev_limit"},
+			Charger: config.ChargerMapping{ID: "charger.primary", TargetSOC: "number.chg_target"},
+		},
+	}
+	_ = dvCfg.NormalizeAndValidate()
+	dvStore, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dvStore.Close()
+	dvEng := projection.NewEngine(dvCfg, dvStore)
+	dvEng.OnUpstreamStatus(true)
+	dvExec := commands.NewExecutor(dvCfg, dvStore, dvEng, nil)
+	dvChgRec := &recordingDirectCharger{}
+	dvExec.SetDirectProviders(nil, dvChgRec)
+
+	dvCode, _, _ := dvStore.CreatePairingCodeWithOptions("DVPhone", time.Minute, true, nowUnix)
+	_, dvSessPub, dvJkt := newKeypair(t)
+	_, dvActPub, _ := newKeypair(t)
+	dvDev, _ := dvStore.RedeemPairingCodeWithPolicy(dvCode, "ios", "DVPhone", dvSessPub, dvActPub, dvJkt, "legacy", nowUnix)
+
+	// Populate HA sensor.ev_limit=95 + fresh DirectCharger, but NO fresh connected DirectVehicle limit
+	dvEng.OnEntitySnapshot(map[string]ha.EntityState{
+		"sensor.ev_limit": {EntityID: "sensor.ev_limit", State: "95", LastUpdated: nowISO},
+	})
+	dvEng.OnDirectCharger(charger.Snapshot{
+		Connected: true, ObservedAt: nowUnix, MeasuredAt: &nowUnix, Plugged: boolPtr(true), StatusCode: 102, PlugCycleID: "cyc_soc_1",
+	})
+
+	staleTs := nowUnix - 300
+	staleCases := []struct {
+		name               string
+		snap               *provider.VehicleSnapshot
+		expectProjectedNil bool
+	}{
+		{name: "no_direct_vehicle_snapshot", snap: nil, expectProjectedNil: true},
+		{name: "disconnected_direct_vehicle", snap: &provider.VehicleSnapshot{Connected: false, Online: false, LimitSOCPct: intPtr(85), ReceivedAt: nowUnix, MeasuredAt: &nowUnix}, expectProjectedNil: true},
+		{name: "stale_received_direct_vehicle", snap: &provider.VehicleSnapshot{Connected: true, Online: true, LimitSOCPct: intPtr(85), ReceivedAt: staleTs, MeasuredAt: &nowUnix}, expectProjectedNil: false},
+		{name: "stale_measured_direct_vehicle", snap: &provider.VehicleSnapshot{Connected: true, Online: true, LimitSOCPct: intPtr(85), ReceivedAt: nowUnix, MeasuredAt: &staleTs}, expectProjectedNil: false},
+	}
+	for _, tc := range staleCases {
+		if tc.snap != nil {
+			dvEng.OnDirectVehicle(*tc.snap)
+		}
+		mod := dvEng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+		if tc.expectProjectedNil && (mod.Data["effectiveMaxSocPct"] != nil || mod.Data["effectiveMaxSocKnown"] != false) {
+			t.Fatalf("%s: expected nil/false effectiveMaxSoc, got pct=%v known=%v", tc.name, mod.Data["effectiveMaxSocPct"], mod.Data["effectiveMaxSocKnown"])
+		}
+		_, err := dvExec.Execute(context.Background(), dvDev, commands.ExecuteRequest{
+			ResourceID: "charger.primary", ActionID: "set_target_soc", Params: map[string]any{"soc": 70.0},
+			ExpectedControlRev: mod.ControlRev, IdempotencyKey: "idem-dv-" + tc.name,
+		})
+		ae, ok := err.(*commands.ActionError)
+		if !ok || ae.HTTPStatus != http.StatusPreconditionFailed || ae.Code != "vehicle_limit_unavailable" {
+			t.Fatalf("%s: expected 412 vehicle_limit_unavailable, got %v", tc.name, err)
+		}
+		if len(dvChgRec.calls) != 0 {
+			t.Fatalf("%s: expected 0 charger calls, got %v", tc.name, dvChgRec.calls)
+		}
+	}
+
+	// Fresh connected DirectVehicle limit=80 rejects 85 (409 above_vehicle_limit) and allows 80
+	dvEng.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: true, LimitSOCPct: intPtr(80), ReceivedAt: nowUnix, MeasuredAt: &nowUnix,
+	})
+	modDVOK := dvEng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+	if _, err := dvExec.Execute(context.Background(), dvDev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_target_soc", Params: map[string]any{"soc": 85.0},
+		ExpectedControlRev: modDVOK.ControlRev, IdempotencyKey: "idem-dv-above",
+	}); err == nil {
+		t.Fatal("expected 409 above_vehicle_limit for 85 > 80")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != http.StatusConflict || ae.Code != "above_vehicle_limit" {
+		t.Fatalf("expected 409 above_vehicle_limit, got %+v", ae)
+	}
+	resDVOK, err := dvExec.Execute(context.Background(), dvDev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_target_soc", Params: map[string]any{"soc": 80.0},
+		ExpectedControlRev: modDVOK.ControlRev, IdempotencyKey: "idem-dv-ok",
+	})
+	if err != nil || resDVOK.Status != "confirmed" || len(dvChgRec.calls) != 1 || dvChgRec.calls[0] != "set_target_soc" {
+		t.Fatalf("expected set_target_soc=80 to succeed, err=%v res=%+v calls=%v", err, resDVOK, dvChgRec.calls)
+	}
+
+	// 2. HA mode: missing or stale sensor.ev_limit fails closed (including ExecuteAutomated), fresh limit enforces ceiling.
+	haCfg := config.Config{
+		Resources: config.ResourcesConfig{
+			Vehicle: config.VehicleMapping{ID: "vehicle.primary", LimitSOC: "sensor.ev_limit"},
+			Charger: config.ChargerMapping{
+				ID: "charger.primary", Status: "sensor.chg_status", Plugged: "binary_sensor.chg_plugged",
+				Charging: "switch.chg_charging", GuestAllow: "switch.chg_guest_allow", TargetSOC: "number.chg_target",
+			},
+		},
+	}
+	_ = haCfg.NormalizeAndValidate()
+	haStore, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer haStore.Close()
+	haEng := projection.NewEngine(haCfg, haStore)
+	haEng.OnUpstreamStatus(true)
+	haUp := &fakeUpstream{}
+	haExec := commands.NewExecutor(haCfg, haStore, haEng, haUp)
+
+	haCode, _, _ := haStore.CreatePairingCodeWithOptions("HAPhone", time.Minute, true, nowUnix)
+	_, haSessPub, haJkt := newKeypair(t)
+	_, haActPub, _ := newKeypair(t)
+	haDev, _ := haStore.RedeemPairingCodeWithPolicy(haCode, "ios", "HAPhone", haSessPub, haActPub, haJkt, "legacy", nowUnix)
+
+	haBase := map[string]ha.EntityState{
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
+		"switch.chg_charging":       {EntityID: "switch.chg_charging", State: "off", LastUpdated: nowISO},
+		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off", LastUpdated: nowISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_ha_soc"}, LastUpdated: nowISO},
+	}
+	// Missing sensor.ev_limit
+	haEng.OnEntitySnapshot(haBase)
+	modHAMiss := haEng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+	if _, err := haExec.Execute(context.Background(), haDev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_target_soc", Params: map[string]any{"soc": 70.0},
+		ExpectedControlRev: modHAMiss.ControlRev, IdempotencyKey: "idem-ha-missing",
+	}); err == nil {
+		t.Fatal("expected HA missing ev_limit to fail closed")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != http.StatusPreconditionFailed || ae.Code != "vehicle_limit_unavailable" {
+		t.Fatalf("expected 412 vehicle_limit_unavailable, got %+v", ae)
+	}
+	if _, err := haExec.ExecuteAutomated(context.Background(), haDev.ID, "charger.primary", "set_target_soc", map[string]any{"soc": 70.0}, false); err == nil {
+		t.Fatal("expected ExecuteAutomated set_target_soc to fail closed when ev_limit missing")
+	}
+
+	// Stale sensor.ev_limit LastUpdated
+	haStaleISO := now.Add(-10 * time.Minute).UTC().Format(time.RFC3339)
+	haBase["sensor.ev_limit"] = ha.EntityState{EntityID: "sensor.ev_limit", State: "85", LastUpdated: haStaleISO}
+	haEng.OnEntitySnapshot(haBase)
+	modHAStale := haEng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+	if _, err := haExec.Execute(context.Background(), haDev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_target_soc", Params: map[string]any{"soc": 70.0},
+		ExpectedControlRev: modHAStale.ControlRev, IdempotencyKey: "idem-ha-stale",
+	}); err == nil {
+		t.Fatal("expected stale HA ev_limit to fail closed")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != http.StatusPreconditionFailed || ae.Code != "vehicle_limit_unavailable" {
+		t.Fatalf("expected 412 vehicle_limit_unavailable for stale ev_limit, got %+v", ae)
+	}
+	if len(haUp.calls) != 0 {
+		t.Fatalf("expected 0 HA calls while limit unavailable/stale, got %v", haUp.calls)
+	}
+
+	// Fresh sensor.ev_limit=85 -> 90 fails (409), 80 succeeds
+	haBase["sensor.ev_limit"] = ha.EntityState{EntityID: "sensor.ev_limit", State: "85", LastUpdated: nowISO}
+	haEng.OnEntitySnapshot(haBase)
+	modHAOK := haEng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+	if _, err := haExec.Execute(context.Background(), haDev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_target_soc", Params: map[string]any{"soc": 90.0},
+		ExpectedControlRev: modHAOK.ControlRev, IdempotencyKey: "idem-ha-above",
+	}); err == nil {
+		t.Fatal("expected 409 above_vehicle_limit for 90 > 85")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != http.StatusConflict || ae.Code != "above_vehicle_limit" {
+		t.Fatalf("expected 409 above_vehicle_limit, got %+v", ae)
+	}
+	resHAOK, err := haExec.Execute(context.Background(), haDev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_target_soc", Params: map[string]any{"soc": 80.0},
+		ExpectedControlRev: modHAOK.ControlRev, IdempotencyKey: "idem-ha-ok",
+	})
+	if err != nil || resHAOK.Status != "confirmed" || len(haUp.calls) != 1 || !strings.HasPrefix(haUp.calls[0], "number.set_value:") {
+		t.Fatalf("expected HA set_target_soc=80 to succeed, err=%v res=%+v calls=%v", err, resHAOK, haUp.calls)
+	}
+}

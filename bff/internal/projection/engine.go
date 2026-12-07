@@ -178,7 +178,7 @@ var vehicleControlKeys = []string{
 
 var chargerControlKeys = []string{
 	"statusCode", "plugged", "pluggedKnown", "charging", "chargingKnown", "mode", "targetSocPct",
-	"effectiveMaxSocPct", "guestAllow", "guestAllowKnown", "guestAlert", "guestLimitKwh", "plugCycleId",
+	"effectiveMaxSocPct", "effectiveMaxSocKnown", "guestAllow", "guestAllowKnown", "guestAlert", "guestLimitKwh", "plugCycleId",
 }
 
 func (e *Engine) OnDirectVehicle(snap provider.VehicleSnapshot) {
@@ -619,8 +619,6 @@ func (e *Engine) projectVehicleLocked() projectedModule {
 		var limitSoc any = nil
 		if dv.LimitSOCPct != nil {
 			limitSoc = *dv.LimitSOCPct
-		} else if rawLimit := numAttrOrState(e.raw[v.LimitSOC]); rawLimit != nil && *rawLimit >= 50 && *rawLimit <= 100 {
-			limitSoc = int(math.Round(*rawLimit))
 		}
 		var lockedAny any = nil
 		if dv.Locked != nil {
@@ -761,16 +759,40 @@ func (e *Engine) projectVehicleLocked() projectedModule {
 	}
 }
 
+func derefInt64OrNil(p *int64) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+func (e *Engine) effectiveVehicleLimitLocked() (any, bool, string, any, any) {
+	v := e.cfg.Resources.Vehicle
+	if e.cfg.DirectVehicle.Enabled || e.directVehicle != nil {
+		if e.directVehicle != nil && e.directVehicle.Connected && e.directVehicle.LimitSOCPct != nil && *e.directVehicle.LimitSOCPct >= 50 && *e.directVehicle.LimitSOCPct <= 100 {
+			return *e.directVehicle.LimitSOCPct, true, "provider", e.directVehicle.ReceivedAt, derefInt64OrNil(e.directVehicle.MeasuredAt)
+		}
+		return nil, false, "provider", nil, nil
+	}
+	if e.upstreamConnected && v.LimitSOC != "" {
+		if rawLimit := numAttrOrState(e.raw[v.LimitSOC]); rawLimit != nil && *rawLimit >= 50 && *rawLimit <= 100 {
+			if obs := e.rawObservedAt[v.LimitSOC]; obs > 0 {
+				meas := parseTimestamp(e.raw[v.LimitSOC].LastUpdated)
+				if meas == nil {
+					meas = parseTimestamp(e.raw[v.LimitSOC].LastChanged)
+				}
+				return int(math.Round(*rawLimit)), true, "ha", obs, derefInt64OrNil(meas)
+			}
+		}
+	}
+	return nil, false, "ha", nil, nil
+}
+
 func (e *Engine) projectChargerLocked() projectedModule {
 	ch := e.cfg.Resources.Charger
 	v := e.cfg.Resources.Vehicle
 
-	effMax := 100
-	if e.directVehicle != nil && e.directVehicle.LimitSOCPct != nil && *e.directVehicle.LimitSOCPct >= 50 && *e.directVehicle.LimitSOCPct <= 100 {
-		effMax = *e.directVehicle.LimitSOCPct
-	} else if rawLimit := numAttrOrState(e.raw[v.LimitSOC]); rawLimit != nil && *rawLimit >= 50 && *rawLimit <= 100 {
-		effMax = int(math.Round(*rawLimit))
-	}
+	effMax, effMaxKnown, effMaxSource, effMaxObs, effMaxMeas := e.effectiveVehicleLimitLocked()
 
 	if e.directCharger != nil {
 		dc := e.directCharger
@@ -815,31 +837,35 @@ func (e *Engine) projectChargerLocked() projectedModule {
 		return projectedModule{
 			measuredAt: dc.MeasuredAt,
 			data: map[string]any{
-				"source":             "provider",
-				"statusCode":         dc.StatusCode,
-				"statusDesc":         nonEmptyOrDefault(dc.StatusDesc, "未知"),
-				"plugged":            plugged,
-				"pluggedKnown":       pluggedKnown,
-				"charging":           charging,
-				"chargingKnown":      chargingKnown,
-				"vehicleTag":         nonEmptyOrDefault(dc.Vehicle, "idle"),
-				"vehicleLabel":       nonEmptyOrDefault(dc.VehicleLabel, "未插枪"),
-				"mode":               nonEmptyOrNil(dc.Mode),
-				"targetSocPct":       float64(dc.TargetSOC),
-				"effectiveMaxSocPct": effMax,
-				"powerW":             powerW,
-				"voltageV":           derefFloat(dc.VoltageV),
-				"currentA":           derefFloat(dc.CurrentA),
-				"sessionWh":          sessionWh,
-				"efficiencyPct":      derefFloat(dc.EfficiencyPct),
-				"monthKwh":           derefFloat(dc.MonthChargerKwh),
-				"totalKwh":           derefFloat(dc.TotalChargerKwh),
-				"guestAllow":         guestAllowVal,
-				"guestAllowKnown":    guestAllowKnown,
-				"guestAlert":         dc.GuestAlert,
-				"guestLimitKwh":      dc.GuestLimitKwh,
-				"tokenDays":          derefFloat(dc.TokenRefreshDays),
-				"plugCycleId":        cycleID,
+				"source":                    "provider",
+				"statusCode":                dc.StatusCode,
+				"statusDesc":                nonEmptyOrDefault(dc.StatusDesc, "未知"),
+				"plugged":                   plugged,
+				"pluggedKnown":              pluggedKnown,
+				"charging":                  charging,
+				"chargingKnown":             chargingKnown,
+				"vehicleTag":                nonEmptyOrDefault(dc.Vehicle, "idle"),
+				"vehicleLabel":              nonEmptyOrDefault(dc.VehicleLabel, "未插枪"),
+				"mode":                      nonEmptyOrNil(dc.Mode),
+				"targetSocPct":              float64(dc.TargetSOC),
+				"effectiveMaxSocPct":        effMax,
+				"effectiveMaxSocKnown":      effMaxKnown,
+				"effectiveMaxSocSource":     effMaxSource,
+				"effectiveMaxSocObservedAt": effMaxObs,
+				"effectiveMaxSocMeasuredAt": effMaxMeas,
+				"powerW":                    powerW,
+				"voltageV":                  derefFloat(dc.VoltageV),
+				"currentA":                  derefFloat(dc.CurrentA),
+				"sessionWh":                 sessionWh,
+				"efficiencyPct":             derefFloat(dc.EfficiencyPct),
+				"monthKwh":                  derefFloat(dc.MonthChargerKwh),
+				"totalKwh":                  derefFloat(dc.TotalChargerKwh),
+				"guestAllow":                guestAllowVal,
+				"guestAllowKnown":           guestAllowKnown,
+				"guestAlert":                dc.GuestAlert,
+				"guestLimitKwh":             dc.GuestLimitKwh,
+				"tokenDays":                 derefFloat(dc.TokenRefreshDays),
+				"plugCycleId":               cycleID,
 			},
 		}
 	}
@@ -972,31 +998,35 @@ func (e *Engine) projectChargerLocked() projectedModule {
 	return projectedModule{
 		measuredAt: measuredAt,
 		data: map[string]any{
-			"source":             "ha",
-			"statusCode":         statusCode,
-			"statusDesc":         statusDesc,
-			"plugged":            plugged,
-			"pluggedKnown":       pluggedKnown,
-			"charging":           charging,
-			"chargingKnown":      chargingKnown,
-			"vehicleTag":         vehicleTag,
-			"vehicleLabel":       vehicleLbl,
-			"mode":               nonEmptyOrNil(e.raw[ch.Mode].State),
-			"targetSocPct":       targetSoc,
-			"effectiveMaxSocPct": effMax,
-			"powerW":             powerW,
-			"voltageV":           derefFloat(numAttrOrState(e.raw[ch.Voltage])),
-			"currentA":           derefFloat(numAttrOrState(e.raw[ch.Current])),
-			"sessionWh":          sessionWh,
-			"efficiencyPct":      derefFloat(numAttrOrState(e.raw[ch.Efficiency])),
-			"monthKwh":           derefFloat(numAttrOrState(e.raw[ch.MonthEnergy])),
-			"totalKwh":           derefFloat(numAttrOrState(e.raw[ch.TotalEnergy])),
-			"guestAllow":         guestAllowState == "on",
-			"guestAllowKnown":    guestAllowKnown,
-			"guestAlert":         e.raw[ch.GuestAlert].State == "on",
-			"guestLimitKwh":      derefFloat(numAttrOrState(e.raw[ch.GuestLimit])),
-			"tokenDays":          derefFloat(numAttrOrState(e.raw[ch.TokenDays])),
-			"plugCycleId":        cycleID,
+			"source":                    "ha",
+			"statusCode":                statusCode,
+			"statusDesc":                statusDesc,
+			"plugged":                   plugged,
+			"pluggedKnown":              pluggedKnown,
+			"charging":                  charging,
+			"chargingKnown":             chargingKnown,
+			"vehicleTag":                vehicleTag,
+			"vehicleLabel":              vehicleLbl,
+			"mode":                      nonEmptyOrNil(e.raw[ch.Mode].State),
+			"targetSocPct":              targetSoc,
+			"effectiveMaxSocPct":        effMax,
+			"effectiveMaxSocKnown":      effMaxKnown,
+			"effectiveMaxSocSource":     effMaxSource,
+			"effectiveMaxSocObservedAt": effMaxObs,
+			"effectiveMaxSocMeasuredAt": effMaxMeas,
+			"powerW":                    powerW,
+			"voltageV":                  derefFloat(numAttrOrState(e.raw[ch.Voltage])),
+			"currentA":                  derefFloat(numAttrOrState(e.raw[ch.Current])),
+			"sessionWh":                 sessionWh,
+			"efficiencyPct":             derefFloat(numAttrOrState(e.raw[ch.Efficiency])),
+			"monthKwh":                  derefFloat(numAttrOrState(e.raw[ch.MonthEnergy])),
+			"totalKwh":                  derefFloat(numAttrOrState(e.raw[ch.TotalEnergy])),
+			"guestAllow":                guestAllowState == "on",
+			"guestAllowKnown":           guestAllowKnown,
+			"guestAlert":                e.raw[ch.GuestAlert].State == "on",
+			"guestLimitKwh":             derefFloat(numAttrOrState(e.raw[ch.GuestLimit])),
+			"tokenDays":                 derefFloat(numAttrOrState(e.raw[ch.TokenDays])),
+			"plugCycleId":               cycleID,
 		},
 	}
 }

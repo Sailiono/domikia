@@ -380,6 +380,7 @@ public final class DomikiaStore {
             statusBanner = "已开启演示模式（已拦截真实控制）"
             appleFeatures?.endAllActivitiesForIsolation()
         } else {
+            appleFeatures?.endAllActivitiesForIsolation()
             loadLiveCachesIfNeeded()
             statusBanner = "已恢复实时车辆数据"
         }
@@ -422,6 +423,9 @@ public final class DomikiaStore {
     // MARK: - Lifecycle
 
     public func handleForeground() {
+        if demoMode || !isPaired {
+            appleFeatures?.endAllActivitiesForIsolation()
+        }
         guard !demoMode, isPaired else { return }
         Task { await reprobeAndReconnect() }
     }
@@ -431,6 +435,9 @@ public final class DomikiaStore {
     }
 
     public func bootstrap() async {
+        if demoMode || !isPaired {
+            appleFeatures?.endAllActivitiesForIsolation()
+        }
         guard !demoMode else { return }
         wsWantConnected = true
         if let existing = bootstrapTask {

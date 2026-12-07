@@ -447,21 +447,7 @@ func (e *Executor) resolveChargerAction(actionID string, params map[string]any) 
 		if !ok || val < 50 || val > 100 {
 			return ActionSpec{}, haCall{}, ErrInvalidParams
 		}
-		snap, hasSnap := e.engine.Module(e.cfg.Resources.Charger.ID)
-		maxAllowed := 100.0
-		if hasSnap {
-			if m, ok := toFiniteFloat(snap.Data["effectiveMaxSocPct"]); ok && m >= 50 && m <= 100 {
-				maxAllowed = m
-			}
-		}
-		if val > maxAllowed {
-			return ActionSpec{}, haCall{}, &ActionError{
-				HTTPStatus: http.StatusConflict,
-				Code:       "above_vehicle_limit",
-				Message:    fmt.Sprintf("目标电量 %.0f%% 超过当前车端上限 %.0f%%", val, maxAllowed),
-			}
-		}
-		return ActionSpec{Level: "L1", RateBucket: "charger_cfg", RateLimit: 20, RateWindow: time.Minute},
+		return ActionSpec{Level: "L1", Precondition: true, RateBucket: "charger_cfg", RateLimit: 20, RateWindow: time.Minute},
 			haCall{"number", "set_value", map[string]any{"entity_id": ch.TargetSOC, "value": int(math.Round(val))}}, nil
 	case "guest_allow":
 		if rawKwh, hasKwh := params["kwh"]; hasKwh {
@@ -766,7 +752,7 @@ func (e *Executor) checkRate(deviceID string, spec ActionSpec, now int64) bool {
 	return true
 }
 
-func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expectedRev int64, plugCycleID string) (int64, error) {
+func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expectedRev int64, plugCycleID string, params map[string]any) (int64, error) {
 	snap, ok := e.engine.Module(resourceID)
 	if !ok || snap.Stale {
 		return 0, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "设备状态陈旧或离线，拒绝执行"}
@@ -820,6 +806,32 @@ func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expecte
 		}
 		if snap.MeasuredAt == nil || now-*snap.MeasuredAt > 180 || *snap.MeasuredAt-now > 15 {
 			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "充电桩测量帧缺失或已过期，请刷新后再试"}
+		}
+		if actionID == "set_target_soc" {
+			val, ok := toFiniteFloat(params["soc"])
+			if !ok || val < 50 || val > 100 {
+				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusBadRequest, Code: "invalid_params", Message: ErrInvalidParams.Error()}
+			}
+			effMaxKnown, _ := snap.Data["effectiveMaxSocKnown"].(bool)
+			effMax, hasEffMax := toFiniteFloat(snap.Data["effectiveMaxSocPct"])
+			effSource, _ := snap.Data["effectiveMaxSocSource"].(string)
+			effObs, hasEffObs := toFiniteFloat(snap.Data["effectiveMaxSocObservedAt"])
+			effMeas, hasEffMeas := toFiniteFloat(snap.Data["effectiveMaxSocMeasuredAt"])
+			if (e.vehicleCmd != nil || e.cfg.DirectVehicle.Enabled) && effSource != "provider" {
+				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_limit_unavailable", Message: "车端充电上限遥测来源未就绪，已拒绝修改桩端目标电量"}
+			}
+			if !effMaxKnown || !hasEffMax || effMax < 50 || effMax > 100 ||
+				!hasEffObs || int64(effObs) <= 0 || now-int64(effObs) > 120 || int64(effObs)-now > 5 ||
+				!hasEffMeas || int64(effMeas) <= 0 || now-int64(effMeas) > 180 || int64(effMeas)-now > 15 {
+				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_limit_unavailable", Message: "车端实时充电上限缺失或已过期，已拒绝修改桩端目标电量"}
+			}
+			if val > effMax {
+				return snap.ControlRev, &ActionError{
+					HTTPStatus: http.StatusConflict,
+					Code:       "above_vehicle_limit",
+					Message:    fmt.Sprintf("目标电量 %.0f%% 超过当前车端上限 %.0f%%", val, effMax),
+				}
+			}
 		}
 		plugged, _ := snap.Data["plugged"].(bool)
 		pluggedKnown, _ := snap.Data["pluggedKnown"].(bool)
@@ -905,7 +917,7 @@ func (e *Executor) CreateChallenge(dev store.Device, req ChallengeRequest) (stor
 		return store.ChallengeRecord{}, &ActionError{HTTPStatus: http.StatusForbidden, Code: "biometric_not_approved", Message: "管理员尚未授权该设备执行生物识别高危操作"}
 	}
 	if spec.Precondition || spec.Level == "L3" {
-		if _, err := e.verifyPreconditionLocked(req.ResourceID, req.ActionID, req.ExpectedControlRev, req.PlugCycleID); err != nil {
+		if _, err := e.verifyPreconditionLocked(req.ResourceID, req.ActionID, req.ExpectedControlRev, req.PlugCycleID, req.Params); err != nil {
 			return store.ChallengeRecord{}, err
 		}
 	}
@@ -982,7 +994,7 @@ func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteReq
 
 	curRev := int64(0)
 	if spec.Precondition || spec.Level == "L3" {
-		curRev, err = e.verifyPreconditionLocked(req.ResourceID, req.ActionID, req.ExpectedControlRev, req.PlugCycleID)
+		curRev, err = e.verifyPreconditionLocked(req.ResourceID, req.ActionID, req.ExpectedControlRev, req.PlugCycleID, req.Params)
 		if err != nil {
 			e.store.RecordRejectedAudit(dev.ID, req.ResourceID, req.ActionID, spec.Level, err.Error(), now)
 			return store.CommandRecord{}, err
@@ -1392,7 +1404,7 @@ func (e *Executor) ExecuteAutomatedOwnedWithSession(ctx context.Context, actorID
 	}
 
 	if spec.Precondition {
-		if _, err := e.verifyPreconditionLocked(resourceID, actionID, expectedRev, plugCycleID); err != nil {
+		if _, err := e.verifyPreconditionLocked(resourceID, actionID, expectedRev, plugCycleID, params); err != nil {
 			if !dryRun {
 				e.store.RecordAudit(actorID, resourceID, actionID, spec.Level, "rejected", err.Error(), "", now)
 			}

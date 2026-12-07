@@ -648,7 +648,7 @@ export class DomikiaStore implements StreamListener {
       if (gen !== this.widgetGen || (!this.demoMode && this.isPaired()) || !this.widgetSanitizePending) {
         return;
       }
-      this.pushWidgetUpdate(false);
+      this.pushWidgetUpdate(true);
     }, waitMs);
   }
 
@@ -658,7 +658,31 @@ export class DomikiaStore implements StreamListener {
     }
     this.widgetRetryAttempts = 0;
     this.clearWidgetRetryTimer();
-    this.pushWidgetUpdate(false);
+    this.pushWidgetUpdate(true);
+  }
+
+  private reloadFormIdsFromDisk(): boolean {
+    if (this.ctx === undefined) {
+      return false;
+    }
+    try {
+      const opts: preferences.Options = { name: PREF_NAME };
+      preferences.removePreferencesFromCacheSync(this.ctx, opts);
+      this.prefs = preferences.getPreferencesSync(this.ctx, opts);
+      const formRaw = this.prefs.getSync('formIds', '[]') as string;
+      const parsedForms = JSON.parse(formRaw) as Array<string>;
+      if (Array.isArray(parsedForms)) {
+        for (let i = 0; i < parsedForms.length; i++) {
+          const fid = parsedForms[i];
+          if (typeof fid === 'string' && fid.length > 0 && this.formIds.indexOf(fid) < 0) {
+            this.formIds.push(fid);
+          }
+        }
+      }
+      return true;
+    } catch (_e) {
+      return false;
+    }
   }
 
   private async updateOneFormWithRetry(formId: string, binding: formBindingData.FormBindingData, gen: number): Promise<boolean> {
@@ -689,10 +713,18 @@ export class DomikiaStore implements StreamListener {
       if (gen !== this.widgetGen) {
         return;
       }
+      let anyFailed = false;
       if (flushPrefsFirst) {
-        await this.flushPrefs().catch(() => {});
+        try {
+          await this.flushPrefs();
+        } catch (_flushErr) {
+          anyFailed = true;
+        }
         if (gen !== this.widgetGen) {
           return;
+        }
+        if (this.mainInitialized && !this.reloadFormIdsFromDisk()) {
+          anyFailed = true;
         }
       }
       if (!this.mainInitialized && this.ctx !== undefined) {
@@ -700,14 +732,16 @@ export class DomikiaStore implements StreamListener {
       }
       const ids = this.formIds.slice();
       if (ids.length === 0) {
-        if (this.demoMode || !this.isPaired()) {
+        if (!anyFailed && (this.demoMode || !this.isPaired())) {
           this.widgetSanitizePending = false;
           this.widgetRetryAttempts = 0;
+        } else if (anyFailed && (this.demoMode || !this.isPaired())) {
+          this.widgetSanitizePending = true;
+          this.scheduleWidgetSanitizeRetry(gen);
         }
         return;
       }
       const binding = formBindingData.createFormBindingData(this.buildWidgetPayload());
-      let anyFailed = false;
       for (let i = 0; i < ids.length; i++) {
         if (gen !== this.widgetGen) {
           return;
