@@ -101,7 +101,9 @@ func TestPairingRefreshReuseRevocationAndL1toL3CommandFlow(t *testing.T) {
 			},
 			Charger: config.ChargerMapping{
 				ID: "charger.primary", Status: "sensor.chg_status", Plugged: "binary_sensor.chg_plugged", Charging: "switch.chg_charging",
-				GuestAllow: "switch.chg_guest_allow", GuestLimit: "number.chg_guest_limit", GuestAllowScript: "script.chg_guest_allow", TargetSOC: "number.chg_target_soc",
+				GuestAllow: "switch.chg_guest_allow", GuestLimit: "number.chg_guest_limit",
+				StartScript: "script.chg_start", StopScript: "script.chg_stop", GuestAllowScript: "script.chg_guest_allow", GuestDenyScript: "script.chg_guest_deny",
+				TargetSOC: "number.chg_target_soc",
 			},
 			Entertainment: config.EntertainmentMapping{PCScript: "script.home_pc_smart_toggle"},
 		},
@@ -287,6 +289,14 @@ func TestPairingRefreshReuseRevocationAndL1toL3CommandFlow(t *testing.T) {
 		t.Fatalf("stop must remain unblocked after start burst, got %d", rStop.StatusCode)
 	}
 	_ = rStop.Body.Close()
+	up.mu.Lock()
+	stopCall := up.calls[len(up.calls)-1]
+	up.mu.Unlock()
+	if !strings.HasPrefix(stopCall, "script.chg_stop:") ||
+		!strings.Contains(stopCall, `"action":"stop"`) ||
+		!strings.Contains(stopCall, `"plug_cycle_id":"cyc1"`) {
+		t.Fatalf("HA stop must invoke atomic script with action and plug_cycle_id, got: %s", stopCall)
+	}
 
 	// 4. L3 guest_allow without challenge rejected -> with valid P-256 signature succeeds -> challenge replay rejected
 	rNoChg := doCmd(pairOut.AccessToken, map[string]any{
@@ -2109,7 +2119,7 @@ func TestConflictingHAPlugCycleIDsFailClosed(t *testing.T) {
 		Resources: config.ResourcesConfig{
 			Charger: config.ChargerMapping{
 				ID: "charger.primary", Status: "sensor.chg_status", Plugged: "binary_sensor.chg_plugged", Charging: "switch.chg_charging",
-				GuestAllow: "switch.chg_guest_allow", GuestLimit: "number.chg_guest_limit",
+				GuestAllow: "switch.chg_guest_allow", GuestLimit: "number.chg_guest_limit", StartScript: "script.chg_start",
 			},
 		},
 	}
@@ -2178,5 +2188,136 @@ func TestConflictingHAPlugCycleIDsFailClosed(t *testing.T) {
 	})
 	if err != nil || res.Status != "confirmed" {
 		t.Fatalf("expected agreed cyc_new start to succeed, err=%v res=%+v", err, res)
+	}
+	if len(up.calls) != 1 || !strings.HasPrefix(up.calls[0], "script.chg_start:") || !strings.Contains(up.calls[0], `"plug_cycle_id":"cyc_new"`) {
+		t.Fatalf("expected single atomic script.chg_start call for cyc_new, got %v", up.calls)
+	}
+}
+
+func TestHASessionChargerActionsRequireAtomicScripts(t *testing.T) {
+	now := time.Now().Unix()
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+
+	newEnv := func(chCfg config.ChargerMapping, chargingState string) (*store.Store, *projection.Engine, *fakeUpstream, *commands.Executor, store.Device) {
+		cfg := config.Config{Resources: config.ResourcesConfig{Charger: chCfg}}
+		_ = cfg.NormalizeAndValidate()
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng := projection.NewEngine(cfg, st)
+		eng.OnUpstreamStatus(true)
+		statusCode := 102
+		if chargingState == "on" {
+			statusCode = 104
+		}
+		eng.OnEntitySnapshot(map[string]ha.EntityState{
+			"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
+			"switch.chg_charging":       {EntityID: "switch.chg_charging", State: chargingState, LastUpdated: nowISO},
+			"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "on", LastUpdated: nowISO},
+			"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": statusCode, "plug_cycle_id": "cyc_sess"}, LastUpdated: nowISO},
+		})
+		up := &fakeUpstream{}
+		exec := commands.NewExecutor(cfg, st, eng, up)
+		code, _, _ := st.CreatePairingCodeWithOptions("PhoneSession", time.Minute, false, now)
+		_, sessPub, jkt := newKeypair(t)
+		_, actPub, _ := newKeypair(t)
+		dev, _ := st.RedeemPairingCodeWithPolicy(code, "ios", "PhoneSession", sessPub, actPub, jkt, "legacy", now)
+		return st, eng, up, exec, dev
+	}
+
+	// Missing or invalid scripts fail closed with 412 charger_session_script_required and 0 HA calls
+	for _, bad := range []string{"", "switch.chg_charging"} {
+		st1, eng1, up1, exec1, dev1 := newEnv(config.ChargerMapping{
+			ID: "charger.primary", Status: "sensor.chg_status", Plugged: "binary_sensor.chg_plugged", Charging: "switch.chg_charging",
+			GuestAllow: "switch.chg_guest_allow", StartScript: bad, GuestDenyScript: bad,
+		}, "off")
+		rev1 := eng1.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+		for _, act := range []string{"start", "guest_deny"} {
+			_, err := exec1.Execute(context.Background(), dev1, commands.ExecuteRequest{
+				ResourceID: "charger.primary", ActionID: act,
+				ExpectedControlRev: rev1, PlugCycleID: "cyc_sess", IdempotencyKey: "idem-bad-" + act + "-" + bad,
+			})
+			ae, ok := err.(*commands.ActionError)
+			if !ok || ae.HTTPStatus != http.StatusPreconditionFailed || ae.Code != "charger_session_script_required" {
+				t.Fatalf("bad=%q action=%s expected 412 charger_session_script_required, got %v", bad, act, err)
+			}
+		}
+		if _, err := exec1.ExecuteAutomated(context.Background(), dev1.ID, "charger.primary", "start", nil, false); err == nil {
+			t.Fatalf("bad=%q expected ExecuteAutomated start without start_script to fail closed", bad)
+		}
+		if len(up1.calls) != 0 {
+			t.Fatalf("must not call HA switch when session scripts missing/invalid, got %v", up1.calls)
+		}
+		_ = st1.Close()
+
+		st2, eng2, up2, exec2, dev2 := newEnv(config.ChargerMapping{
+			ID: "charger.primary", Status: "sensor.chg_status", Plugged: "binary_sensor.chg_plugged", Charging: "switch.chg_charging",
+			StopScript: bad,
+		}, "on")
+		rev2 := eng2.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+		_, err := exec2.Execute(context.Background(), dev2, commands.ExecuteRequest{
+			ResourceID: "charger.primary", ActionID: "stop",
+			ExpectedControlRev: rev2, PlugCycleID: "cyc_sess", IdempotencyKey: "idem-bad-stop-" + bad,
+		})
+		ae, ok := err.(*commands.ActionError)
+		if !ok || ae.HTTPStatus != http.StatusPreconditionFailed || ae.Code != "charger_session_script_required" {
+			t.Fatalf("bad=%q action=stop expected 412 charger_session_script_required, got %v", bad, err)
+		}
+		if len(up2.calls) != 0 {
+			t.Fatalf("must not call HA switch on stop without valid stop_script, got %v", up2.calls)
+		}
+		_ = st2.Close()
+	}
+
+	// Valid StartScript / GuestDenyScript / StopScript each emit one script call carrying plug_cycle_id + action
+	stOK, engOK, upOK, execOK, devOK := newEnv(config.ChargerMapping{
+		ID: "charger.primary", Status: "sensor.chg_status", Plugged: "binary_sensor.chg_plugged", Charging: "switch.chg_charging",
+		GuestAllow: "switch.chg_guest_allow", StartScript: "script.chg_start", StopScript: "script.chg_stop", GuestDenyScript: "script.chg_guest_deny",
+	}, "off")
+	defer stOK.Close()
+	revOff := engOK.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+	resStart, err := execOK.Execute(context.Background(), devOK, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "start", ExpectedControlRev: revOff, PlugCycleID: "cyc_sess", IdempotencyKey: "idem-ok-start",
+	})
+	if err != nil || resStart.Status != "confirmed" {
+		t.Fatalf("start with valid script failed: err=%v res=%+v", err, resStart)
+	}
+	resDeny, err := execOK.Execute(context.Background(), devOK, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "guest_deny", ExpectedControlRev: revOff, PlugCycleID: "cyc_sess", IdempotencyKey: "idem-ok-deny",
+	})
+	if err != nil || resDeny.Status != "confirmed" {
+		t.Fatalf("guest_deny with valid script failed: err=%v res=%+v", err, resDeny)
+	}
+	engOK.OnEntityDelta(map[string]ha.EntityState{
+		"switch.chg_charging": {EntityID: "switch.chg_charging", State: "on", LastUpdated: nowISO},
+		"sensor.chg_status":   {EntityID: "sensor.chg_status", State: "充电中", Attributes: map[string]any{"status_code": 104, "plug_cycle_id": "cyc_sess"}, LastUpdated: nowISO},
+	}, nil, nil)
+	revOn := engOK.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+	resStop, err := execOK.Execute(context.Background(), devOK, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "stop", ExpectedControlRev: revOn, PlugCycleID: "cyc_sess", IdempotencyKey: "idem-ok-stop",
+	})
+	if err != nil || resStop.Status != "confirmed" {
+		t.Fatalf("stop with valid script failed: err=%v res=%+v", err, resStop)
+	}
+	if len(upOK.calls) != 3 {
+		t.Fatalf("expected 3 atomic script calls, got %d: %v", len(upOK.calls), upOK.calls)
+	}
+	for idx, want := range []struct {
+		prefix string
+		action string
+		cmdID  string
+	}{
+		{"script.chg_start:", "start", resStart.CommandID},
+		{"script.chg_guest_deny:", "guest_deny", resDeny.CommandID},
+		{"script.chg_stop:", "stop", resStop.CommandID},
+	} {
+		got := upOK.calls[idx]
+		if !strings.HasPrefix(got, want.prefix) ||
+			!strings.Contains(got, `"action":"`+want.action+`"`) ||
+			!strings.Contains(got, `"plug_cycle_id":"cyc_sess"`) ||
+			!strings.Contains(got, `"idempotency_key":"`+want.cmdID+`"`) {
+			t.Fatalf("call[%d] mismatch: want prefix=%s action=%s cmd=%s, got=%s", idx, want.prefix, want.action, want.cmdID, got)
+		}
 	}
 }

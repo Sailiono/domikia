@@ -81,8 +81,11 @@ resources:
     guest_allow: "switch.wallbox_guest_allow"
     guest_alert: "binary_sensor.wallbox_guest_alert"
     guest_limit: "number.wallbox_guest_limit_kwh"
-    # Required for HA-mode guest_allow: invokes one script with plug_cycle_id, idempotency_key, guest_limit_entity, and optional kwh so HA checks live plug session before authorizing.
+    # Required for HA-mode plug-cycle-bound actions: invokes one script with action, plug_cycle_id, and idempotency_key so HA checks live plug session before actuating.
+    start_script: "script.wallbox_start_atomic"
+    stop_script: "script.wallbox_stop_atomic"
     guest_allow_script: "script.wallbox_guest_allow_atomic"
+    guest_deny_script: "script.wallbox_guest_deny_atomic"
     token_days: "sensor.wallbox_token_days"
     refresh_button: "button.wallbox_refresh"
 

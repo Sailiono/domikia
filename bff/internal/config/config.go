@@ -108,7 +108,10 @@ type ChargerMapping struct {
 	GuestAllow       string `yaml:"guest_allow"`
 	GuestAlert       string `yaml:"guest_alert"`
 	GuestLimit       string `yaml:"guest_limit"`
+	StartScript      string `yaml:"start_script"`
+	StopScript       string `yaml:"stop_script"`
 	GuestAllowScript string `yaml:"guest_allow_script"`
+	GuestDenyScript  string `yaml:"guest_deny_script"`
 	TokenDays        string `yaml:"token_days"`
 	RefreshButton    string `yaml:"refresh_button"`
 }

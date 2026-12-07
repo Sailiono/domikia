@@ -429,10 +429,10 @@ func (e *Executor) resolveChargerAction(actionID string, params map[string]any) 
 	switch actionID {
 	case "start":
 		return ActionSpec{Level: "L2", Precondition: true, ConfirmStyle: "slide", UndoWindowSec: 5, RateBucket: "charger_start", RateLimit: 4, RateWindow: time.Minute},
-			haCall{"switch", "turn_on", map[string]any{"entity_id": ch.Charging}}, nil
+			haCall{}, nil
 	case "stop":
 		return ActionSpec{Level: "L2", Precondition: true, ConfirmStyle: "slide", RateBucket: "charger_stop", RateLimit: 12, RateWindow: time.Minute},
-			haCall{"switch", "turn_off", map[string]any{"entity_id": ch.Charging}}, nil
+			haCall{}, nil
 	case "set_mode":
 		mode, _ := params["mode"].(string)
 		switch mode {
@@ -474,7 +474,7 @@ func (e *Executor) resolveChargerAction(actionID string, params map[string]any) 
 			haCall{}, nil
 	case "guest_deny":
 		return ActionSpec{Level: "L2", Precondition: true, ConfirmStyle: "slide", RateBucket: "charger_guest", RateLimit: 10, RateWindow: time.Minute},
-			haCall{"switch", "turn_off", map[string]any{"entity_id": ch.GuestAllow}}, nil
+			haCall{}, nil
 	case "set_guest_limit":
 		val, ok := toFiniteFloat(params["kwh"])
 		if !ok || val < 0 || val > 100 {
@@ -831,14 +831,6 @@ func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expecte
 				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "plug_cycle_changed", Message: "当前插枪会话无效或已变更，操作已拦截"}
 			}
 		}
-		if (actionID == "guest_allow" || actionID == "set_guest_limit") && e.chargerCmd == nil && !e.cfg.DirectCharger.Enabled {
-			if strings.TrimSpace(e.cfg.Resources.Charger.GuestLimit) == "" {
-				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "guest_limit_missing", Message: "未配置访客限额实体 guest_limit，拒绝开启或修改访客限额"}
-			}
-			if actionID == "guest_allow" && !isValidHAScriptEntity(e.cfg.Resources.Charger.GuestAllowScript) {
-				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "guest_allow_script_required", Message: "HA 通道执行访客放行必须配置原子核验插枪会话的 guest_allow_script（script.<name>），或改用直连充电桩适配器"}
-			}
-		}
 		if (actionID == "start" || actionID == "stop") && (!pluggedKnown || !chargingKnown) {
 			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "charger_state_unknown", Message: "充电桩实时状态未知，已拒绝控制写入"}
 		}
@@ -847,6 +839,18 @@ func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expecte
 		}
 		if actionID == "stop" && (!plugged || !charging) {
 			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "invalid_charger_state", Message: "当前未在充电中，无需停止"}
+		}
+		if e.chargerCmd == nil && !e.cfg.DirectCharger.Enabled {
+			if (actionID == "guest_allow" || actionID == "set_guest_limit") && strings.TrimSpace(e.cfg.Resources.Charger.GuestLimit) == "" {
+				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "guest_limit_missing", Message: "未配置访客限额实体 guest_limit，拒绝开启或修改访客限额"}
+			}
+			if scriptID, errCode := e.haChargerSessionScript(actionID); errCode != "" && !isValidHAScriptEntity(scriptID) {
+				msg := "HA 通道执行插枪会话敏感动作必须配置原子校枪脚本（script.<name>），或改用直连充电桩适配器"
+				if errCode == "guest_allow_script_required" {
+					msg = "HA 通道执行访客放行必须配置原子核验插枪会话的 guest_allow_script（script.<name>），或改用直连充电桩适配器"
+				}
+				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: errCode, Message: msg}
+			}
 		}
 	}
 	return snap.ControlRev, nil
@@ -1096,7 +1100,7 @@ func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteReq
 		}
 		if req.PlugCycleID != "" {
 			fwdParams["_expectedCycleId"] = req.PlugCycleID
-		} else if req.ActionID == "start" || req.ActionID == "stop" || req.ActionID == "guest_allow" {
+		} else if req.ActionID == "start" || req.ActionID == "stop" || req.ActionID == "guest_allow" || req.ActionID == "guest_deny" {
 			if snap, ok := e.engine.Module(req.ResourceID); ok {
 				if curCycle, _ := snap.Data["plugCycleId"].(string); curCycle != "" {
 					fwdParams["_expectedCycleId"] = curCycle
@@ -1127,24 +1131,8 @@ func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteReq
 	case req.ResourceID == e.cfg.Resources.Charger.ID && e.cfg.DirectCharger.Enabled:
 		callErr = errors.New("直连充电桩通道未就绪，禁止回退 HA")
 	default:
-		if req.ResourceID == e.cfg.Resources.Charger.ID && req.ActionID == "guest_allow" {
-			limitID := strings.TrimSpace(e.cfg.Resources.Charger.GuestLimit)
-			scriptID := strings.TrimSpace(e.cfg.Resources.Charger.GuestAllowScript)
-			if limitID == "" {
-				callErr = errors.New("未配置访客限额实体 guest_limit，拒绝开启访客授权")
-			} else if !isValidHAScriptEntity(scriptID) || req.PlugCycleID == "" {
-				callErr = errors.New("HA 通道缺少原子核验脚本 guest_allow_script 或插枪会话标识")
-			} else {
-				vars := map[string]any{
-					"plug_cycle_id":      req.PlugCycleID,
-					"idempotency_key":    saved.CommandID,
-					"guest_limit_entity": limitID,
-				}
-				if kwh, ok := toFiniteFloat(req.Params["kwh"]); ok {
-					vars["kwh"] = math.Round(kwh*10) / 10
-				}
-				callErr = e.upstream.CallService(callCtx, "script", strings.TrimPrefix(scriptID, "script."), vars)
-			}
+		if req.ResourceID == e.cfg.Resources.Charger.ID && (req.ActionID == "start" || req.ActionID == "stop" || req.ActionID == "guest_allow" || req.ActionID == "guest_deny") {
+			callErr = e.dispatchHAChargerSessionAction(callCtx, req.ActionID, req.PlugCycleID, saved.CommandID, req.Params)
 		} else if call.domain == "" || call.service == "" {
 			callErr = errors.New("该扩展控制需配置对应的外置 Provider 适配器")
 		} else {
@@ -1453,7 +1441,9 @@ func (e *Executor) ExecuteAutomatedOwnedWithSession(ctx context.Context, actorID
 	case resourceID == e.cfg.Resources.Charger.ID && e.cfg.DirectCharger.Enabled:
 		callErr = errors.New("直连充电桩通道未就绪，禁止回退 HA")
 	default:
-		if call.domain == "" || call.service == "" {
+		if resourceID == e.cfg.Resources.Charger.ID && (actionID == "start" || actionID == "stop") {
+			callErr = e.dispatchHAChargerSessionAction(callCtx, actionID, plugCycleID, "auto_"+randomHex(10), cleanParams)
+		} else if call.domain == "" || call.service == "" {
 			callErr = errors.New("该控制通道未启用")
 		} else {
 			callErr = e.upstream.CallService(callCtx, call.domain, call.service, call.data)
@@ -1488,6 +1478,45 @@ func splitEntityService(entityID, defaultDomain string) (string, string) {
 		return parts[0], parts[1]
 	}
 	return defaultDomain, entityID
+}
+
+func (e *Executor) haChargerSessionScript(actionID string) (string, string) {
+	ch := e.cfg.Resources.Charger
+	switch actionID {
+	case "start":
+		return ch.StartScript, "charger_session_script_required"
+	case "stop":
+		return ch.StopScript, "charger_session_script_required"
+	case "guest_allow":
+		return ch.GuestAllowScript, "guest_allow_script_required"
+	case "guest_deny":
+		return ch.GuestDenyScript, "charger_session_script_required"
+	default:
+		return "", ""
+	}
+}
+
+func (e *Executor) dispatchHAChargerSessionAction(ctx context.Context, actionID, plugCycleID, commandID string, params map[string]any) error {
+	scriptID, errCode := e.haChargerSessionScript(actionID)
+	if errCode == "" || !isValidHAScriptEntity(scriptID) || plugCycleID == "" {
+		return errors.New("HA 通道缺少原子校枪脚本或插枪会话标识")
+	}
+	vars := map[string]any{
+		"action":          actionID,
+		"plug_cycle_id":   plugCycleID,
+		"idempotency_key": commandID,
+	}
+	if actionID == "guest_allow" {
+		limitID := strings.TrimSpace(e.cfg.Resources.Charger.GuestLimit)
+		if limitID == "" {
+			return errors.New("未配置访客限额实体 guest_limit，拒绝开启访客授权")
+		}
+		vars["guest_limit_entity"] = limitID
+		if kwh, ok := toFiniteFloat(params["kwh"]); ok {
+			vars["kwh"] = math.Round(kwh*10) / 10
+		}
+	}
+	return e.upstream.CallService(ctx, "script", strings.TrimPrefix(strings.TrimSpace(scriptID), "script."), vars)
 }
 
 func isValidHAScriptEntity(entityID string) bool {
