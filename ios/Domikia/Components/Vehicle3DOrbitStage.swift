@@ -248,6 +248,10 @@ private final class VehicleARViewCoordinator: NSObject, UIGestureRecognizerDeleg
     func reloadModelIfNeeded(initialDark: Bool) {
         guard let target = resolvedUsdzURL(), target.key != lastLoadedModelKey else { return }
         lastLoadedModelKey = target.key
+        rootEntity?.removeFromParent()
+        rootEntity = nil
+        loaded = false
+        onSceneStateChange?(false, false, "")
         Task { @MainActor [weak self] in
             await self?.loadModelAndHDR(initialDark: initialDark)
         }

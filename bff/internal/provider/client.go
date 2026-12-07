@@ -301,7 +301,7 @@ func applyMotionKnownFlags(snap *VehicleSnapshot, rawMap map[string]json.RawMess
 	}
 }
 
-func decodeVehicleState(raw []byte, now int64) (VehicleSnapshot, error) {
+func decodeVehicleState(raw []byte, _ int64) (VehicleSnapshot, error) {
 	var env StateEnvelope
 	if err := json.Unmarshal(raw, &env); err == nil && len(bytes.TrimSpace(env.Data)) > 0 {
 		var snap VehicleSnapshot
@@ -312,13 +312,15 @@ func decodeVehicleState(raw []byte, now int64) (VehicleSnapshot, error) {
 		_ = json.Unmarshal(env.Data, &dataMap)
 		applyMotionKnownFlags(&snap, dataMap)
 		snap.Connected = env.Connected
-		if snap.MeasuredAt == nil && env.MeasuredAt != nil {
-			snap.MeasuredAt = env.MeasuredAt
+		if env.MeasuredAt != nil {
+			if snap.MeasuredAt == nil || *env.MeasuredAt < *snap.MeasuredAt {
+				snap.MeasuredAt = env.MeasuredAt
+			}
 		}
 		if env.ObservedAt > 0 {
 			snap.ReceivedAt = env.ObservedAt
 		} else {
-			snap.ReceivedAt = now
+			snap.ReceivedAt = 0
 		}
 		return snap, nil
 	}
@@ -335,7 +337,7 @@ func decodeVehicleState(raw []byte, now int64) (VehicleSnapshot, error) {
 		snap.Connected = false
 	}
 	if snap.ReceivedAt <= 0 {
-		snap.ReceivedAt = now
+		snap.ReceivedAt = 0
 	}
 	return snap, nil
 }

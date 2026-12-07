@@ -98,8 +98,10 @@ export class ApiClient {
     this.allowInsecureLanHttp = allowInsecureLanHttp;
   }
 
-  private assertTransportPolicy(fullUrl: string, requirePairedOrigin: boolean): void {
-    const res = EndpointManager.validateRequestTransport(fullUrl, this.allowInsecureLanHttp);
+  private assertTransportPolicy(fullUrl: string, requirePairedOrigin: boolean, pairingStrict: boolean = false): void {
+    const res = pairingStrict
+      ? EndpointManager.validatePairingTransport(fullUrl)
+      : EndpointManager.validateRequestTransport(fullUrl, this.allowInsecureLanHttp);
     if (!res.ok) {
       throw new ApiError(0, 'insecure_transport', res.error.length > 0 ? res.error : '不安全的网关传输协议');
     }
@@ -121,6 +123,30 @@ export class ApiClient {
     }
   }
 
+  private assertFenceForMode(mode: string, fence?: LiveFence): void {
+    if (mode === 'auth') {
+      this.assertLiveFence(fence);
+      return;
+    }
+    if (mode === 'pair') {
+      if (this.demoBlocked) {
+        throw new ApiError(0, 'demo_mode_aborted', '已切换为演示模式，已取消配对');
+      }
+      if (fence !== undefined && this.modeEpoch !== fence.modeEpoch) {
+        throw new ApiError(0, 'demo_mode_aborted', '会话状态已变更，已取消配对');
+      }
+      return;
+    }
+    if (mode === 'refresh') {
+      if (this.demoBlocked) {
+        throw new ApiError(0, 'demo_mode_aborted', '已切换为演示模式，已取消令牌刷新');
+      }
+      if (fence !== undefined && this.pairEpoch !== fence.pairEpoch) {
+        throw new ApiError(0, 'demo_mode_aborted', '配对状态已变更，已取消令牌刷新');
+      }
+    }
+  }
+
   setRefreshHandler(handler: () => Promise<boolean>): void {
     this.refreshHandler = handler;
   }
@@ -133,17 +159,17 @@ export class ApiClient {
     withAuth: boolean,
     timeoutMs: number,
     liveFence?: LiveFence,
-    requirePairedOrigin: boolean = false
+    requirePairedOrigin: boolean = false,
+    fenceMode: string = 'none',
+    pairingStrict: boolean = false
   ): Promise<HttpResp> {
-    this.assertTransportPolicy(fullUrl, withAuth || requirePairedOrigin);
-    if (withAuth) {
-      this.assertLiveFence(liveFence);
-    }
+    const effMode = withAuth ? 'auth' : fenceMode;
+    this.assertTransportPolicy(fullUrl, withAuth || requirePairedOrigin, pairingStrict);
+    this.assertFenceForMode(effMode, liveFence);
     const tok = withAuth ? this.accessToken : '';
     const proof = await buildDPoPProof(methodName, fullUrl, tok);
-    if (withAuth) {
-      this.assertLiveFence(liveFence);
-    }
+    this.assertTransportPolicy(fullUrl, withAuth || requirePairedOrigin, pairingStrict);
+    this.assertFenceForMode(effMode, liveFence);
     const client = http.createHttp();
     try {
       const headers: Record<string, string> = {
@@ -215,7 +241,10 @@ export class ApiClient {
     return resp.body;
   }
 
-  async pair(baseUrl: string, code: string, deviceName: string): Promise<PairOutcome> {
+  async pair(baseUrl: string, code: string, deviceName: string, liveFence?: LiveFence): Promise<PairOutcome> {
+    const fence = liveFence ?? this.currentLiveFence();
+    this.assertTransportPolicy(`${baseUrl}/v1/pair`, false, true);
+    this.assertFenceForMode('pair', fence);
     const keys = await ensureAndExportDeviceKeys();
     const pairBody: Record<string, string> = {
       'code': code.trim(),
@@ -226,7 +255,18 @@ export class ApiClient {
       'actionKeyPolicy': keys.actionKeyPolicy
     };
     const payload = JSON.stringify(pairBody);
-    const resp = await this.requestRaw(http.RequestMethod.POST, 'POST', `${baseUrl}/v1/pair`, payload, false, 8000);
+    const resp = await this.requestRaw(
+      http.RequestMethod.POST,
+      'POST',
+      `${baseUrl}/v1/pair`,
+      payload,
+      false,
+      8000,
+      fence,
+      false,
+      'pair',
+      true
+    );
     if (resp.status < 200 || resp.status >= 300) {
       throw this.parseApiError(resp.status, resp.body);
     }
@@ -293,10 +333,21 @@ export class ApiClient {
     return out;
   }
 
-  async refresh(baseUrl: string, currentRefreshToken: string): Promise<RefreshOutcome> {
+  async refresh(baseUrl: string, currentRefreshToken: string, liveFence?: LiveFence): Promise<RefreshOutcome> {
     const refBody: Record<string, string> = { 'refreshToken': currentRefreshToken };
     const payload = JSON.stringify(refBody);
-    const resp = await this.requestRaw(http.RequestMethod.POST, 'POST', `${baseUrl}/v1/session/refresh`, payload, false, 6000, undefined, true);
+    const fence = liveFence ?? this.currentLiveFence();
+    const resp = await this.requestRaw(
+      http.RequestMethod.POST,
+      'POST',
+      `${baseUrl}/v1/session/refresh`,
+      payload,
+      false,
+      6000,
+      fence,
+      true,
+      'refresh'
+    );
     if (resp.status < 200 || resp.status >= 300) {
       throw this.parseApiError(resp.status, resp.body);
     }
@@ -506,12 +557,16 @@ export class ApiClient {
     }
   }
 
-  async openStream(wsUrl: string, httpAuthUrl: string, listener: StreamListener): Promise<webSocket.WebSocket> {
-    this.assertLiveFence(undefined);
+  async openStream(wsUrl: string, httpAuthUrl: string, listener: StreamListener, liveFence?: LiveFence): Promise<webSocket.WebSocket> {
+    const fence = liveFence ?? this.currentLiveFence();
+    this.assertLiveFence(fence);
     this.assertTransportPolicy(wsUrl, true);
     this.assertTransportPolicy(httpAuthUrl, true);
     const tok = this.accessToken;
     const proof = await buildDPoPProof('GET', httpAuthUrl, tok);
+    this.assertLiveFence(fence);
+    this.assertTransportPolicy(wsUrl, true);
+    this.assertTransportPolicy(httpAuthUrl, true);
     const ws = webSocket.createWebSocket();
     ws.on('open', (_err, _val) => {
       listener.onStatusChange(true);
@@ -533,6 +588,10 @@ export class ApiClient {
     };
     const wsOpts: webSocket.WebSocketRequestOptions = { header: hdr };
     await ws.connect(wsUrl, wsOpts);
+    if (this.demoBlocked || this.modeEpoch !== fence.modeEpoch || this.pairEpoch !== fence.pairEpoch) {
+      ws.close().catch(() => {});
+      throw new ApiError(0, 'demo_mode_aborted', '会话状态已变更，已关闭实时连接');
+    }
     return ws;
   }
 

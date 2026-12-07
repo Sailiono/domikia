@@ -291,6 +291,28 @@ func TestVehicleProviderOmittedMotionFlagsAndMissingOK(t *testing.T) {
 	if _, err := cli.FetchManifest(context.Background()); err == nil {
 		t.Fatal("expected manifest kind mismatch error")
 	}
+	// Verify omitted observedAt stays 0 (never synthesized from local clock) & older envelope measuredAt wins
+	rtNoObs := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return jsonResp(http.StatusOK, map[string]any{
+			"connected":  true,
+			"measuredAt": 1700000000,
+			"data": map[string]any{
+				"online":     true,
+				"measuredAt": 1765000000,
+			},
+		}), nil
+	})
+	cliNoObs, _ := provider.NewVehicleClientWithHTTP("http://provider.local:8093", "tok-123", 10*time.Second, nil, &http.Client{Transport: rtNoObs})
+	snapNoObs, err := cliNoObs.PollOnce(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapNoObs.ReceivedAt != 0 {
+		t.Fatalf("expected omitted observedAt to remain 0, got %d", snapNoObs.ReceivedAt)
+	}
+	if snapNoObs.MeasuredAt == nil || *snapNoObs.MeasuredAt != 1700000000 {
+		t.Fatalf("expected older envelope measuredAt to win, got %v", snapNoObs.MeasuredAt)
+	}
 	err = cli.ExecuteAction(context.Background(), "ac_on", map[string]any{"_idempotencyKey": "cmd-test-123456"})
 	var ind interface{ IsIndeterminate() bool }
 	if !errors.As(err, &ind) || !ind.IsIndeterminate() {

@@ -80,16 +80,16 @@ struct SettingsSheetView: View {
                     // Device & Keystore
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text(store.deviceName.isEmpty ? "iPhone" : store.deviceName)
+                            Text(store.deviceName.isEmpty ? "iOS 设备" : store.deviceName)
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(palette.inkPrimary)
                             Spacer()
-                            Text("iOS \(UIDevice.current.systemVersion)")
+                            Text(store.demoMode ? "iOS · 演示" : "iOS \(UIDevice.current.systemVersion)")
                                 .font(.system(size: 11))
                                 .foregroundStyle(palette.teal)
                         }
 
-                        Text("\(store.deviceId) · v\(store.actionKeyVersion) \(store.actionKeyPolicy == "biometric_v2" ? "Face ID 高危锁" : "待升级生物密钥")")
+                        Text("\(store.deviceId) · v\(store.effectiveActionKeyVersion) \(store.actionKeyPolicy == "biometric_v2" ? "Face ID 高危锁" : "待升级生物密钥")")
                             .font(.system(size: 11))
                             .foregroundStyle(store.actionKeyPolicy == "biometric_v2" ? palette.teal : palette.amber)
                             .lineLimit(1)
@@ -244,6 +244,7 @@ struct SettingsSheetView: View {
                                     store.setCustomBaseUrl(val)
                                 }
                             }
+                        #if DEBUG
                         if !store.demoMode {
                             Toggle(isOn: Binding(
                                 get: { store.allowInsecureLanHttp },
@@ -255,19 +256,24 @@ struct SettingsSheetView: View {
                             }
                             .tint(palette.amber)
                         }
+                        #endif
                     }
 
                     Button {
-                        store.unpairLocal()
+                        if store.demoMode {
+                            store.setDemoMode(false)
+                        } else {
+                            store.unpairLocal()
+                        }
                         dismiss()
                     } label: {
-                        Text("退出配对")
+                        Text(store.demoMode ? "退出演示模式" : "退出配对")
                             .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(palette.coral)
+                            .foregroundStyle(store.demoMode ? palette.teal : palette.coral)
                             .frame(maxWidth: .infinity)
                             .frame(height: 40)
-                            .background(RoundedRectangle(cornerRadius: 12).fill(palette.coralDim))
-                            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(palette.coral, lineWidth: 0.5))
+                            .background(RoundedRectangle(cornerRadius: 12).fill(store.demoMode ? palette.surfaceElevated : palette.coralDim))
+                            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(store.demoMode ? palette.teal : palette.coral, lineWidth: 0.5))
                     }
                     .buttonStyle(.plain)
                     .padding(.top, 4)

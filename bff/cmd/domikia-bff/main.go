@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -46,6 +47,13 @@ func main() {
 		cfg.Server.AdminTokenFile = filepath.Join(demoDir, "demo-admin.token")
 		cfg.Server.ModelsDir = filepath.Join(demoDir, "models")
 		log.Printf("demo mode isolated storage: dir=%s", demoDir)
+	}
+	envAdminName := strings.TrimSpace(cfg.Server.AdminTokenEnv)
+	if envAdminName == "" {
+		envAdminName = "DOMIKIA_ADMIN_TOKEN"
+	}
+	if envTok := strings.TrimSpace(os.Getenv(envAdminName)); envTok != "" && len(envTok) < 32 {
+		log.Fatalf("env %s must be at least 32 characters", envAdminName)
 	}
 	if cfg.ResolveAdminToken() == "" {
 		if _, err := auth.LoadOrCreateAdminToken(cfg.Server.AdminTokenFile); err != nil {

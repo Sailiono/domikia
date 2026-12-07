@@ -735,6 +735,11 @@ func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expecte
 		return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "stale_control_rev", Message: "状态已变化，请确认最新状态后再试"}
 	}
 	if resourceID == e.cfg.Resources.Vehicle.ID {
+		if e.vehicleCmd != nil || e.cfg.DirectVehicle.Enabled {
+			if src, _ := snap.Data["source"].(string); src != "provider" {
+				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "直连车控遥测尚未就绪，拒绝以其他来源状态执行控制"}
+			}
+		}
 		now := e.nowFn()
 		if snap.ObservedAt <= 0 || now-snap.ObservedAt > 120 || snap.ObservedAt-now > 5 {
 			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_stale", Message: "车辆状态已过期，请刷新后再试"}
@@ -748,7 +753,7 @@ func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expecte
 		parked, _ := snap.Data["parked"].(bool)
 		moveStatus, hasMove := toFiniteFloat(snap.Data["moveStatus"])
 		speedKmh, hasSpeed := toFiniteFloat(snap.Data["speedKmh"])
-		if moving || (parkedKnown && !parked) || (hasMove && moveStatus != 0) || (hasSpeed && speedKmh > 0.1) {
+		if moving || (parkedKnown && !parked) || (hasMove && moveStatus != 0) || (hasSpeed && (speedKmh < 0 || speedKmh > 0.1)) {
 			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_moving", Message: "车辆处于行驶状态，已拦截远程控制"}
 		}
 		moveKnown, _ := snap.Data["moveStatusKnown"].(bool)
@@ -761,6 +766,11 @@ func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expecte
 		}
 	}
 	if resourceID == e.cfg.Resources.Charger.ID {
+		if e.chargerCmd != nil || e.cfg.DirectCharger.Enabled {
+			if src, _ := snap.Data["source"].(string); src != "provider" {
+				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "直连充电桩遥测尚未就绪，拒绝以其他来源状态执行控制"}
+			}
+		}
 		now := e.nowFn()
 		if snap.ObservedAt <= 0 || now-snap.ObservedAt > 120 || snap.ObservedAt-now > 5 {
 			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "充电桩状态已过期，请刷新后再试"}
@@ -1208,6 +1218,10 @@ func sanitizeAutomationParams(resourceID, actionID string, raw map[string]any) m
 
 // ExecuteAutomated validates allowlist, device revocation, strict parking/freshness preconditions, rate limits, and dispatches under resourceLock.
 func (e *Executor) ExecuteAutomated(ctx context.Context, actorID, resourceID, actionID string, params map[string]any, dryRun bool) (string, error) {
+	return e.ExecuteAutomatedOwned(ctx, actorID, "", resourceID, actionID, params, dryRun)
+}
+
+func (e *Executor) ExecuteAutomatedOwned(ctx context.Context, actorID, ownerDeviceID, resourceID, actionID string, params map[string]any, dryRun bool) (string, error) {
 	if !e.isKnownResource(resourceID) {
 		return "", &ActionError{
 			HTTPStatus: http.StatusBadRequest,
@@ -1229,10 +1243,15 @@ func (e *Executor) ExecuteAutomated(ctx context.Context, actorID, resourceID, ac
 	defer lk.Unlock()
 
 	now := e.nowFn()
-	// Re-check device active status inside the lock when triggered manually by a paired device.
+	// Re-check device and rule-owner active status inside the lock before dispatch.
 	if actorID != "" && !strings.HasPrefix(actorID, "automation:") {
 		if _, err := e.store.GetActiveDevice(actorID); err != nil {
 			return "", &ActionError{HTTPStatus: http.StatusUnauthorized, Code: "device_revoked", Message: "设备未授权或已被撤销"}
+		}
+	}
+	if ownerDeviceID != "" {
+		if _, err := e.store.GetActiveDevice(ownerDeviceID); err != nil {
+			return "", &ActionError{HTTPStatus: http.StatusUnauthorized, Code: "device_revoked", Message: "规则所属设备已被撤销，已拦截自动化执行"}
 		}
 	}
 

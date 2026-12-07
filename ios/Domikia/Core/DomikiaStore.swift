@@ -240,7 +240,11 @@ public final class DomikiaStore {
         actionKeyVersion = max(1, defaults.integer(forKey: "domikia.actionKeyVersion"))
         _customBaseUrl = defaults.string(forKey: "domikia.customBaseUrl") ?? ""
         _pairedOrigin = defaults.string(forKey: "domikia.pairedOrigin") ?? ""
+        #if DEBUG
         allowInsecureLanHttp = defaults.bool(forKey: "domikia.allowInsecureLanHttp")
+        #else
+        allowInsecureLanHttp = false
+        #endif
         demoMode = defaults.bool(forKey: "domikia.demoMode")
 
         accessToken = KeychainSecretStore.read("accessToken")
@@ -248,6 +252,13 @@ public final class DomikiaStore {
         api.setTokens(access: accessToken, refresh: refreshToken)
         syncApiGate()
 
+        if !demoMode {
+            loadLiveCachesIfNeeded()
+        }
+    }
+
+    private func loadLiveCachesIfNeeded() {
+        guard rawSnapshotObj == nil else { return }
         func loadOrMigrateCache(defaultsKey: String, fileName: String) -> Data? {
             if let legacyStr = defaults.string(forKey: defaultsKey),
                let legacyData = legacyStr.data(using: .utf8) {
@@ -287,11 +298,15 @@ public final class DomikiaStore {
     }
 
     public var deviceName: String {
-        demoMode ? "iPhone · 演示" : _deviceName
+        demoMode ? "iOS 设备 · 演示" : _deviceName
     }
 
     public var actionKeyPolicy: String {
         demoMode ? "biometric_v2" : _actionKeyPolicy
+    }
+
+    public var effectiveActionKeyVersion: Int {
+        demoMode ? 2 : actionKeyVersion
     }
 
     public var customBaseUrl: String {
@@ -348,16 +363,19 @@ public final class DomikiaStore {
         demoMode = enabled
         syncApiGate()
         defaults.set(enabled, forKey: "domikia.demoMode")
+        completeClearTask?.cancel()
+        completeClearTask = nil
         if enabled {
             closeStream()
+            busyAction = false
+            pendingActionKey = ""
+            pendingActionLabel = ""
+            completedActionLabel = ""
             demoSnapshot = buildDemoSnapshot()
             statusBanner = "已开启演示模式（已拦截真实控制）"
-            Task {
-                for activity in Activity<ChargingActivityAttributes>.activities {
-                    await activity.end(nil, dismissalPolicy: .immediate)
-                }
-            }
+            appleFeatures?.endAllActivitiesForIsolation()
         } else {
+            loadLiveCachesIfNeeded()
             statusBanner = "已恢复实时车辆数据"
         }
         lastError = ""
@@ -381,10 +399,14 @@ public final class DomikiaStore {
     }
 
     public func setAllowInsecureLanHttp(_ enabled: Bool) {
+        #if DEBUG
         guard !demoMode, allowInsecureLanHttp != enabled else { return }
         allowInsecureLanHttp = enabled
         defaults.set(enabled, forKey: "domikia.allowInsecureLanHttp")
         syncApiGate()
+        #else
+        _ = enabled
+        #endif
     }
 
     public func clearToast() {
@@ -431,7 +453,11 @@ public final class DomikiaStore {
     }
 
     public func probeNetwork() async {
-        _probeResults = await endpoints.selectBestEndpoint(customBaseUrl: _customBaseUrl, allowInsecureLanHttp: allowInsecureLanHttp)
+        guard !demoMode else { return }
+        let entryModeGen = modeGen
+        let results = await endpoints.selectBestEndpoint(customBaseUrl: _customBaseUrl, allowInsecureLanHttp: allowInsecureLanHttp)
+        guard !demoMode, modeGen == entryModeGen else { return }
+        _probeResults = results
         pathLabel = endpoints.getLabel()
         pathLatencyMs = endpoints.getLatencyMs()
     }
@@ -488,7 +514,8 @@ public final class DomikiaStore {
             guard let resolvedOrigin = EndpointManager.origin(of: baseUrl), !resolvedOrigin.isEmpty else {
                 throw ApiError(status: 0, code: "insecure_transport", message: "无法解析有效网关来源")
             }
-            let outcome = try await api.pair(baseUrl: baseUrl, code: code, deviceName: deviceName)
+            let fence = LiveFence(modeEpoch: entryModeGen, pairEpoch: pairGen)
+            let outcome = try await api.pair(baseUrl: baseUrl, code: code, deviceName: deviceName, liveFence: fence)
             guard !demoMode && modeGen == entryModeGen else {
                 throw ApiError(status: 0, code: "demo_mode_aborted", message: "已切换至演示模式，已取消配对")
             }
@@ -542,17 +569,25 @@ public final class DomikiaStore {
         accessToken = ""
         refreshToken = ""
         _pairedOrigin = ""
+        allowInsecureLanHttp = false
         rawSnapshotObj = nil
         _snapshot = SnapshotData()
         _chargerRows = []
         _homeRows = []
         _automations = []
         _automationRuns = []
+        completeClearTask?.cancel()
+        completeClearTask = nil
+        busyAction = false
+        pendingActionKey = ""
+        pendingActionLabel = ""
+        completedActionLabel = ""
         api.setTokens(access: "", refresh: "")
         syncApiGate()
 
         for key in [
             "domikia.deviceId", "domikia.actionKeyPolicy", "domikia.actionKeyVersion", "domikia.pairedOrigin",
+            "domikia.allowInsecureLanHttp",
             "domikia.cachedSnapshotJson", "domikia.cachedChargerRowsJson",
             "domikia.cachedHomeRowsJson", "domikia.cachedAutomationsJson"
         ] {
@@ -568,11 +603,7 @@ public final class DomikiaStore {
             try? FileManager.default.removeItem(at: cacheBase.appendingPathComponent("vehicle_stage_cache_dark.jpg"))
             try? FileManager.default.removeItem(at: cacheBase.appendingPathComponent("vehicle_stage_cache_light.jpg"))
         }
-        Task {
-            for activity in Activity<ChargingActivityAttributes>.activities {
-                await activity.end(nil, dismissalPolicy: .immediate)
-            }
-        }
+        appleFeatures?.endAllActivitiesForIsolation()
     }
 
     private func refreshSessionSingleFlight() async -> Bool {
@@ -589,10 +620,12 @@ public final class DomikiaStore {
     private func doRefresh() async -> Bool {
         guard !demoMode else { return false }
         let pGen = pairGen
+        let mGen = modeGen
+        let fence = LiveFence(modeEpoch: mGen, pairEpoch: pGen)
         let rt = refreshToken
         guard !rt.isEmpty else { return false }
         do {
-            let next = try await api.refresh(baseUrl: endpoints.getBaseUrl(), currentRefreshToken: rt)
+            let next = try await api.refresh(baseUrl: endpoints.getBaseUrl(), currentRefreshToken: rt, liveFence: fence)
             guard pGen == pairGen, !next.accessToken.isEmpty, !next.refreshToken.isEmpty else {
                 return false
             }
@@ -786,7 +819,8 @@ public final class DomikiaStore {
         let httpAuthUrl = "\(base)/v1/stream"
 
         do {
-            let task = try api.openStream(wsUrl: wsUrl, httpAuthUrl: httpAuthUrl, listener: GenStreamListener(store: self, gen: gen))
+            let fence = LiveFence(modeEpoch: modeGen, pairEpoch: pairGen)
+            let task = try api.openStream(wsUrl: wsUrl, httpAuthUrl: httpAuthUrl, listener: GenStreamListener(store: self, gen: gen), liveFence: fence)
             guard gen == wsGen, wsWantConnected else {
                 task.cancel(with: .goingAway, reason: nil)
                 return
@@ -982,8 +1016,10 @@ public final class DomikiaStore {
         let bioPub = try DomikiaKeychainCrypto.shared.exportBioActionPublicKeyBase64()
         let bioHash = try DomikiaKeychainCrypto.shared.getBioActionPubHashHex()
 
+        var enrolledPubHash = ""
         if let remote = try? await api.fetchActionKeyStatus(baseUrl: base, liveFence: fence) {
             try ensureActive()
+            enrolledPubHash = remote.actionPubHash
             if remote.actionKeyPolicy == "biometric_v2", remote.actionPubHash == bioHash {
                 _actionKeyPolicy = remote.actionKeyPolicy
                 actionKeyVersion = remote.actionKeyVersion
@@ -997,7 +1033,10 @@ public final class DomikiaStore {
         let ch = try await api.requestActionKeyChallenge(baseUrl: base, newActionPub: bioPub, liveFence: fence)
         try ensureActive()
         let nowSec = Int(Date().timeIntervalSince1970)
-        guard ch.newPubHash == bioHash,
+        guard !ch.challengeId.isEmpty,
+              !ch.nonce.isEmpty,
+              ch.newPubHash == bioHash,
+              ch.oldKeyVersion == actionKeyVersion,
               ch.expiresAt > nowSec,
               !hasControlNewline(ch.challengeId, _deviceId, ch.newPubHash, ch.nonce) else {
             throw ApiError(status: 0, code: "challenge_mismatch", message: "换键挑战校验失败，已拒绝签名")
@@ -1009,6 +1048,7 @@ public final class DomikiaStore {
             oldKeyVersion: ch.oldKeyVersion,
             nonce: ch.nonce,
             expiresAt: ch.expiresAt,
+            enrolledPubHash: enrolledPubHash,
             authTitle: authTitle
         )
         try ensureActive()
@@ -1181,6 +1221,12 @@ public final class DomikiaStore {
                 try ensureLiveAllowed()
                 res = try await runOnce()
             }
+            guard !demoMode, entryModeGen == modeGen, entryPairGen == pairGen else {
+                pendingActionKey = ""
+                pendingActionLabel = ""
+                completedActionLabel = ""
+                return nil
+            }
             let hapticKind: HapticKind = (res.status == "confirmed" || res.status == "ok")
                 ? .success
                 : ((res.status == "rejected" || res.status == "uncertain") ? .failure : .tick)
@@ -1190,16 +1236,14 @@ public final class DomikiaStore {
             completedActionLabel = res.message.isEmpty ? "指令已执行" : res.message
             scheduleCompleteClear()
             lastError = ""
-            if !demoMode && entryModeGen == modeGen && entryPairGen == pairGen {
-                Task { await syncAll(includeMeters: false) }
-            }
+            Task { await syncAll(includeMeters: false) }
             return res
         } catch {
             HapticEngine.trigger(.failure)
             pendingActionKey = ""
             pendingActionLabel = ""
             completedActionLabel = ""
-            if !(demoMode && (error as? ApiError)?.code == "demo_mode_aborted") {
+            if !demoMode && entryModeGen == modeGen && entryPairGen == pairGen {
                 lastError = formatErr(error, fallback: "执行失败")
                 toastSeq += 1
             }

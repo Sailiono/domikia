@@ -1,4 +1,4 @@
-import { deviceInfo } from '@kit.BasicServicesKit';
+import BuildProfile from 'BuildProfile';
 import { DomikiaStore } from '../core/DomikiaStore';
 import { PathProbeResult } from '../core/Models';
 import { getPalette, ThemePalette } from '../ui/Theme';
@@ -17,7 +17,7 @@ export struct PairingView {
   @StorageProp('domikiaDemoMode') @Watch('onDemoModeChange') private demoMode: boolean = false;
   @StorageProp('domikiaAllowInsecureLanHttp') private allowInsecureLanHttp: boolean = false;
   @State private pairCode: string = '';
-  @State private deviceName: string = deviceInfo.marketName.length > 0 ? deviceInfo.marketName : 'HarmonyOS 设备';
+  @State private deviceName: string = 'HarmonyOS 设备';
   @State private customUrl: string = DomikiaStore.getInstance().getCustomBaseUrl();
   @State private showAdvanced: boolean = false;
 
@@ -76,16 +76,18 @@ export struct PairingView {
             .width('100%')
           }, (p: PathProbeResult) => p.id)
 
-          Button('重测通道')
-            .height(32)
-            .fontSize(12)
-            .fontColor(this.pal().inkPrimary)
-            .backgroundColor(this.pal().surfaceElevated)
-            .border({ width: 0.5, color: this.pal().border })
-            .borderRadius(10)
-            .onClick(() => {
-              DomikiaStore.getInstance().probeNetwork();
-            })
+          if (!this.demoMode) {
+            Button('重测通道')
+              .height(32)
+              .fontSize(12)
+              .fontColor(this.pal().inkPrimary)
+              .backgroundColor(this.pal().surfaceElevated)
+              .border({ width: 0.5, color: this.pal().border })
+              .borderRadius(10)
+              .onClick(() => {
+                DomikiaStore.getInstance().probeNetwork();
+              })
+          }
         }
         .width('100%')
         .padding(16)
@@ -162,7 +164,7 @@ export struct PairingView {
                 }
               })
 
-            if (!this.demoMode) {
+            if (BuildProfile.DEBUG && !this.demoMode) {
               Row() {
                 Text('允许局域网明文 HTTP（仅开发调试）')
                   .fontSize(11.5)

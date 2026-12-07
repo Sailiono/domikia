@@ -321,7 +321,10 @@ func (c Config) ResolveAdminToken() string {
 		envName = "DOMIKIA_ADMIN_TOKEN"
 	}
 	if tok := strings.TrimSpace(os.Getenv(envName)); tok != "" {
-		return tok
+		if len(tok) >= 32 {
+			return tok
+		}
+		return ""
 	}
 	if path := strings.TrimSpace(c.Server.AdminTokenFile); path != "" {
 		if raw, err := os.ReadFile(path); err == nil {

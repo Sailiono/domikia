@@ -318,6 +318,7 @@ public final class DomikiaKeychainCrypto: @unchecked Sendable {
         oldKeyVersion: Int,
         nonce: String,
         expiresAt: Int,
+        enrolledPubHash: String = "",
         authTitle: String = "激活 Face ID 高危控车密钥"
     ) async throws -> RotationSignatures {
         let payload = canonicalActionKeyRotatePayload(
@@ -328,9 +329,16 @@ public final class DomikiaKeychainCrypto: @unchecked Sendable {
             nonce: nonce,
             expiresAt: expiresAt
         )
-        let oldKey = try loadOrCreatePrivateKey(tag: legacyActionTag, requireBiometry: false)
-        let oldSig = try sign(data: payload, with: oldKey, authContext: nil)
         let newSig = try await signWithBioActionKey(payload: payload, authTitle: authTitle)
+        let oldSig: Data
+        if !enrolledPubHash.isEmpty,
+           let bioHash = try? getBioActionPubHashHex(),
+           enrolledPubHash == bioHash {
+            oldSig = newSig
+        } else {
+            let oldKey = try loadOrCreatePrivateKey(tag: legacyActionTag, requireBiometry: false)
+            oldSig = try sign(data: payload, with: oldKey, authContext: nil)
+        }
         return try RotationSignatures(
             oldSignature: derToP1363(oldSig).base64URLEncodedString(),
             newSignature: derToP1363(newSig).base64URLEncodedString()

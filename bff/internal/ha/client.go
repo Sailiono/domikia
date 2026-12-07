@@ -299,11 +299,13 @@ func (cs compressedState) toEntityState(eid string, base EntityState) EntityStat
 	if cs.A != nil {
 		out.Attributes = cs.A
 	}
-	if cs.LU > 0 {
-		out.LastUpdated = time.Unix(int64(cs.LU), 0).UTC().Format(time.RFC3339)
-	}
 	if cs.LC > 0 {
 		out.LastChanged = time.Unix(int64(cs.LC), 0).UTC().Format(time.RFC3339)
+	}
+	if cs.LU > 0 {
+		out.LastUpdated = time.Unix(int64(cs.LU), 0).UTC().Format(time.RFC3339)
+	} else if out.LastChanged != "" {
+		out.LastUpdated = out.LastChanged
 	}
 	return out
 }

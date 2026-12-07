@@ -116,6 +116,7 @@ func (s *Server) AdminHandler() http.Handler {
 	mux.HandleFunc("GET /admin/v1/status", s.handleAdminStatus)
 	mux.HandleFunc("POST /admin/v1/pairing-codes", s.handleAdminCreatePairing)
 	mux.HandleFunc("GET /admin/v1/devices", s.handleAdminListDevices)
+	mux.HandleFunc("POST /admin/v1/devices/{id}/approve-biometric", s.handleAdminApproveBiometric)
 	mux.HandleFunc("POST /admin/v1/devices/{id}/revoke", s.handleAdminRevokeDevice)
 	mux.HandleFunc("GET /admin/v1/models", s.handleAdminListModels)
 	mux.HandleFunc("POST /admin/v1/models", s.handleAdminImportModel)
@@ -651,6 +652,10 @@ func (s *Server) handleGetActionKey(w http.ResponseWriter, _ *http.Request, dev 
 }
 
 func (s *Server) handleActionKeyChallenge(w http.ResponseWriter, r *http.Request, dev store.Device) {
+	if !dev.BiometricApproved {
+		writeErr(w, http.StatusForbidden, "biometric_not_approved", "管理员尚未授权该设备升级生物识别高危密钥")
+		return
+	}
 	var body struct {
 		NewActionPub string `json:"newActionPub"`
 	}
@@ -694,6 +699,10 @@ func (s *Server) handleActionKeyChallenge(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleRotateActionKey(w http.ResponseWriter, r *http.Request, dev store.Device) {
+	if !dev.BiometricApproved {
+		writeErr(w, http.StatusForbidden, "biometric_not_approved", "管理员尚未授权该设备升级生物识别高危密钥")
+		return
+	}
 	var body struct {
 		ChallengeID     string `json:"challengeId"`
 		NewActionPub    string `json:"newActionPub"`
@@ -735,6 +744,10 @@ func (s *Server) handleRotateActionKey(w http.ResponseWriter, r *http.Request, d
 	if err != nil {
 		if errors.Is(err, store.ErrDeviceRevoked) {
 			writeErr(w, http.StatusUnauthorized, "device_revoked", "设备未授权或已被撤销")
+			return
+		}
+		if errors.Is(err, store.ErrBiometricNotApproved) {
+			writeErr(w, http.StatusForbidden, "biometric_not_approved", "管理员尚未授权该设备升级生物识别高危密钥")
 			return
 		}
 		if errors.Is(err, store.ErrActionKeyConflict) {
@@ -821,6 +834,19 @@ func (s *Server) handleAdminListDevices(w http.ResponseWriter, _ *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"devices": devs})
+}
+
+func (s *Server) handleAdminApproveBiometric(w http.ResponseWriter, r *http.Request) {
+	devID := r.PathValue("id")
+	if err := s.store.ApproveDeviceBiometric(devID, s.nowFn()); err != nil {
+		if errors.Is(err, store.ErrDeviceRevoked) {
+			writeErr(w, http.StatusConflict, "device_revoked", "设备已被撤销，无法授权生物密钥")
+			return
+		}
+		writeErr(w, http.StatusNotFound, "not_found", "设备不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deviceId": devID, "biometricApproved": true})
 }
 
 func (s *Server) handleAdminRevokeDevice(w http.ResponseWriter, r *http.Request) {

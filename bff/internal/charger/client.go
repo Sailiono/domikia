@@ -282,17 +282,23 @@ func (c *Client) PollOnce(ctx context.Context) (Snapshot, error) {
 		if snap.PlugCycleID == "" && env.CycleID != "" {
 			snap.PlugCycleID = env.CycleID
 		}
+		snap.ObservedAt = env.ObservedAt
+		if env.MeasuredAt != nil {
+			if snap.MeasuredAt == nil || *env.MeasuredAt < *snap.MeasuredAt {
+				snap.MeasuredAt = env.MeasuredAt
+			}
+		}
 	} else {
 		if err := json.Unmarshal(rawBody, &snap); err != nil {
 			c.markDisconnected()
 			return Snapshot{}, err
 		}
-	}
-	if env.ObservedAt > 0 {
-		snap.ObservedAt = env.ObservedAt
-	}
-	if snap.MeasuredAt == nil && env.MeasuredAt != nil {
-		snap.MeasuredAt = env.MeasuredAt
+		if env.ObservedAt > 0 {
+			snap.ObservedAt = env.ObservedAt
+		}
+		if snap.MeasuredAt == nil && env.MeasuredAt != nil {
+			snap.MeasuredAt = env.MeasuredAt
+		}
 	}
 	if env.Connected != nil {
 		snap.Connected = *env.Connected

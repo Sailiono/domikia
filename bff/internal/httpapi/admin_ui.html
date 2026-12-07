@@ -215,9 +215,24 @@ async function loadDevices() {
       const left = el("div");
       const title = d.name + " (" + d.platform + ")" + (d.revokedAt ? " [REVOKED]" : "");
       left.appendChild(el("div", "", title));
-      left.appendChild(el("div", "sub", "ID: " + d.deviceId + " | Policy: " + d.actionKeyPolicy));
+      const bioStatus = d.biometricApproved ? "Approved" : "Locked";
+      left.appendChild(el("div", "sub", "ID: " + d.deviceId + " | Policy: " + d.actionKeyPolicy + " | L3 Bio: " + bioStatus));
       row.appendChild(left);
       if (!d.revokedAt) {
+        const actions = el("div", "row");
+        if (!d.biometricApproved) {
+          const bioBtn = el("button", "secondary", "Approve L3 Bio");
+          bioBtn.onclick = async () => {
+            try {
+              await apiJSON("/admin/v1/devices/" + encodeURIComponent(d.deviceId) + "/approve-biometric", { method: "POST" });
+              setMsg($("devMsg"), "Approved biometric L3 upgrade for " + d.name, "ok");
+              loadDevices();
+            } catch (err) {
+              setMsg($("devMsg"), err.message, "err");
+            }
+          };
+          actions.appendChild(bioBtn);
+        }
         const btn = el("button", "danger", "Revoke");
         btn.onclick = async () => {
           try {
@@ -228,7 +243,8 @@ async function loadDevices() {
             setMsg($("devMsg"), err.message, "err");
           }
         };
-        row.appendChild(btn);
+        actions.appendChild(btn);
+        row.appendChild(actions);
       }
       list.appendChild(row);
     }

@@ -42,6 +42,8 @@ public final class AppleFeatures {
     public var liveActivityStatusText: String = "检测中"
     public var liveActivityActive: Bool = false
     public var previewActive: Bool = false
+    private var activityGen: Int = 0
+    private var activityQueueTask: Task<Void, Never>?
 
     public init() {
         let savedTheme = UserDefaults.standard.string(forKey: Self.themeKey) ?? "auto"
@@ -90,7 +92,9 @@ public final class AppleFeatures {
             return
         }
         if !previewActive {
-            Task { await endAllActivities(statusText: "已就绪（充电时自动激活）") }
+            enqueueActivityOp {
+                await self.endAllActivities(statusText: "已就绪（充电时自动激活）")
+            }
         }
     }
 
@@ -107,7 +111,26 @@ public final class AppleFeatures {
 
     public func stopLiveActivityPreview() {
         previewActive = false
-        Task { await endAllActivities(statusText: "已就绪（充电时自动激活）") }
+        activityGen += 1
+        enqueueActivityOp {
+            await self.endAllActivities(statusText: "已就绪（充电时自动激活）")
+        }
+    }
+
+    public func endAllActivitiesForIsolation() {
+        previewActive = false
+        activityGen += 1
+        enqueueActivityOp {
+            await self.endAllActivities(statusText: "已就绪（充电时自动激活）")
+        }
+    }
+
+    private func enqueueActivityOp(_ op: @escaping @MainActor () async -> Void) {
+        let prev = activityQueueTask
+        activityQueueTask = Task { @MainActor in
+            await prev?.value
+            await op()
+        }
     }
 
     private func makeContentState(snapshot: SnapshotData, isPreview: Bool) -> ChargingActivityAttributes.ContentState {
@@ -137,26 +160,32 @@ public final class AppleFeatures {
             liveActivityStatusText = "系统设置中未开启实时活动"
             return
         }
+        let gen = activityGen
         let state = makeContentState(snapshot: snapshot, isPreview: isPreview)
         let content = ActivityContent(state: state, staleDate: Date().addingTimeInterval(isPreview ? 300 : 1800))
+        let vehName = snapshot.vehicle.name.isEmpty ? "我的座驾" : snapshot.vehicle.name
+        liveActivityStatusText = isPreview ? "预览已推送至灵动岛与锁屏" : "灵动岛实时活动中"
 
-        if !Activity<ChargingActivityAttributes>.activities.isEmpty {
-            Task {
-                await Activity<ChargingActivityAttributes>.activities.first?.update(content)
+        enqueueActivityOp {
+            guard gen == self.activityGen else { return }
+            if let existing = Activity<ChargingActivityAttributes>.activities.first {
+                await existing.update(content)
+                if gen != self.activityGen {
+                    await self.endAllActivities(statusText: "已就绪（充电时自动激活）")
+                    return
+                }
+                self.liveActivityActive = true
+                return
             }
-            liveActivityActive = true
-            liveActivityStatusText = isPreview ? "预览已推送至灵动岛与锁屏" : "灵动岛实时活动中"
-            return
-        }
-
-        let attrs = ChargingActivityAttributes(vehicleName: snapshot.vehicle.name.isEmpty ? "我的座驾" : snapshot.vehicle.name)
-        do {
-            _ = try Activity.request(attributes: attrs, content: content, pushType: nil)
-            liveActivityActive = true
-            liveActivityStatusText = isPreview ? "预览已推送至灵动岛与锁屏" : "灵动岛实时活动中"
-        } catch {
-            liveActivityActive = false
-            liveActivityStatusText = "启动失败：\(error.localizedDescription)"
+            let attrs = ChargingActivityAttributes(vehicleName: vehName)
+            do {
+                _ = try Activity.request(attributes: attrs, content: content, pushType: nil)
+                self.liveActivityActive = true
+                self.liveActivityStatusText = isPreview ? "预览已推送至灵动岛与锁屏" : "灵动岛实时活动中"
+            } catch {
+                self.liveActivityActive = false
+                self.liveActivityStatusText = "启动失败：\(error.localizedDescription)"
+            }
         }
     }
 

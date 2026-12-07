@@ -1,21 +1,11 @@
 import SwiftUI
-#if canImport(UIKit)
-import UIKit
-#endif
 
 struct PairingView: View {
     @Environment(DomikiaStore.self) private var store
     let palette: ThemePalette
 
     @State private var pairCode: String = ""
-    @State private var deviceName: String = {
-        #if canImport(UIKit)
-        let name = UIDevice.current.name
-        return name.isEmpty ? "iPhone" : name
-        #else
-        return "iPhone"
-        #endif
-    }()
+    @State private var deviceName: String = "iOS 设备"
     @State private var customUrl: String = ""
     @State private var showAdvanced: Bool = false
 
@@ -63,11 +53,13 @@ struct PairingView: View {
                         }
                     }
 
-                    Button("重测通道") {
-                        Task { await store.probeNetwork() }
+                    if !store.demoMode {
+                        Button("重测通道") {
+                            Task { await store.probeNetwork() }
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
                 }
                 .padding(16)
                 .domikiaCard(palette, radius: 20)
@@ -125,6 +117,7 @@ struct PairingView: View {
                                     store.setCustomBaseUrl(val)
                                 }
                             }
+                        #if DEBUG
                         if !store.demoMode {
                             Toggle(isOn: Binding(
                                 get: { store.allowInsecureLanHttp },
@@ -136,6 +129,7 @@ struct PairingView: View {
                             }
                             .tint(palette.amber)
                         }
+                        #endif
                     }
 
                     if !store.lastError.isEmpty {

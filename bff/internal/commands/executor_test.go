@@ -901,8 +901,32 @@ func TestVehicleParkingInterlockBoolStrictnessAndActionKeyRotation(t *testing.T)
 	})
 	parkedRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
 
-	// 4. Zero-downtime dual-sig action key rotation -> L3 sentry_off works immediately with new bio key
+	// 4. Unapproved legacy device CANNOT challenge/rotate to biometric_v2 until explicit admin approval
 	bioPriv, bioPub, _ := newKeypair(t)
+	rAkcDenied := doJSON("POST", "/v1/device/action-key/challenge", map[string]any{"newActionPub": bioPub})
+	_ = rAkcDenied.Body.Close()
+	if rAkcDenied.StatusCode != 403 {
+		t.Fatalf("unapproved action-key challenge expected 403, got %d", rAkcDenied.StatusCode)
+	}
+	rRotDenied := doJSON("POST", "/v1/device/action-key", map[string]any{
+		"challengeId": "akc_fake", "newActionPub": bioPub, "actionKeyPolicy": "biometric_v2",
+		"oldSignature": "aa", "newSignature": "bb",
+	})
+	_ = rRotDenied.Body.Close()
+	if rRotDenied.StatusCode != 403 {
+		t.Fatalf("unapproved action-key rotation expected 403, got %d", rRotDenied.StatusCode)
+	}
+
+	// Admin explicitly approves biometric L3 enrollment for Demo Phone B
+	appBioReq, _ := http.NewRequest("POST", adminTS.URL+"/admin/v1/devices/"+pairOut.Device.ID+"/approve-biometric", nil)
+	appBioReq.Header.Set("Authorization", "Bearer interlock-test-admin-tok-0123456789")
+	resAppBio, err := http.DefaultClient.Do(appBioReq)
+	if err != nil || resAppBio.StatusCode != 200 {
+		t.Fatalf("admin approve-biometric failed: err=%v status=%v", err, resAppBio)
+	}
+	_ = resAppBio.Body.Close()
+
+	// Zero-downtime dual-sig action key rotation -> L3 sentry_off works immediately with new bio key
 	rAkc := doJSON("POST", "/v1/device/action-key/challenge", map[string]any{"newActionPub": bioPub})
 	if rAkc.StatusCode != 200 {
 		t.Fatalf("action-key challenge failed: %d", rAkc.StatusCode)
@@ -1190,7 +1214,7 @@ func TestDirectChargerSetGuestLimitRequiresKnownFalse(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 0. HA reports guest_allow=off first before direct charger sends any snapshot -> must still require L3
+	// 0. HA reports guest_allow=off first before direct charger sends any snapshot -> must fail closed (412 upstream_stale)
 	eng.OnUpstreamStatus(true)
 	nowISO := time.Now().UTC().Format(time.RFC3339)
 	eng.OnEntitySnapshot(map[string]ha.EntityState{
@@ -1203,9 +1227,9 @@ func TestDirectChargerSetGuestLimitRequiresKnownFalse(t *testing.T) {
 		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 12.0},
 		ExpectedControlRev: revHA, IdempotencyKey: "idem-dc-ha-first",
 	}); err == nil {
-		t.Fatal("expected L3 challenge required when DirectCharger is enabled and only HA snapshot exists")
-	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 {
-		t.Fatalf("expected 403 when only HA snapshot exists under DirectCharger, got %+v", ae)
+		t.Fatal("expected fail closed when DirectCharger is enabled and only HA snapshot exists")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 412 || ae.Code != "upstream_stale" {
+		t.Fatalf("expected 412 upstream_stale when only HA snapshot exists under DirectCharger, got %+v", ae)
 	}
 
 	// 1. Direct charger omits guest_allow (GuestAllow == nil) -> must require L3 (403)
@@ -1408,5 +1432,42 @@ func TestHardenedSecurityFailClosedMatrix(t *testing.T) {
 		t.Fatal("expected undeclared provider action to fail closed as L4")
 	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 || ae.Code != "l4_forbidden" {
 		t.Fatalf("expected 403 l4_forbidden for undeclared action, got %+v", ae)
+	}
+	// Negative speed must be rejected as vehicle_moving (412)
+	eng.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: true, Parked: boolPtr(true), MoveStatus: intPtr(0), MoveStatusKnown: true,
+		SpeedKmh: floatPtr(-5.0), SpeedKnown: true, MeasuredAt: &measNow, ReceivedAt: measNow,
+	})
+	negSpdRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "vehicle.primary", ActionID: "ac_off",
+		ExpectedControlRev: negSpdRev, IdempotencyKey: "idem-neg-speed",
+	}); err == nil {
+		t.Fatal("expected negative speed to fail closed")
+	}
+
+	// 7. Direct charger enabled with HA-only snapshot fails closed (source mismatch) & omitted ObservedAt fails closed
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	eng.OnUpstreamStatus(true)
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_ha_only"}, LastUpdated: nowISO},
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
+	})
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "start",
+		ExpectedControlRev: eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev,
+		PlugCycleID:        "cyc_ha_only", IdempotencyKey: "idem-chg-ha-src-mismatch",
+	}); err == nil {
+		t.Fatal("expected direct charger command against HA snapshot to fail closed")
+	}
+	eng.OnDirectCharger(charger.Snapshot{
+		Connected: true, ObservedAt: 0, MeasuredAt: &measNow, Plugged: boolPtr(true), Charging: boolPtr(false), PlugCycleID: "cyc_no_obs",
+	})
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "start",
+		ExpectedControlRev: eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev,
+		PlugCycleID:        "cyc_no_obs", IdempotencyKey: "idem-chg-no-obs",
+	}); err == nil {
+		t.Fatal("expected direct charger missing ObservedAt to fail closed")
 	}
 }

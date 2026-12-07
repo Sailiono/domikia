@@ -56,10 +56,11 @@ curl -fsS http://127.0.0.1:8090/v1/healthz
 Run Admin Console commands inside the container (the admin server binds strictly to container loopback `127.0.0.1:8091`):
 
 ```bash
-docker compose exec domikia-bff wget -qO- \
-  --post-data='{"deviceName":"My Phone"}' \
-  --header='Content-Type: application/json' \
-  http://127.0.0.1:8091/admin/v1/pairing-codes
+docker compose exec domikia-bff sh -c 'wget -qO- \
+  --post-data="{\"deviceName\":\"My Phone\"}" \
+  --header="Content-Type: application/json" \
+  --header="Authorization: Bearer $(cat /data/.domikia-demo/demo-admin.token)" \
+  http://127.0.0.1:8091/admin/v1/pairing-codes'
 ```
 
 ## Bare-Metal Run
@@ -69,13 +70,13 @@ cd bff
 go run ./cmd/domikia-bff --config ./config.example.yaml --demo
 ```
 
-Open `http://127.0.0.1:8091/` in your browser for the embedded Admin Console and paste the Admin Bearer Token printed/created at `.domikia-demo/demo-admin.token` (or set via `DOMIKIA_ADMIN_TOKEN`). New pairing codes default to `legacy` action-key policy unless `Allow L3 biometric_v2 enrollment` (`allowBiometricV2: true`) is explicitly approved when minting the code. In `--demo` mode, `domikia-bff` automatically isolates state under `.domikia-demo/` (`demo.db`, `demo-jwt.secret`, `demo-admin.token`, `models/`) so demo pairings and uploads never mix with live data.
+Open `http://127.0.0.1:8091/` in your browser for the embedded Admin Console and paste the Admin Bearer Token printed/created at `bff/data/.domikia-demo/demo-admin.token` (or set via `DOMIKIA_ADMIN_TOKEN`). New pairing codes default to `legacy` action-key policy unless `Allow L3 biometric_v2 enrollment` (`allowBiometricV2: true`) is explicitly approved when minting the code. In `--demo` mode, `domikia-bff` automatically isolates state under `bff/data/.domikia-demo/` (`demo.db`, `demo-jwt.secret`, `demo-admin.token`, `models/`) so demo pairings and uploads never mix with live data.
 
 ## Live Home Assistant & Production Deployment
 
 1. Copy [bff/config.example.yaml](bff/config.example.yaml) (bare metal) or [bff/config.docker.example.yaml](bff/config.docker.example.yaml) (Docker) to `config.yaml` (ignored by Git).
 2. Set `home_assistant.ws_url` (`wss://` recommended; use `ws://` only on isolated loopback/LAN dev), `home_assistant.rest_url` (`https://` recommended), `DOMIKIA_HA_TOKEN`, `server.public_base_urls`, `server.allowed_origins`, `server.trusted_proxy_ips`, and map your `resources` / `rooms` entities.
-3. For Docker live mode, update [docker-compose.yml](docker-compose.yml) to remove `--demo`, mount `./config.yaml:/data/config.yaml:ro` with a dedicated live volume, set `server.timezone` (IANA name) to match your local tariff schedule, and terminate TLS in front of `127.0.0.1:8090` (Nginx / Caddy forwarding HTTPS + WebSocket). Keep `:8091` strictly on loopback and authenticate `/admin/v1/*` and `/internal/v1/*` with `Authorization: Bearer <token>` from `admin_token_file` (auto-generated `0600` on startup) or `DOMIKIA_ADMIN_TOKEN`.
+3. For Docker live mode, update [docker-compose.yml](docker-compose.yml) to replace `command` with `["--config", "/data/config.yaml"]` (removing `--demo` and `--demo-fixture`), mount `./config.yaml:/data/config.yaml:ro` with a dedicated live volume, set `server.timezone` (IANA name) to match your local tariff schedule, and terminate TLS in front of `127.0.0.1:8090` (Nginx / Caddy forwarding HTTPS + WebSocket). Keep `:8091` strictly on loopback and authenticate `/admin/v1/*` and `/internal/v1/*` with `Authorization: Bearer <token>` from `admin_token_file` (auto-generated `0600` on startup) or `DOMIKIA_ADMIN_TOKEN`.
 
 ## Connecting Providers & Custom 3D Models
 

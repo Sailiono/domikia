@@ -5,6 +5,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { webSocket } from '@kit.NetworkKit';
 import { vibrator } from '@kit.SensorServiceKit';
 import { formBindingData, formProvider } from '@kit.FormKit';
+import BuildProfile from 'BuildProfile';
 import {
   canonicalParamsSha256Hex,
   deleteDeviceKeys,
@@ -113,6 +114,8 @@ export class DomikiaStore implements StreamListener {
   private wsTaskPromise: Promise<void> | undefined = undefined;
   private refreshPromise: Promise<boolean> | undefined = undefined;
   private bootstrapPromise: Promise<void> | undefined = undefined;
+  private widgetGen: number = 0;
+  private widgetChain: Promise<void> = Promise.resolve();
 
   private wsConnected: boolean = false;
   private loading: boolean = false;
@@ -157,6 +160,7 @@ export class DomikiaStore implements StreamListener {
     this.ctx = context;
     const opts: preferences.Options = { name: PREF_NAME };
     this.prefs = preferences.getPreferencesSync(context, opts);
+    this.demoMode = (this.prefs.getSync('demoMode', 'false') as string) === 'true';
     this.deviceId = this.prefs.getSync('deviceId', '') as string;
     this.deviceName = this.prefs.getSync('deviceName', '') as string;
     this.actionKeyPolicy = this.prefs.getSync('actionKeyPolicy', 'legacy') as string;
@@ -166,31 +170,25 @@ export class DomikiaStore implements StreamListener {
     const legacyAccess = this.prefs.getSync('accessToken', '') as string;
     const legacyRefresh = this.prefs.getSync('refreshToken', '') as string;
     if (legacyAccess.length > 0 || legacyRefresh.length > 0) {
-      let clearAccess = secureAccess.length > 0;
-      if (!clearAccess && legacyAccess.length > 0 && writeSecureToken(SECURE_ACCESS_TOKEN_KEY, legacyAccess)) {
+      if (secureAccess.length === 0 && legacyAccess.length > 0 && writeSecureToken(SECURE_ACCESS_TOKEN_KEY, legacyAccess)) {
         secureAccess = legacyAccess;
-        clearAccess = true;
       }
-      let clearRefresh = secureRefresh.length > 0;
-      if (!clearRefresh && legacyRefresh.length > 0 && writeSecureToken(SECURE_REFRESH_TOKEN_KEY, legacyRefresh)) {
+      if (secureRefresh.length === 0 && legacyRefresh.length > 0 && writeSecureToken(SECURE_REFRESH_TOKEN_KEY, legacyRefresh)) {
         secureRefresh = legacyRefresh;
-        clearRefresh = true;
       }
-      if (clearAccess && legacyAccess.length > 0) {
+      if (legacyAccess.length > 0) {
         this.prefs.putSync('accessToken', '');
       }
-      if (clearRefresh && legacyRefresh.length > 0) {
+      if (legacyRefresh.length > 0) {
         this.prefs.putSync('refreshToken', '');
       }
-      if (clearAccess || clearRefresh) {
-        this.flushPrefs().catch(() => {});
-      }
+      this.flushPrefs().catch(() => {});
     }
     this.accessToken = secureAccess;
     this.refreshToken = secureRefresh;
     this.customBaseUrl = this.prefs.getSync('customBaseUrl', '') as string;
     this.pairedOrigin = this.prefs.getSync('pairedOrigin', '') as string;
-    this.allowInsecureLanHttp = (this.prefs.getSync('allowInsecureLanHttp', 'false') as string) === 'true';
+    this.allowInsecureLanHttp = BuildProfile.DEBUG && ((this.prefs.getSync('allowInsecureLanHttp', 'false') as string) === 'true');
     const formRaw = this.prefs.getSync('formIds', '[]') as string;
     try {
       const parsedForms = JSON.parse(formRaw) as Array<string>;
@@ -201,6 +199,20 @@ export class DomikiaStore implements StreamListener {
       this.formIds = [];
     }
 
+    if (!this.demoMode) {
+      this.loadLiveCachesFromPrefs();
+    }
+    this.api.setTokens(this.accessToken, this.refreshToken);
+    this.syncApiGate();
+    AppStorage.setOrCreate('domikiaDemoMode', this.demoMode);
+    AppStorage.setOrCreate('domikiaAllowInsecureLanHttp', this.allowInsecureLanHttp);
+    this.bump();
+  }
+
+  private loadLiveCachesFromPrefs(): void {
+    if (this.prefs === undefined || this.rawSnapshotObj !== undefined) {
+      return;
+    }
     const cachedSnap = this.prefs.getSync('cachedSnapshotJson', '') as string;
     if (cachedSnap.length > 0) {
       try {
@@ -237,12 +249,6 @@ export class DomikiaStore implements StreamListener {
         this.automationRuns = [];
       }
     }
-    this.api.setTokens(this.accessToken, this.refreshToken);
-    this.demoMode = (this.prefs.getSync('demoMode', 'false') as string) === 'true';
-    this.syncApiGate();
-    AppStorage.setOrCreate('domikiaDemoMode', this.demoMode);
-    AppStorage.setOrCreate('domikiaAllowInsecureLanHttp', this.allowInsecureLanHttp);
-    this.bump();
   }
 
   private bump(): void {
@@ -283,7 +289,7 @@ export class DomikiaStore implements StreamListener {
     } else if (codeNum >= 2300000 && codeNum < 2400000) {
       out = '网络连接异常，请确认当前网络后再试';
     }
-    hilog.error(0x0001, 'Domikia', '%{public}s (%d: %{public}s)', out, codeNum, rawMsg);
+    hilog.error(0x0001, 'Domikia', '%{private}s (%d: %{private}s)', out, codeNum, rawMsg);
     return out;
   }
 
@@ -302,7 +308,7 @@ export class DomikiaStore implements StreamListener {
     try {
       await this.prefs.flush();
     } catch (e) {
-      hilog.error(0x0001, 'Domikia', 'prefs flush failed: %{public}s', `${(e as Error).message ?? e}`);
+      hilog.error(0x0001, 'Domikia', 'prefs flush failed: %{private}s', `${(e as Error).message ?? e}`);
       throw new Error('偏好持久化失败，请重试');
     }
   }
@@ -319,6 +325,14 @@ export class DomikiaStore implements StreamListener {
     this.api.syncTransportGate(this.demoMode, this.modeGen, this.pairGen, this.pairedOrigin, this.allowInsecureLanHttp);
   }
 
+  getModeGen(): number {
+    return this.modeGen;
+  }
+
+  getPairGen(): number {
+    return this.pairGen;
+  }
+
   setDemoMode(enabled: boolean): void {
     if (this.demoMode === enabled) {
       return;
@@ -328,13 +342,22 @@ export class DomikiaStore implements StreamListener {
     this.syncApiGate();
     this.savePref('demoMode', enabled ? 'true' : 'false');
     AppStorage.setOrCreate('domikiaDemoMode', enabled);
+    if (this.completeTimerId >= 0) {
+      clearTimeout(this.completeTimerId);
+      this.completeTimerId = -1;
+    }
     if (enabled) {
       this.closeStream();
+      this.busyAction = false;
+      this.pendingActionKey = '';
+      this.pendingActionLabel = '';
+      this.completedActionLabel = '';
       this.demoSnapshot = buildDemoSnapshot();
       this.statusBanner = '已开启演示模式（已拦截真实控制）';
       this.pushWidgetUpdate();
       HuaweiFeatures.getInstance().stopAllLiveViews(this.getSnapshot()).catch(() => {});
     } else {
+      this.loadLiveCachesFromPrefs();
       this.statusBanner = '已恢复实时车辆数据';
     }
     this.lastError = '';
@@ -475,7 +498,7 @@ export class DomikiaStore implements StreamListener {
   }
 
   setAllowInsecureLanHttp(enabled: boolean): void {
-    if (this.demoMode || this.allowInsecureLanHttp === enabled) {
+    if (!BuildProfile.DEBUG || this.demoMode || this.allowInsecureLanHttp === enabled) {
       return;
     }
     this.allowInsecureLanHttp = enabled;
@@ -533,14 +556,49 @@ export class DomikiaStore implements StreamListener {
     return widgetObj;
   }
 
+  private async updateOneFormWithRetry(formId: string, binding: formBindingData.FormBindingData): Promise<void> {
+    try {
+      await formProvider.updateForm(formId, binding);
+    } catch (_firstErr) {
+      try {
+        await formProvider.updateForm(formId, binding);
+      } catch (e) {
+        hilog.error(0x0001, 'Domikia', 'updateForm failed: %{private}s', `${(e as Error).message ?? e}`);
+      }
+    }
+  }
+
   private pushWidgetUpdate(): void {
-    if (this.formIds.length === 0) {
-      return;
-    }
-    const binding = formBindingData.createFormBindingData(this.buildWidgetPayload());
-    for (let i = 0; i < this.formIds.length; i++) {
-      formProvider.updateForm(this.formIds[i], binding).catch(() => {});
-    }
+    const gen = ++this.widgetGen;
+    this.widgetChain = this.widgetChain.then(async () => {
+      if (gen !== this.widgetGen || this.formIds.length === 0) {
+        return;
+      }
+      const binding = formBindingData.createFormBindingData(this.buildWidgetPayload());
+      for (let i = 0; i < this.formIds.length; i++) {
+        if (gen !== this.widgetGen) {
+          return;
+        }
+        await this.updateOneFormWithRetry(this.formIds[i], binding);
+      }
+    }).catch(() => {});
+  }
+
+  pushWidgetUpdateForForm(formId: string, expectedModeGen?: number, expectedPairGen?: number): void {
+    const gen = ++this.widgetGen;
+    this.widgetChain = this.widgetChain.then(async () => {
+      if (gen !== this.widgetGen) {
+        return;
+      }
+      if (expectedModeGen !== undefined && expectedModeGen !== this.modeGen) {
+        return;
+      }
+      if (expectedPairGen !== undefined && expectedPairGen !== this.pairGen) {
+        return;
+      }
+      const binding = formBindingData.createFormBindingData(this.buildWidgetPayload());
+      await this.updateOneFormWithRetry(formId, binding);
+    }).catch(() => {});
   }
 
   triggerHaptic(durationMs: number = 22): void {
@@ -594,7 +652,15 @@ export class DomikiaStore implements StreamListener {
   }
 
   async probeNetwork(): Promise<void> {
-    this.probeResults = await this.endpoints.selectBestEndpoint(this.customBaseUrl, this.allowInsecureLanHttp);
+    if (this.demoMode) {
+      return;
+    }
+    const entryModeGen = this.modeGen;
+    const results = await this.endpoints.selectBestEndpoint(this.customBaseUrl, this.allowInsecureLanHttp);
+    if (this.demoMode || entryModeGen !== this.modeGen) {
+      return;
+    }
+    this.probeResults = results;
     this.bump();
   }
 
@@ -655,7 +721,7 @@ export class DomikiaStore implements StreamListener {
       if (!originCheck.ok || originCheck.origin.length === 0) {
         throw new Error('无法解析有效网关来源');
       }
-      const outcome = await this.api.pair(baseUrl, code, deviceName);
+      const outcome = await this.api.pair(baseUrl, code, deviceName, new LiveFence(entryModeGen, this.pairGen));
       if (this.demoMode || this.modeGen !== entryModeGen) {
         throw new Error('已切换至演示模式，已取消配对');
       }
@@ -713,12 +779,22 @@ export class DomikiaStore implements StreamListener {
     this.accessToken = '';
     this.refreshToken = '';
     this.pairedOrigin = '';
+    this.allowInsecureLanHttp = false;
+    AppStorage.setOrCreate('domikiaAllowInsecureLanHttp', false);
     this.rawSnapshotObj = undefined;
     this.snapshot = new SnapshotData();
     this.chargerRows = [];
     this.homeRows = [];
     this.automations = [];
     this.automationRuns = [];
+    if (this.completeTimerId >= 0) {
+      clearTimeout(this.completeTimerId);
+      this.completeTimerId = -1;
+    }
+    this.busyAction = false;
+    this.pendingActionKey = '';
+    this.pendingActionLabel = '';
+    this.completedActionLabel = '';
     this.api.setTokens('', '');
     this.syncApiGate();
     deleteSecureToken(SECURE_ACCESS_TOKEN_KEY);
@@ -728,6 +804,7 @@ export class DomikiaStore implements StreamListener {
     this.savePref('actionKeyPolicy', 'legacy');
     this.savePref('actionKeyVersion', '1');
     this.savePref('pairedOrigin', '');
+    this.savePref('allowInsecureLanHttp', 'false');
     this.savePref('accessToken', '');
     this.savePref('refreshToken', '');
     this.savePref('cachedSnapshotJson', '');
@@ -769,7 +846,7 @@ export class DomikiaStore implements StreamListener {
       return false;
     }
     try {
-      const next = await this.api.refresh(this.endpoints.getBaseUrl(), rt);
+      const next = await this.api.refresh(this.endpoints.getBaseUrl(), rt, new LiveFence(this.modeGen, pGen));
       if (pGen !== this.pairGen || next.accessToken.length === 0 || next.refreshToken.length === 0) {
         return false;
       }
@@ -1041,7 +1118,7 @@ export class DomikiaStore implements StreamListener {
     const wsUrl = this.endpoints.buildWsUrl(base, query);
     const httpAuthUrl = `${base}/v1/stream`;
     try {
-      const conn = await this.api.openStream(wsUrl, httpAuthUrl, new GenStreamListener(this, gen));
+      const conn = await this.api.openStream(wsUrl, httpAuthUrl, new GenStreamListener(this, gen), new LiveFence(this.modeGen, this.pairGen));
       if (gen !== this.wsGen || !this.wsWantConnected) {
         conn.close().catch(() => {});
         return;
@@ -1282,9 +1359,11 @@ export class DomikiaStore implements StreamListener {
     ensureActive();
 
     // Idempotent recovery check: if a prior attempt already committed on server, align local policy cleanly.
+    let enrolledPubHash = '';
     try {
       const remote = await this.api.fetchActionKeyStatus(base, fence);
       ensureActive();
+      enrolledPubHash = remote.actionPubHash;
       if (remote.actionKeyPolicy === 'biometric_v2' && remote.actionPubHash === bioHash) {
         this.actionKeyPolicy = remote.actionKeyPolicy;
         this.actionKeyVersion = remote.actionKeyVersion;
@@ -1301,7 +1380,10 @@ export class DomikiaStore implements StreamListener {
     ensureActive();
     const nowSec = Math.floor(Date.now() / 1000);
     if (
+      ch.challengeId.length === 0 ||
+      ch.nonce.length === 0 ||
       ch.newPubHash !== bioHash ||
+      ch.oldKeyVersion !== this.actionKeyVersion ||
       ch.expiresAt <= nowSec ||
       hasControlNewline([ch.challengeId, this.deviceId, ch.newPubHash, ch.nonce])
     ) {
@@ -1314,6 +1396,7 @@ export class DomikiaStore implements StreamListener {
       ch.oldKeyVersion,
       ch.nonce,
       ch.expiresAt,
+      enrolledPubHash,
       authTitle
     );
     ensureActive();
@@ -1520,6 +1603,12 @@ export class DomikiaStore implements StreamListener {
           throw innerErr as Error;
         }
       }
+      if (this.demoMode || entryModeGen !== this.modeGen || entryPairGen !== this.pairGen) {
+        this.pendingActionKey = '';
+        this.pendingActionLabel = '';
+        this.completedActionLabel = '';
+        return res;
+      }
       const hapticMs = (res.status === 'confirmed' || res.status === 'ok')
         ? 28
         : ((res.status === 'rejected' || res.status === 'uncertain') ? 45 : 14);
@@ -1530,9 +1619,7 @@ export class DomikiaStore implements StreamListener {
       this.completedActionLabel = doneText;
       this.scheduleCompleteClear();
       this.lastError = '';
-      if (!this.demoMode && entryModeGen === this.modeGen && entryPairGen === this.pairGen) {
-        this.syncAll(false);
-      }
+      this.syncAll(false);
       return res;
     } catch (e) {
       this.triggerHaptic(45);
@@ -1540,7 +1627,7 @@ export class DomikiaStore implements StreamListener {
       this.pendingActionLabel = '';
       this.completedActionLabel = '';
       const msg = this.formatErr(e as Object, '执行失败');
-      if (!this.demoMode) {
+      if (!this.demoMode && entryModeGen === this.modeGen && entryPairGen === this.pairGen) {
         this.lastError = msg;
         this.toastSeq++;
       }

@@ -4,11 +4,16 @@ Copyright 2026 Domikia Contributors
 This product includes software developed by the Domikia Contributors
 and licensed under the Apache License, Version 2.0 (see LICENSE).
 
-Third-Party Go Dependencies (bff/go.mod):
-See THIRD_PARTY_LICENSES for the complete verbatim copyright notices,
-permission statements, license texts, and warranty disclaimers for all 13
-statically linked Go modules (including github.com/coder/websocket,
-gopkg.in/yaml.v3, modernc.org/sqlite, and their transitive dependencies).
+Third-Party Go Standard Library, Modules & Image Notices:
+See THIRD_PARTY_LICENSES for the verbatim copyright notices, permission
+statements, license texts, and warranty disclaimers for:
+- The Go Standard Library / Runtime (BSD-3-Clause);
+- All 13 statically linked Go modules in bff/go.mod (including
+  github.com/coder/websocket, gopkg.in/yaml.v3, modernc.org/sqlite,
+  modernc.org/libc and its musl-derived COPYRIGHT-MUSL notice, and
+  transitive dependencies);
+- Alpine Linux container base-image packages (including BusyBox GPL-2.0-only,
+  musl MIT, ca-certificates, and tzdata).
 
 Binary & 3D Asset Provenance:
 See ASSETS.md for the origin, generation method, and license of all

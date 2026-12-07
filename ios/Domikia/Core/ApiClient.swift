@@ -41,15 +41,14 @@ public final class ApiClient: @unchecked Sendable {
     private var refreshHandler: (@Sendable () async -> Bool)?
 
     private let redirectBlocker = NoRedirectDelegate()
+    private let session: URLSession
 
-    private lazy var session: URLSession = {
+    public init() {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.waitsForConnectivity = false
         cfg.urlCache = nil
-        return URLSession(configuration: cfg, delegate: redirectBlocker, delegateQueue: nil)
-    }()
-
-    public init() {}
+        self.session = URLSession(configuration: cfg, delegate: redirectBlocker, delegateQueue: nil)
+    }
 
     public func setTokens(access: String, refresh: String) {
         lock.withLock {
@@ -93,10 +92,52 @@ public final class ApiClient: @unchecked Sendable {
         }
     }
 
-    private func assertTransportPolicyLocked(rawUrl: String, requirePairedOrigin: Bool) throws {
+    private enum FenceMode {
+        case none
+        case auth
+        case pair
+        case refresh
+    }
+
+    private func checkFenceLocked(_ fence: LiveFence?, mode: FenceMode) throws {
+        switch mode {
+        case .none:
+            return
+        case .auth:
+            try assertLiveFenceLocked(fence)
+        case .pair:
+            if demoBlocked {
+                throw ApiError(status: 0, code: "demo_mode_aborted", message: "已切换为演示模式，已取消配对")
+            }
+            if let fence, modeEpoch != fence.modeEpoch {
+                throw ApiError(status: 0, code: "demo_mode_aborted", message: "会话状态已变更，已取消配对")
+            }
+        case .refresh:
+            if demoBlocked {
+                throw ApiError(status: 0, code: "demo_mode_aborted", message: "已切换为演示模式，已取消令牌刷新")
+            }
+            if let fence, pairEpoch != fence.pairEpoch {
+                throw ApiError(status: 0, code: "demo_mode_aborted", message: "配对状态已变更，已取消令牌刷新")
+            }
+        }
+    }
+
+    private func assertTransportPolicyLocked(rawUrl: String, requirePairedOrigin: Bool, pairingStrict: Bool = false) throws {
         let validation = EndpointManager.validateRequestTransport(rawUrl, allowInsecureLanHttp: allowInsecureLanHttp)
         guard let origin = validation.origin else {
             throw ApiError(status: 0, code: "insecure_transport", message: validation.error ?? "不安全的网关传输协议")
+        }
+        if pairingStrict, origin.hasPrefix("http://") {
+            let comps = URLComponents(string: origin)
+            let host = comps?.host ?? ""
+            #if DEBUG
+            if !EndpointManager.isLoopbackHost(host) {
+                throw ApiError(status: 0, code: "insecure_transport", message: "设备配对仅允许 HTTPS 或本机回环调试地址")
+            }
+            #else
+            _ = host
+            throw ApiError(status: 0, code: "insecure_transport", message: "设备配对仅允许 HTTPS 传输")
+            #endif
         }
         if requirePairedOrigin {
             guard !pairedOrigin.isEmpty, origin == pairedOrigin else {
@@ -126,13 +167,14 @@ public final class ApiClient: @unchecked Sendable {
         withAuth: Bool,
         timeoutSec: TimeInterval,
         liveFence: LiveFence? = nil,
-        requirePairedOrigin: Bool = false
+        requirePairedOrigin: Bool = false,
+        fenceMode: FenceMode = .auth,
+        pairingStrict: Bool = false
     ) async throws -> (status: Int, body: Data) {
+        let effectiveFenceMode: FenceMode = withAuth ? .auth : fenceMode
         try lock.withLock {
-            try assertTransportPolicyLocked(rawUrl: fullUrl, requirePairedOrigin: withAuth || requirePairedOrigin)
-            if withAuth {
-                try assertLiveFenceLocked(liveFence)
-            }
+            try assertTransportPolicyLocked(rawUrl: fullUrl, requirePairedOrigin: withAuth || requirePairedOrigin, pairingStrict: pairingStrict)
+            try checkFenceLocked(liveFence, mode: effectiveFenceMode)
         }
         guard let url = URL(string: fullUrl) else {
             throw ApiError(status: 0, code: "bad_url", message: "无效网关地址")
@@ -152,13 +194,13 @@ public final class ApiClient: @unchecked Sendable {
             req.setValue("DPoP \(tok)", forHTTPHeaderField: "Authorization")
         }
 
-        if withAuth {
+        if effectiveFenceMode != .none {
             let taskBox = LockedTaskBox()
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { cont in
                     do {
                         try lock.withLock {
-                            try assertLiveFenceLocked(liveFence)
+                            try checkFenceLocked(liveFence, mode: effectiveFenceMode)
                             let t = session.dataTask(with: req) { data, resp, err in
                                 if let err {
                                     cont.resume(throwing: err)
@@ -220,7 +262,7 @@ public final class ApiClient: @unchecked Sendable {
         return resp.body
     }
 
-    public func pair(baseUrl: String, code: String, deviceName: String) async throws -> PairOutcome {
+    public func pair(baseUrl: String, code: String, deviceName: String, liveFence: LiveFence? = nil) async throws -> PairOutcome {
         let keys = try DomikiaKeychainCrypto.shared.ensureAndExportDeviceKeys()
         let pairObj: [String: String] = [
             "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -231,7 +273,17 @@ public final class ApiClient: @unchecked Sendable {
             "actionKeyPolicy": keys.actionKeyPolicy,
         ]
         let payload = try JSONSerialization.data(withJSONObject: pairObj)
-        let resp = try await requestRaw(method: "POST", fullUrl: "\(baseUrl)/v1/pair", body: payload, withAuth: false, timeoutSec: 8.0)
+        let fence = liveFence ?? currentLiveFence()
+        let resp = try await requestRaw(
+            method: "POST",
+            fullUrl: "\(baseUrl)/v1/pair",
+            body: payload,
+            withAuth: false,
+            timeoutSec: 8.0,
+            liveFence: fence,
+            fenceMode: .pair,
+            pairingStrict: true
+        )
         guard (200 ..< 300).contains(resp.status) else {
             throw parseApiError(status: resp.status, data: resp.body)
         }
@@ -305,9 +357,19 @@ public final class ApiClient: @unchecked Sendable {
         return out
     }
 
-    public func refresh(baseUrl: String, currentRefreshToken: String) async throws -> RefreshOutcome {
+    public func refresh(baseUrl: String, currentRefreshToken: String, liveFence: LiveFence? = nil) async throws -> RefreshOutcome {
         let payload = try JSONSerialization.data(withJSONObject: ["refreshToken": currentRefreshToken])
-        let resp = try await requestRaw(method: "POST", fullUrl: "\(baseUrl)/v1/session/refresh", body: payload, withAuth: false, timeoutSec: 6.0, requirePairedOrigin: true)
+        let fence = liveFence ?? currentLiveFence()
+        let resp = try await requestRaw(
+            method: "POST",
+            fullUrl: "\(baseUrl)/v1/session/refresh",
+            body: payload,
+            withAuth: false,
+            timeoutSec: 6.0,
+            liveFence: fence,
+            requirePairedOrigin: true,
+            fenceMode: .refresh
+        )
         guard (200 ..< 300).contains(resp.status) else {
             throw parseApiError(status: resp.status, data: resp.body)
         }
@@ -463,38 +525,44 @@ public final class ApiClient: @unchecked Sendable {
             }
             let tok = currentAccessToken()
             let proof = try DomikiaKeychainCrypto.shared.buildDPoPProof(method: "GET", fullUrl: fullUrl, accessToken: tok)
-            try assertLiveFence(fence)
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30.0)
             req.httpMethod = "GET"
             req.setValue(proof, forHTTPHeaderField: "DPoP")
             req.setValue("DPoP \(tok)", forHTTPHeaderField: "Authorization")
 
-            let (bytes, resp) = try await session.bytes(for: req)
-            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            let expectedLen = resp.expectedContentLength
-            if expectedLen > Int64(maxAssetBytes) {
-                throw ApiError(status: 413, code: "asset_too_large", message: "模型文件超过 64MB 安全限制")
-            }
-            guard (200 ..< 300).contains(status) else {
-                var errData = Data()
-                for try await b in bytes {
-                    errData.append(b)
-                    if errData.count >= 16 * 1024 { break }
+            let taskBox = LockedTaskBox()
+            let streamDel = StreamingAssetDelegate(maxBytes: maxAssetBytes) { [weak self] in
+                guard let self else {
+                    throw CancellationError()
                 }
-                return (status, errData)
+                try self.assertLiveFence(fence)
             }
-            var out = Data()
-            if expectedLen > 0 && expectedLen <= Int64(maxAssetBytes) {
-                out.reserveCapacity(Int(expectedLen))
-            }
-            for try await chunk in bytes {
-                try assertLiveFence(fence)
-                out.append(chunk)
-                if out.count > maxAssetBytes {
-                    throw ApiError(status: 413, code: "asset_too_large", message: "模型下载大小超过 64MB 限制")
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.waitsForConnectivity = false
+            cfg.urlCache = nil
+            let dlSession = URLSession(configuration: cfg, delegate: streamDel, delegateQueue: nil)
+            defer { dlSession.finishTasksAndInvalidate() }
+
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { cont in
+                    streamDel.setContinuation(cont)
+                    do {
+                        try lock.withLock {
+                            try assertTransportPolicyLocked(rawUrl: fullUrl, requirePairedOrigin: true)
+                            try assertLiveFenceLocked(fence)
+                            let t = dlSession.dataTask(with: req)
+                            if !taskBox.bind(t) {
+                                throw CancellationError()
+                            }
+                            t.resume()
+                        }
+                    } catch {
+                        streamDel.failEarly(error)
+                    }
                 }
+            } onCancel: {
+                taskBox.cancel()
             }
-            return (status, out)
         }
 
         var resp = try await fetchStreamOnce()
@@ -515,9 +583,10 @@ public final class ApiClient: @unchecked Sendable {
         return resp.data
     }
 
-    public func openStream(wsUrl: String, httpAuthUrl: String, listener: StreamListener) throws -> URLSessionWebSocketTask {
+    public func openStream(wsUrl: String, httpAuthUrl: String, listener: StreamListener, liveFence: LiveFence? = nil) throws -> URLSessionWebSocketTask {
+        let fence = liveFence ?? currentLiveFence()
         try lock.withLock {
-            try assertLiveFenceLocked(nil)
+            try assertLiveFenceLocked(fence)
             try assertTransportPolicyLocked(rawUrl: wsUrl, requirePairedOrigin: true)
             try assertTransportPolicyLocked(rawUrl: httpAuthUrl, requirePairedOrigin: true)
         }
@@ -535,7 +604,16 @@ public final class ApiClient: @unchecked Sendable {
         let wsSession = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         let task = wsSession.webSocketTask(with: req)
         delegate.bind(session: wsSession, task: task)
-        task.resume()
+        do {
+            try lock.withLock {
+                try assertLiveFenceLocked(fence)
+                task.resume()
+            }
+        } catch {
+            task.cancel(with: .goingAway, reason: nil)
+            wsSession.finishTasksAndInvalidate()
+            throw error
+        }
         receiveLoop(task: task, listener: listener)
         return task
     }
@@ -642,5 +720,124 @@ final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sen
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         completionHandler(nil)
+    }
+}
+
+private final class StreamingAssetDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let maxBytes: Int
+    private let fenceCheck: @Sendable () throws -> Void
+    private var cont: CheckedContinuation<(status: Int, data: Data), Error>?
+    private var statusCode: Int = 0
+    private var buffer = Data()
+    private var finished = false
+
+    init(maxBytes: Int, fenceCheck: @escaping @Sendable () throws -> Void) {
+        self.maxBytes = maxBytes
+        self.fenceCheck = fenceCheck
+    }
+
+    func setContinuation(_ cont: CheckedContinuation<(status: Int, data: Data), Error>) {
+        lock.withLock {
+            self.cont = cont
+        }
+    }
+
+    func failEarly(_ error: Error) {
+        finish(throwing: error)
+    }
+
+    private func finish(returning value: (status: Int, data: Data)? = nil, throwing err: Error? = nil) {
+        let c: CheckedContinuation<(status: Int, data: Data), Error>? = lock.withLock {
+            guard !finished else { return nil }
+            finished = true
+            let current = cont
+            cont = nil
+            return current
+        }
+        if let err {
+            c?.resume(throwing: err)
+        } else if let value {
+            c?.resume(returning: value)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        do {
+            try fenceCheck()
+        } catch {
+            completionHandler(.cancel)
+            finish(throwing: error)
+            return
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let expected = response.expectedContentLength
+        if (200 ..< 300).contains(status), expected > Int64(maxBytes) {
+            completionHandler(.cancel)
+            finish(throwing: ApiError(status: 413, code: "asset_too_large", message: "模型文件超过 64MB 安全限制"))
+            return
+        }
+        lock.withLock {
+            statusCode = status
+            if (200 ..< 300).contains(status), expected > 0, expected <= Int64(maxBytes) {
+                buffer.reserveCapacity(Int(expected))
+            }
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        do {
+            try fenceCheck()
+        } catch {
+            dataTask.cancel()
+            finish(throwing: error)
+            return
+        }
+        let overflow: Bool = lock.withLock {
+            let cap = (200 ..< 300).contains(statusCode) ? maxBytes : 16 * 1024
+            if buffer.count + data.count > cap {
+                if (200 ..< 300).contains(statusCode) {
+                    return true
+                }
+                let remain = max(0, cap - buffer.count)
+                if remain > 0 {
+                    buffer.append(data.prefix(remain))
+                }
+                return false
+            }
+            buffer.append(data)
+            return false
+        }
+        if overflow {
+            dataTask.cancel()
+            finish(throwing: ApiError(status: 413, code: "asset_too_large", message: "模型下载大小超过 64MB 限制"))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            finish(throwing: error)
+            return
+        }
+        let result: (Int, Data) = lock.withLock {
+            (statusCode, buffer)
+        }
+        finish(returning: result)
     }
 }

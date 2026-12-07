@@ -21,7 +21,7 @@ services:
       # Keep demo pairings isolated from live volumes.
       - domikia_demo_data:/data
       # For live Home Assistant mode, mount ./config.yaml:/data/config.yaml:ro, pass DOMIKIA_HA_TOKEN,
-      # use a separate live data volume, and remove the --demo flag in command below:
+      # use a separate live data volume, and replace command below with: ["--config", "/data/config.yaml"]
       # - ./config.yaml:/data/config.yaml:ro
       # - domikia_live_data:/data
     # Quick standalone demo without Home Assistant (admin stays on container loopback 127.0.0.1:8091):

@@ -312,6 +312,8 @@ func (e *Engine) ValidateAndSave(actorDeviceID string, dto RuleDTO, isCreate boo
 	}
 	if prev.OwnerDeviceID != "" {
 		dto.OwnerDeviceID = prev.OwnerDeviceID
+	} else if actor != "" {
+		dto.OwnerDeviceID = actor
 	}
 	dto.CreatedAt = prev.CreatedAt
 	dto.LastTriggeredAt = prev.LastTriggeredAt
@@ -323,8 +325,8 @@ func (e *Engine) ValidateAndSave(actorDeviceID string, dto RuleDTO, isCreate boo
 	if err != nil {
 		return RuleDTO{}, err
 	}
-	if err := e.store.UpsertAutomation(rec); err != nil {
-		return RuleDTO{}, err
+	if err := e.store.UpdateAutomationOwned(rec, actor, prev.Version); err != nil {
+		return RuleDTO{}, mapStoreErr(err)
 	}
 	saved, err := e.store.GetAutomation(dto.ID)
 	if err != nil {
@@ -333,32 +335,27 @@ func (e *Engine) ValidateAndSave(actorDeviceID string, dto RuleDTO, isCreate boo
 	return recordToDTO(saved)
 }
 
+func mapStoreErr(err error) error {
+	if errors.Is(err, store.ErrForbidden) {
+		return &commands.ActionError{HTTPStatus: 403, Code: "forbidden", Message: "无权修改其他设备创建的自动化规则"}
+	}
+	if errors.Is(err, store.ErrRuleConflict) {
+		return &commands.ActionError{HTTPStatus: 409, Code: "rule_conflict", Message: "自动化规则已被并发修改，请刷新后再试"}
+	}
+	return err
+}
+
 func (e *Engine) ToggleRule(actorDeviceID, id string, enabled bool) (RuleDTO, error) {
-	prev, err := e.store.GetAutomation(id)
-	if err != nil {
-		return RuleDTO{}, err
-	}
 	actor := strings.TrimSpace(actorDeviceID)
-	if prev.OwnerDeviceID != "" && prev.OwnerDeviceID != actor {
-		return RuleDTO{}, &commands.ActionError{HTTPStatus: 403, Code: "forbidden", Message: "无权修改其他设备创建的自动化规则"}
-	}
 	rec, err := e.store.SetAutomationEnabledWithOwner(id, actor, enabled, e.nowFn())
 	if err != nil {
-		return RuleDTO{}, err
+		return RuleDTO{}, mapStoreErr(err)
 	}
 	return recordToDTO(rec)
 }
 
 func (e *Engine) DeleteRule(actorDeviceID, id string) error {
-	prev, err := e.store.GetAutomation(id)
-	if err != nil {
-		return err
-	}
-	actor := strings.TrimSpace(actorDeviceID)
-	if prev.OwnerDeviceID != "" && prev.OwnerDeviceID != actor {
-		return &commands.ActionError{HTTPStatus: 403, Code: "forbidden", Message: "无权删除其他设备创建的自动化规则"}
-	}
-	return e.store.DeleteAutomation(id)
+	return mapStoreErr(e.store.DeleteAutomationOwned(id, strings.TrimSpace(actorDeviceID)))
 }
 
 func (e *Engine) RunRuleNow(ctx context.Context, actorDeviceID, id string, dryRun bool) (RunResult, error) {
@@ -410,8 +407,8 @@ func (e *Engine) EvaluateTick(ctx context.Context, nowUnix int64) int {
 	vehSnap, hasVeh := e.proj.Module("vehicle.primary")
 	chgSnap, hasChg := e.proj.Module("charger.primary")
 
-	curHome, okHome := freshBool(vehSnap, hasVeh, "home", nowUnix, true)
-	curPlugged, okPlugged := freshBool(chgSnap, hasChg, "plugged", nowUnix, false)
+	curHome, okHome := freshHomeBool(vehSnap, hasVeh, nowUnix)
+	curPlugged, okPlugged := freshPluggedBool(chgSnap, hasChg, nowUnix)
 	curOutTemp, okOutTemp := freshFloat(vehSnap, hasVeh, "outsideTempC", nowUnix, true)
 	curCabTemp, okCabTemp := freshFloat(vehSnap, hasVeh, "cabinTempC", nowUnix, true)
 	curSoc, okSoc := freshFloat(vehSnap, hasVeh, "socPct", nowUnix, true)
@@ -554,7 +551,7 @@ func (e *Engine) executeRuleActions(ctx context.Context, actorID string, dto Rul
 	parts := make([]string, 0, len(dto.Actions))
 	okCount := 0
 	for _, a := range dto.Actions {
-		msg, err := e.exec.ExecuteAutomated(ctx, actorID, a.ResourceID, a.ActionID, a.Params, dryRun)
+		msg, err := e.exec.ExecuteAutomatedOwned(ctx, actorID, dto.OwnerDeviceID, a.ResourceID, a.ActionID, a.Params, dryRun)
 		label := a.Label
 		if label == "" {
 			label = a.ResourceID + "." + a.ActionID
@@ -631,7 +628,7 @@ func (e *Engine) checkConditions(conds []ConditionSpec, nowUnix int64) (bool, st
 				return false, "车辆未处于落锁状态"
 			}
 		case "plugged":
-			v, ok := freshBool(chgSnap, hasChg, "plugged", nowUnix, false)
+			v, ok := freshPluggedBool(chgSnap, hasChg, nowUnix)
 			if !ok || !v {
 				return false, "家充桩未插枪"
 			}
@@ -877,6 +874,14 @@ func freshHomeBool(mod projection.ModuleSnapshot, hasMod bool, nowUnix int64) (b
 		return false, false
 	}
 	return v, true
+}
+
+func freshPluggedBool(mod projection.ModuleSnapshot, hasMod bool, nowUnix int64) (bool, bool) {
+	known, _ := mod.Data["pluggedKnown"].(bool)
+	if !known {
+		return false, false
+	}
+	return freshBool(mod, hasMod, "plugged", nowUnix, true)
 }
 
 func freshBool(mod projection.ModuleSnapshot, hasMod bool, key string, nowUnix int64, requireMeasured bool) (bool, bool) {

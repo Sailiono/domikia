@@ -193,6 +193,9 @@ func (e *Engine) OnDirectVehicle(snap provider.VehicleSnapshot) {
 	if e.directCharger != nil {
 		chgStale = !e.directCharger.Connected
 		chgObservedAt = e.directCharger.ObservedAt
+	} else if e.cfg.DirectCharger.Enabled {
+		chgStale = true
+		chgObservedAt = 0
 	}
 	e.applyModuleUpdateLocked(e.cfg.Resources.Charger.ID, chgObservedAt, chg.data, chg.measuredAt, chgStale, chargerControlKeys)
 }
@@ -205,9 +208,6 @@ func (e *Engine) OnDirectCharger(snap charger.Snapshot) {
 	e.directCharger = &cp
 	now := e.nowFn()
 	chgObservedAt := cp.ObservedAt
-	if chgObservedAt <= 0 {
-		chgObservedAt = now
-	}
 
 	chg := e.projectChargerLocked()
 	e.applyModuleUpdateLocked(e.cfg.Resources.Charger.ID, chgObservedAt, chg.data, chg.measuredAt, !snap.Connected, chargerControlKeys)
@@ -489,6 +489,9 @@ func (e *Engine) reprojectAllLocked(now int64, recomputeEnergy, forceAll bool) {
 	if e.directVehicle != nil {
 		vehStale = !e.directVehicle.Connected
 		vehObservedAt = e.directVehicle.ReceivedAt
+	} else if e.cfg.DirectVehicle.Enabled {
+		vehStale = true
+		vehObservedAt = 0
 	}
 	e.applyModuleUpdateLocked(e.cfg.Resources.Vehicle.ID, vehObservedAt, veh.data, veh.measuredAt, vehStale, vehicleControlKeys)
 
@@ -498,6 +501,9 @@ func (e *Engine) reprojectAllLocked(now int64, recomputeEnergy, forceAll bool) {
 	if e.directCharger != nil {
 		chgStale = !e.directCharger.Connected
 		chgObservedAt = e.directCharger.ObservedAt
+	} else if e.cfg.DirectCharger.Enabled {
+		chgStale = true
+		chgObservedAt = 0
 	}
 	e.applyModuleUpdateLocked(e.cfg.Resources.Charger.ID, chgObservedAt, chg.data, chg.measuredAt, chgStale, chargerControlKeys)
 
@@ -543,15 +549,16 @@ func (e *Engine) haHomeWithMeasuredAtLocked(trackerID string) (any, any) {
 	if home == nil {
 		return nil, nil
 	}
-	if ts := parseTimestamp(trEnt.LastUpdated); ts != nil {
+	ts := parseTimestamp(trEnt.LastUpdated)
+	if ts == nil {
+		ts = parseTimestamp(trEnt.LastChanged)
+	}
+	if ts != nil {
 		t := *ts
 		if e.haTrackerObservedAt > 0 && e.haTrackerObservedAt < t {
 			t = e.haTrackerObservedAt
 		}
 		return home, t
-	}
-	if e.haTrackerObservedAt > 0 {
-		return home, e.haTrackerObservedAt
 	}
 	return home, nil
 }
@@ -852,6 +859,9 @@ func (e *Engine) projectChargerLocked() projectedModule {
 		}
 		corePresent = true
 		ts := parseTimestamp(stEnt.LastUpdated)
+		if ts == nil {
+			ts = parseTimestamp(stEnt.LastChanged)
+		}
 		if ts == nil {
 			measuredAt = nil
 			break

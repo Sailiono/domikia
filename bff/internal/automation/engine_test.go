@@ -357,4 +357,29 @@ func TestStaleHALocationRejectedUnderFreshProviderAndOwnershipEnforced(t *testin
 	if err := eng2.DeleteRule("dev_owner_a", "rule_home_cond"); err != nil {
 		t.Fatalf("expected owner delete to succeed, got %v", err)
 	}
+
+	// Verify geofence edge trigger rejects stale HA tracker even with fresh mobility telemetry
+	_, err = eng2.ValidateAndSave("dev_owner_a", RuleDTO{
+		ID:          "rule_geo_stale_ha",
+		Name:        "围栏陈旧检查",
+		Enabled:     true,
+		Trigger:     TriggerSpec{Kind: "geofence", Zone: "away"},
+		Actions:     []ActionSpec{{ResourceID: "vehicle.primary", ActionID: "sentry_on"}},
+		CooldownSec: 600,
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Prime valid away->home transition with stale tracker (last_changed 700s ago)
+	proj2.OnEntitySnapshot(map[string]ha.EntityState{
+		"device_tracker.ev": {
+			EntityID:    "device_tracker.ev",
+			State:       "not_home",
+			LastUpdated: time.Unix(now-700, 0).UTC().Format(time.RFC3339),
+		},
+	})
+	eng2.EvaluateTick(context.Background(), now)
+	if vehCmd.count() != 0 {
+		t.Fatalf("stale HA tracker must not trigger geofence, got %d calls", vehCmd.count())
+	}
 }

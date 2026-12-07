@@ -318,7 +318,7 @@ func TestAdminUIAndCSRFProtection(t *testing.T) {
 }
 
 func TestSecurityPoliciesKeySeparationCIDRProxyAndAdminToken(t *testing.T) {
-	t.Setenv("DOMIKIA_ADMIN_TOKEN", "top-secret-admin-tok")
+	t.Setenv("DOMIKIA_ADMIN_TOKEN", "short-tok")
 	cfg := config.Config{
 		Server: config.ServerConfig{
 			AppListen:       "127.0.0.1:8090",
@@ -332,6 +332,10 @@ func TestSecurityPoliciesKeySeparationCIDRProxyAndAdminToken(t *testing.T) {
 	if err := cfg.NormalizeAndValidate(); err != nil {
 		t.Fatal(err)
 	}
+	if cfg.ResolveAdminToken() != "" {
+		t.Fatalf("expected env admin token shorter than 32 chars to fail closed")
+	}
+	t.Setenv("DOMIKIA_ADMIN_TOKEN", "top-secret-admin-token-0123456789")
 	st, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -350,7 +354,7 @@ func TestSecurityPoliciesKeySeparationCIDRProxyAndAdminToken(t *testing.T) {
 	}
 
 	codeReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8091/admin/v1/pairing-codes", strings.NewReader(`{"deviceName":"Phone"}`))
-	codeReq.Header.Set("Authorization", "Bearer top-secret-admin-tok")
+	codeReq.Header.Set("Authorization", "Bearer top-secret-admin-token-0123456789")
 	codeRec := httptest.NewRecorder()
 	srv.AdminHandler().ServeHTTP(codeRec, codeReq)
 	if codeRec.Code != http.StatusOK {

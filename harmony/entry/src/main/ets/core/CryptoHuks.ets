@@ -647,12 +647,18 @@ export async function signActionKeyRotation(
   oldKeyVersion: number,
   nonce: string,
   expiresAt: number,
+  enrolledPubHash: string = '',
   authTitle: string = '激活人脸/指纹高危控车密钥'
 ): Promise<RotationSignatures> {
   const canonical = `domikia-action-key-rotate-v1\nrotate\n${challengeId}\n${deviceId}\n${newPubHash}\n${oldKeyVersion}\n${nonce}\n${expiresAt}`;
   const msgBytes = utf8Encode(canonical);
-  const oldRaw = await signWithHuks(ACTION_KEY_ALIAS, msgBytes);
   const newRaw = await signWithBioActionKey(msgBytes, authTitle);
+  let oldRaw: Uint8Array;
+  if (enrolledPubHash.length > 0 && enrolledPubHash === await getBioActionPubHashHex()) {
+    oldRaw = newRaw;
+  } else {
+    oldRaw = await signWithHuks(ACTION_KEY_ALIAS, msgBytes);
+  }
   const out = new RotationSignatures();
   out.oldSignature = base64UrlEncode(derToP1363(oldRaw));
   out.newSignature = base64UrlEncode(derToP1363(newRaw));

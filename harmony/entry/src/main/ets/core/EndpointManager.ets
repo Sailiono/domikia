@@ -1,4 +1,5 @@
 import { http } from '@kit.NetworkKit';
+import BuildProfile from 'BuildProfile';
 import { PathProbeResult } from './Models';
 
 export class GatewayValidationResult {
@@ -22,7 +23,7 @@ export class EndpointManager {
 
   static isPrivateLanHost(rawHost: string): boolean {
     const h = rawHost.toLowerCase();
-    if (EndpointManager.isLoopbackHost(h) || h.endsWith('.local')) {
+    if (EndpointManager.isLoopbackHost(h)) {
       return true;
     }
     const parts = h.split('.');
@@ -31,7 +32,7 @@ export class EndpointManager {
     }
     const nums: Array<number> = [];
     for (let i = 0; i < 4; i++) {
-      if (!/^\d{1,3}$/.test(parts[i])) {
+      if (!/^(0|[1-9]\d{0,2})$/.test(parts[i])) {
         return false;
       }
       const n = Number(parts[i]);
@@ -151,12 +152,13 @@ export class EndpointManager {
       }
     }
 
+    const effectiveAllowLan = BuildProfile.DEBUG && allowInsecureLanHttp;
     let normScheme = '';
     if (rawScheme === 'https' || (allowWs && rawScheme === 'wss')) {
       normScheme = 'https';
     } else if (rawScheme === 'http' || (allowWs && rawScheme === 'ws')) {
-      if (!EndpointManager.isLoopbackHost(host) && !(allowInsecureLanHttp && EndpointManager.isPrivateLanHost(host))) {
-        out.error = '已禁用非回环明文 HTTP；请使用 HTTPS，或在开发测试时显式允许局域网 HTTP';
+      if (!EndpointManager.isLoopbackHost(host) && !(effectiveAllowLan && EndpointManager.isPrivateLanHost(host))) {
+        out.error = '已禁用非回环明文 HTTP；请使用 HTTPS';
         return out;
       }
       normScheme = 'http';
@@ -180,6 +182,27 @@ export class EndpointManager {
 
   static validateRequestTransport(fullUrl: string, allowInsecureLanHttp: boolean): GatewayValidationResult {
     return EndpointManager.parseAuthorityAndRest(fullUrl, false, true, allowInsecureLanHttp);
+  }
+
+  static validatePairingTransport(fullUrl: string): GatewayValidationResult {
+    const res = EndpointManager.parseAuthorityAndRest(fullUrl, false, false, false);
+    if (!res.ok) {
+      return res;
+    }
+    if (res.origin.startsWith('http://')) {
+      const after = res.origin.slice(7);
+      const host = after.startsWith('[')
+        ? after.slice(1, Math.max(1, after.indexOf(']'))).toLowerCase()
+        : after.split(':')[0].toLowerCase();
+      if (!BuildProfile.DEBUG || !EndpointManager.isLoopbackHost(host)) {
+        const denied = new GatewayValidationResult();
+        denied.error = BuildProfile.DEBUG
+          ? '设备配对仅允许 HTTPS 或本机回环调试地址'
+          : '设备配对仅允许 HTTPS 传输';
+        return denied;
+      }
+    }
+    return res;
   }
 
   getBaseUrl(): string {

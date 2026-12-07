@@ -38,6 +38,7 @@ export class HuaweiFeatures {
   private liveViewBlockedByEntitlement: boolean = false;
   private liveViewStatusText: string = '检测中';
   private liveViewGen: number = 0;
+  private liveViewQueue: Promise<void> = Promise.resolve();
   private sequence: number = 1;
 
   private readonly operatingCb: Callback<motion.OperatingHandStatus> = (status: motion.OperatingHandStatus) => {
@@ -378,18 +379,111 @@ export class HuaweiFeatures {
     return lv;
   }
 
+  private enqueueLiveViewOp(op: () => Promise<void>): Promise<void> {
+    const next = this.liveViewQueue.then(op, op);
+    this.liveViewQueue = next.catch(() => {});
+    return next;
+  }
+
+  private enqueueLiveViewString(op: () => Promise<string>): Promise<string> {
+    const next = this.liveViewQueue.then(op, op);
+    this.liveViewQueue = next.then(() => {}, () => {});
+    return next;
+  }
+
   async syncChargingLiveView(snap: SnapshotData): Promise<void> {
     if (this.liveViewBlockedByEntitlement) {
       return;
     }
     const gen = this.liveViewGen;
-    if (snap.charger.charging) {
-      const wa = await this.buildClickWantAgent();
-      if (gen !== this.liveViewGen) {
+    await this.enqueueLiveViewOp(async () => {
+      if (gen !== this.liveViewGen || this.liveViewBlockedByEntitlement) {
         return;
       }
+      if (snap.charger.charging) {
+        const wa = await this.buildClickWantAgent();
+        if (gen !== this.liveViewGen) {
+          return;
+        }
+        const lv = this.buildChargingLiveView(snap, wa, false);
+        try {
+          if (this.liveViewActive) {
+            await liveViewManager.updateLiveView(lv);
+          } else {
+            await liveViewManager.startLiveView(lv);
+          }
+          if (gen !== this.liveViewGen) {
+            try {
+              await liveViewManager.stopLiveView(lv);
+            } catch (_stopErr) {
+            }
+            return;
+          }
+          this.liveViewActive = true;
+          this.liveViewStatusText = '实况窗运行中';
+          AppStorage.setOrCreate('liveViewStatusText', this.liveViewStatusText);
+        } catch (e) {
+          if (gen !== this.liveViewGen) {
+            return;
+          }
+          this.handleLiveViewError('syncChargingLiveView', e as Object);
+        }
+        return;
+      }
+
+      if (this.liveViewActive) {
+        const wa = await this.buildClickWantAgent();
+        if (gen !== this.liveViewGen) {
+          return;
+        }
+        const lv = this.buildChargingLiveView(snap, wa, false);
+        try {
+          await liveViewManager.stopLiveView(lv);
+        } catch (_e) {
+        }
+        this.liveViewActive = false;
+        this.liveViewStatusText = '系统已开启（充电时激活）';
+        AppStorage.setOrCreate('liveViewStatusText', this.liveViewStatusText);
+      }
+    });
+  }
+
+  async stopAllLiveViews(snap: SnapshotData): Promise<void> {
+    this.liveViewGen++;
+    await this.enqueueLiveViewOp(async () => {
+      const wa = await this.buildClickWantAgent();
       const lv = this.buildChargingLiveView(snap, wa, false);
       try {
+        await liveViewManager.stopLiveView(lv);
+      } catch (_e) {
+      }
+      this.liveViewActive = false;
+      this.liveViewStatusText = '系统已开启（充电时激活）';
+      AppStorage.setOrCreate('liveViewStatusText', this.liveViewStatusText);
+    });
+  }
+
+  async triggerTestLiveView(snap: SnapshotData): Promise<string> {
+    const gen = this.liveViewGen;
+    return await this.enqueueLiveViewString(async () => {
+      if (gen !== this.liveViewGen) {
+        return '已取消实况窗预览';
+      }
+      try {
+        const enabled = await liveViewManager.isLiveViewEnabled();
+        if (gen !== this.liveViewGen) {
+          return '已取消实况窗预览';
+        }
+        if (!enabled) {
+          this.liveViewStatusText = '系统设置中未开启实况窗';
+          AppStorage.setOrCreate('liveViewStatusText', this.liveViewStatusText);
+          return this.liveViewStatusText;
+        }
+        const wa = await this.buildClickWantAgent();
+        if (gen !== this.liveViewGen) {
+          return '已取消实况窗预览';
+        }
+        const lv = this.buildChargingLiveView(snap, wa, true);
         if (this.liveViewActive) {
           await liveViewManager.updateLiveView(lv);
         } else {
@@ -400,89 +494,20 @@ export class HuaweiFeatures {
             await liveViewManager.stopLiveView(lv);
           } catch (_stopErr) {
           }
-          return;
+          return '已取消实况窗预览';
         }
         this.liveViewActive = true;
-        this.liveViewStatusText = '实况窗运行中';
-        AppStorage.setOrCreate('liveViewStatusText', this.liveViewStatusText);
-      } catch (e) {
-        if (gen !== this.liveViewGen) {
-          return;
-        }
-        this.handleLiveViewError('syncChargingLiveView', e as Object);
-      }
-      return;
-    }
-
-    if (this.liveViewActive) {
-      const wa = await this.buildClickWantAgent();
-      if (gen !== this.liveViewGen) {
-        return;
-      }
-      const lv = this.buildChargingLiveView(snap, wa, false);
-      try {
-        await liveViewManager.stopLiveView(lv);
-      } catch (_e) {
-      }
-      this.liveViewActive = false;
-      this.liveViewStatusText = '系统已开启（充电时激活）';
-      AppStorage.setOrCreate('liveViewStatusText', this.liveViewStatusText);
-    }
-  }
-
-  async stopAllLiveViews(snap: SnapshotData): Promise<void> {
-    this.liveViewGen++;
-    const wa = await this.buildClickWantAgent();
-    const lv = this.buildChargingLiveView(snap, wa, false);
-    try {
-      await liveViewManager.stopLiveView(lv);
-    } catch (_e) {
-    }
-    this.liveViewActive = false;
-    this.liveViewStatusText = '系统已开启（充电时激活）';
-    AppStorage.setOrCreate('liveViewStatusText', this.liveViewStatusText);
-  }
-
-  async triggerTestLiveView(snap: SnapshotData): Promise<string> {
-    const gen = this.liveViewGen;
-    try {
-      const enabled = await liveViewManager.isLiveViewEnabled();
-      if (gen !== this.liveViewGen) {
-        return '已取消实况窗预览';
-      }
-      if (!enabled) {
-        this.liveViewStatusText = '系统设置中未开启实况窗';
+        this.liveViewBlockedByEntitlement = false;
+        this.liveViewStatusText = '预览已发送至实况窗';
         AppStorage.setOrCreate('liveViewStatusText', this.liveViewStatusText);
         return this.liveViewStatusText;
-      }
-      const wa = await this.buildClickWantAgent();
-      if (gen !== this.liveViewGen) {
-        return '已取消实况窗预览';
-      }
-      const lv = this.buildChargingLiveView(snap, wa, true);
-      if (this.liveViewActive) {
-        await liveViewManager.updateLiveView(lv);
-      } else {
-        await liveViewManager.startLiveView(lv);
-      }
-      if (gen !== this.liveViewGen) {
-        try {
-          await liveViewManager.stopLiveView(lv);
-        } catch (_stopErr) {
+      } catch (e) {
+        if (gen !== this.liveViewGen) {
+          return '已取消实况窗预览';
         }
-        return '已取消实况窗预览';
+        return this.handleLiveViewError('triggerTestLiveView', e as Object);
       }
-      this.liveViewActive = true;
-      this.liveViewBlockedByEntitlement = false;
-      this.liveViewStatusText = '预览已发送至实况窗';
-      AppStorage.setOrCreate('liveViewStatusText', this.liveViewStatusText);
-      return this.liveViewStatusText;
-    } catch (e) {
-      if (gen !== this.liveViewGen) {
-        return '已取消实况窗预览';
-      }
-      return this.handleLiveViewError('triggerTestLiveView', e as Object);
-    }
+    });
   }
 
   private handleLiveViewError(op: string, e: Object): string {
@@ -509,7 +534,7 @@ export class HuaweiFeatures {
     const code = numVal(rec, 'code', 0);
     const msg = strVal(rec, 'message', e instanceof Error ? e.message : '未知错误');
     const summary = code !== 0 ? `${op} [${code}] ${msg}` : `${op}: ${msg}`;
-    hilog.warn(DOMAIN, 'Domikia', '%{public}s', summary);
+    hilog.warn(DOMAIN, 'Domikia', '%{private}s', summary);
     return code !== 0 ? `[${code}] ${msg}` : msg;
   }
 }

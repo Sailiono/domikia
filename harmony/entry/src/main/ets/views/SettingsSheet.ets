@@ -1,4 +1,5 @@
 import { uiMaterial } from '@kit.ArkUI';
+import BuildProfile from 'BuildProfile';
 import { DomikiaStore } from '../core/DomikiaStore';
 import { HuaweiFeatures } from '../core/HuaweiFeatures';
 import { PathProbeResult, SnapshotData } from '../core/Models';
@@ -403,7 +404,7 @@ export struct SettingsSheet {
                 }
               })
 
-            if (!this.demoMode) {
+            if (BuildProfile.DEBUG && !this.demoMode) {
               Row() {
                 Text('允许局域网明文 HTTP（仅开发调试）')
                   .fontSize(11.5)
@@ -419,16 +420,20 @@ export struct SettingsSheet {
             }
           }
 
-          Button('退出配对')
+          Button(this.demoMode ? '退出演示模式' : '退出配对')
             .width('100%')
             .height(40)
             .fontSize(13)
-            .fontColor(this.pal().coral)
-            .backgroundColor(this.pal().coralDim)
-            .border({ width: 0.5, color: this.pal().coral })
+            .fontColor(this.demoMode ? this.pal().teal : this.pal().coral)
+            .backgroundColor(this.demoMode ? this.pal().surfaceElevated : this.pal().coralDim)
+            .border({ width: 0.5, color: this.demoMode ? this.pal().teal : this.pal().coral })
             .borderRadius(12)
             .onClick(() => {
-              DomikiaStore.getInstance().unpairLocal();
+              if (this.demoMode) {
+                DomikiaStore.getInstance().setDemoMode(false);
+              } else {
+                DomikiaStore.getInstance().unpairLocal();
+              }
               this.onClose();
             })
         }

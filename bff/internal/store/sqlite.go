@@ -24,23 +24,27 @@ var (
 	ErrIdempotencyConflict       = errors.New("idempotency key reused with different payload")
 	ErrActionKeyConflict         = errors.New("action key version conflict")
 	ErrActionKeyChallengeInvalid = errors.New("action key rotation challenge invalid, expired, or mismatched")
+	ErrBiometricNotApproved      = errors.New("biometric_v2 not approved by admin")
+	ErrForbidden                 = errors.New("forbidden")
+	ErrRuleConflict              = errors.New("automation rule conflict")
 	ErrRuleLimit                 = errors.New("automation rule limit reached")
 	ErrRuleExists                = errors.New("automation rule already exists")
 	ErrTooManyChallenges         = errors.New("too many pending challenges for device")
 )
 
 type Device struct {
-	ID               string `json:"deviceId"`
-	Name             string `json:"name"`
-	Platform         string `json:"platform"`
-	SessionPubB64    string `json:"-"`
-	ActionPubB64     string `json:"-"`
-	ActionKeyVersion int    `json:"actionKeyVersion"`
-	ActionKeyPolicy  string `json:"actionKeyPolicy"`
-	SessionJKT       string `json:"sessionJkt"`
-	CreatedAt        int64  `json:"createdAt"`
-	LastSeenAt       int64  `json:"lastSeenAt"`
-	RevokedAt        int64  `json:"revokedAt,omitempty"`
+	ID                string `json:"deviceId"`
+	Name              string `json:"name"`
+	Platform          string `json:"platform"`
+	SessionPubB64     string `json:"-"`
+	ActionPubB64      string `json:"-"`
+	ActionKeyVersion  int    `json:"actionKeyVersion"`
+	ActionKeyPolicy   string `json:"actionKeyPolicy"`
+	BiometricApproved bool   `json:"biometricApproved"`
+	SessionJKT        string `json:"sessionJkt"`
+	CreatedAt         int64  `json:"createdAt"`
+	LastSeenAt        int64  `json:"lastSeenAt"`
+	RevokedAt         int64  `json:"revokedAt,omitempty"`
 }
 
 type ActionKeyChallengeRecord struct {
@@ -189,6 +193,7 @@ CREATE TABLE IF NOT EXISTS devices (
 	action_pub TEXT NOT NULL,
 	action_key_version INTEGER NOT NULL DEFAULT 1,
 	action_key_policy TEXT NOT NULL DEFAULT 'legacy',
+	bio_approved INTEGER NOT NULL DEFAULT 0,
 	session_jkt TEXT NOT NULL,
 	created_at INTEGER NOT NULL,
 	last_seen_at INTEGER NOT NULL,
@@ -394,6 +399,14 @@ func (s *Store) ensureDeviceActionKeyColumns() error {
 			return fmt.Errorf("add action_key_policy: %w", err)
 		}
 	}
+	if !cols["bio_approved"] {
+		if _, err := s.db.Exec(`ALTER TABLE devices ADD COLUMN bio_approved INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add bio_approved: %w", err)
+		}
+		if _, err := s.db.Exec(`UPDATE devices SET bio_approved = 1 WHERE action_key_policy = 'biometric_v2'`); err != nil {
+			return fmt.Errorf("backfill bio_approved: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -482,21 +495,22 @@ func (s *Store) RedeemPairingCodeWithPolicy(code, platform, name, sessionPub, ac
 		name = defName
 	}
 	dev := Device{
-		ID:               "dev_" + randomHex(8),
-		Name:             name,
-		Platform:         platform,
-		SessionPubB64:    sessionPub,
-		ActionPubB64:     actionPub,
-		ActionKeyVersion: 1,
-		ActionKeyPolicy:  actionKeyPolicy,
-		SessionJKT:       sessionJKT,
-		CreatedAt:        now,
-		LastSeenAt:       now,
+		ID:                "dev_" + randomHex(8),
+		Name:              name,
+		Platform:          platform,
+		SessionPubB64:     sessionPub,
+		ActionPubB64:      actionPub,
+		ActionKeyVersion:  1,
+		ActionKeyPolicy:   actionKeyPolicy,
+		BiometricApproved: allowBio == 1,
+		SessionJKT:        sessionJKT,
+		CreatedAt:         now,
+		LastSeenAt:        now,
 	}
 	_, err = tx.Exec(
-		`INSERT INTO devices (id, name, platform, session_pub, action_pub, action_key_version, action_key_policy, session_jkt, created_at, last_seen_at, revoked_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
-		dev.ID, dev.Name, dev.Platform, dev.SessionPubB64, dev.ActionPubB64, dev.ActionKeyVersion, dev.ActionKeyPolicy, dev.SessionJKT, dev.CreatedAt, dev.LastSeenAt,
+		`INSERT INTO devices (id, name, platform, session_pub, action_pub, action_key_version, action_key_policy, bio_approved, session_jkt, created_at, last_seen_at, revoked_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+		dev.ID, dev.Name, dev.Platform, dev.SessionPubB64, dev.ActionPubB64, dev.ActionKeyVersion, dev.ActionKeyPolicy, allowBio, dev.SessionJKT, dev.CreatedAt, dev.LastSeenAt,
 	)
 	if err != nil {
 		return Device{}, err
@@ -509,10 +523,11 @@ func (s *Store) RedeemPairingCodeWithPolicy(code, platform, name, sessionPub, ac
 
 func (s *Store) GetActiveDevice(deviceID string) (Device, error) {
 	var dev Device
+	var bioApproved int
 	err := s.db.QueryRow(
-		`SELECT id, name, platform, session_pub, action_pub, action_key_version, action_key_policy, session_jkt, created_at, last_seen_at, revoked_at
+		`SELECT id, name, platform, session_pub, action_pub, action_key_version, action_key_policy, bio_approved, session_jkt, created_at, last_seen_at, revoked_at
 		 FROM devices WHERE id = ?`, deviceID,
-	).Scan(&dev.ID, &dev.Name, &dev.Platform, &dev.SessionPubB64, &dev.ActionPubB64, &dev.ActionKeyVersion, &dev.ActionKeyPolicy, &dev.SessionJKT, &dev.CreatedAt, &dev.LastSeenAt, &dev.RevokedAt)
+	).Scan(&dev.ID, &dev.Name, &dev.Platform, &dev.SessionPubB64, &dev.ActionPubB64, &dev.ActionKeyVersion, &dev.ActionKeyPolicy, &bioApproved, &dev.SessionJKT, &dev.CreatedAt, &dev.LastSeenAt, &dev.RevokedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Device{}, ErrNotFound
 	}
@@ -522,12 +537,13 @@ func (s *Store) GetActiveDevice(deviceID string) (Device, error) {
 	if dev.RevokedAt > 0 {
 		return Device{}, ErrDeviceRevoked
 	}
+	dev.BiometricApproved = bioApproved == 1
 	return dev, nil
 }
 
 func (s *Store) ListDevices() ([]Device, error) {
 	rows, err := s.db.Query(
-		`SELECT id, name, platform, action_key_version, action_key_policy, session_jkt, created_at, last_seen_at, revoked_at FROM devices ORDER BY created_at DESC`,
+		`SELECT id, name, platform, action_key_version, action_key_policy, bio_approved, session_jkt, created_at, last_seen_at, revoked_at FROM devices ORDER BY created_at DESC`,
 	)
 	if err != nil {
 		return nil, err
@@ -536,12 +552,50 @@ func (s *Store) ListDevices() ([]Device, error) {
 	out := make([]Device, 0)
 	for rows.Next() {
 		var d Device
-		if err := rows.Scan(&d.ID, &d.Name, &d.Platform, &d.ActionKeyVersion, &d.ActionKeyPolicy, &d.SessionJKT, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt); err != nil {
+		var bioApproved int
+		if err := rows.Scan(&d.ID, &d.Name, &d.Platform, &d.ActionKeyVersion, &d.ActionKeyPolicy, &bioApproved, &d.SessionJKT, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt); err != nil {
 			return nil, err
 		}
+		d.BiometricApproved = bioApproved == 1
 		out = append(out, d)
 	}
 	return out, rows.Err()
+}
+
+// ApproveDeviceBiometric grants explicit admin approval for a device to enroll/rotate to L3 biometric_v2 keys.
+func (s *Store) ApproveDeviceBiometric(deviceID string, now int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var revokedAt int64
+	err = tx.QueryRow(`SELECT revoked_at FROM devices WHERE id = ?`, deviceID).Scan(&revokedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if revokedAt > 0 {
+		return ErrDeviceRevoked
+	}
+	res, err := tx.Exec(`UPDATE devices SET bio_approved = 1, last_seen_at = ? WHERE id = ? AND revoked_at = 0`, now, deviceID)
+	if err != nil {
+		return err
+	}
+	if rows, _ := res.RowsAffected(); rows != 1 {
+		return ErrNotFound
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO audit_log (ts, device_id, resource_id, action_id, security_level, decision, reason, command_id)
+		 VALUES (?, ?, 'device.security', 'approve_biometric', 'L3', 'confirmed', 'admin_approved', '')`,
+		now, deviceID,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // RevokeDevice disables a device and invalidates all its refresh tokens atomically.
@@ -610,13 +664,15 @@ func (s *Store) RotateRefreshToken(rawToken string, ttl time.Duration, now int64
 		return Device{}, "", err
 	}
 	var dev Device
+	var bioApproved int
 	err = tx.QueryRow(
-		`SELECT id, name, platform, session_pub, action_pub, action_key_version, action_key_policy, session_jkt, created_at, last_seen_at, revoked_at FROM devices WHERE id = ?`,
+		`SELECT id, name, platform, session_pub, action_pub, action_key_version, action_key_policy, bio_approved, session_jkt, created_at, last_seen_at, revoked_at FROM devices WHERE id = ?`,
 		devID,
-	).Scan(&dev.ID, &dev.Name, &dev.Platform, &dev.SessionPubB64, &dev.ActionPubB64, &dev.ActionKeyVersion, &dev.ActionKeyPolicy, &dev.SessionJKT, &dev.CreatedAt, &dev.LastSeenAt, &dev.RevokedAt)
+	).Scan(&dev.ID, &dev.Name, &dev.Platform, &dev.SessionPubB64, &dev.ActionPubB64, &dev.ActionKeyVersion, &dev.ActionKeyPolicy, &bioApproved, &dev.SessionJKT, &dev.CreatedAt, &dev.LastSeenAt, &dev.RevokedAt)
 	if err != nil {
 		return Device{}, "", ErrTokenInvalid
 	}
+	dev.BiometricApproved = bioApproved == 1
 	if dev.RevokedAt > 0 {
 		return dev, "", ErrDeviceRevoked
 	}
@@ -765,10 +821,11 @@ func (s *Store) RotateActionKey(
 	defer func() { _ = tx.Rollback() }()
 
 	var dev Device
+	var bioApproved int
 	err = tx.QueryRow(
-		`SELECT id, name, platform, session_pub, action_pub, action_key_version, action_key_policy, session_jkt, created_at, last_seen_at, revoked_at
+		`SELECT id, name, platform, session_pub, action_pub, action_key_version, action_key_policy, bio_approved, session_jkt, created_at, last_seen_at, revoked_at
 		 FROM devices WHERE id = ?`, deviceID,
-	).Scan(&dev.ID, &dev.Name, &dev.Platform, &dev.SessionPubB64, &dev.ActionPubB64, &dev.ActionKeyVersion, &dev.ActionKeyPolicy, &dev.SessionJKT, &dev.CreatedAt, &dev.LastSeenAt, &dev.RevokedAt)
+	).Scan(&dev.ID, &dev.Name, &dev.Platform, &dev.SessionPubB64, &dev.ActionPubB64, &dev.ActionKeyVersion, &dev.ActionKeyPolicy, &bioApproved, &dev.SessionJKT, &dev.CreatedAt, &dev.LastSeenAt, &dev.RevokedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Device{}, ErrNotFound
 	}
@@ -777,6 +834,10 @@ func (s *Store) RotateActionKey(
 	}
 	if dev.RevokedAt > 0 {
 		return Device{}, ErrDeviceRevoked
+	}
+	dev.BiometricApproved = bioApproved == 1
+	if !dev.BiometricApproved {
+		return Device{}, ErrBiometricNotApproved
 	}
 
 	var ch ActionKeyChallengeRecord
@@ -812,7 +873,7 @@ func (s *Store) RotateActionKey(
 
 	resDev, err := tx.Exec(
 		`UPDATE devices SET action_pub = ?, action_key_version = action_key_version + 1, action_key_policy = ?, last_seen_at = ?
-		 WHERE id = ? AND action_key_version = ? AND revoked_at = 0`,
+		 WHERE id = ? AND action_key_version = ? AND revoked_at = 0 AND bio_approved = 1`,
 		newActionPub, newPolicy, now, dev.ID, dev.ActionKeyVersion,
 	)
 	if err != nil {
@@ -1210,10 +1271,63 @@ func (s *Store) CreateAutomationAtomic(rule AutomationRule, maxRules int) error 
 	return tx.Commit()
 }
 
+func (s *Store) UpdateAutomationOwned(rule AutomationRule, actorDeviceID string, expectedVersion int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	enabledInt := 0
+	if rule.Enabled {
+		enabledInt = 1
+	}
+	res, err := tx.Exec(
+		`UPDATE automations
+		 SET owner_device_id = CASE WHEN owner_device_id = '' THEN ? ELSE owner_device_id END,
+		     name = ?,
+		     description = ?,
+		     category = ?,
+		     enabled = ?,
+		     trigger_json = ?,
+		     conditions_json = ?,
+		     actions_json = ?,
+		     cooldown_sec = ?,
+		     version = version + 1,
+		     updated_at = ?
+		 WHERE id = ? AND version = ? AND (owner_device_id = '' OR owner_device_id = ?)`,
+		actorDeviceID, rule.Name, rule.Description, rule.Category, enabledInt,
+		rule.TriggerJSON, rule.ConditionsJSON, rule.ActionsJSON,
+		rule.CooldownSec, rule.UpdatedAt,
+		rule.ID, expectedVersion, actorDeviceID,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 1 {
+		return tx.Commit()
+	}
+
+	var curOwner string
+	var curVer int64
+	err = tx.QueryRow(`SELECT owner_device_id, version FROM automations WHERE id = ?`, rule.ID).Scan(&curOwner, &curVer)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if curOwner != "" && curOwner != actorDeviceID {
+		return ErrForbidden
+	}
+	return ErrRuleConflict
+}
+
 func (s *Store) TryReserveAutomationExecution(id string, now, minAllowedPrevTs, expectedVersion int64) (bool, error) {
 	res, err := s.db.Exec(
 		`UPDATE automations SET last_triggered_at = ?, last_status = 'running', last_message = '执行中', updated_at = ?
-		 WHERE id = ? AND enabled = 1 AND last_triggered_at <= ? AND version = ?`,
+		 WHERE id = ? AND enabled = 1 AND last_triggered_at <= ? AND version = ?
+		   AND (owner_device_id = '' OR EXISTS (SELECT 1 FROM devices d WHERE d.id = automations.owner_device_id AND d.revoked_at = 0))`,
 		now, now, id, minAllowedPrevTs, expectedVersion,
 	)
 	if err != nil {
@@ -1238,15 +1352,23 @@ func (s *Store) SetAutomationEnabledWithOwner(id, ownerDeviceID string, enabled 
 		     owner_device_id = CASE WHEN ? != '' AND owner_device_id = '' THEN ? ELSE owner_device_id END,
 		     version = version + 1,
 		     updated_at = ?
-		 WHERE id = ?`,
-		enabledInt, ownerDeviceID, ownerDeviceID, now, id,
+		 WHERE id = ? AND (? = '' OR owner_device_id = '' OR owner_device_id = ?)`,
+		enabledInt, ownerDeviceID, ownerDeviceID, now, id, ownerDeviceID, ownerDeviceID,
 	)
 	if err != nil {
 		return AutomationRule{}, err
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		return AutomationRule{}, ErrNotFound
+		var curOwner string
+		qErr := s.db.QueryRow(`SELECT owner_device_id FROM automations WHERE id = ?`, id).Scan(&curOwner)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return AutomationRule{}, ErrNotFound
+		}
+		if qErr != nil {
+			return AutomationRule{}, qErr
+		}
+		return AutomationRule{}, ErrForbidden
 	}
 	return s.GetAutomation(id)
 }
@@ -1261,6 +1383,28 @@ func (s *Store) DeleteAutomation(id string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+func (s *Store) DeleteAutomationOwned(id, actorDeviceID string) error {
+	res, err := s.db.Exec(
+		`DELETE FROM automations WHERE id = ? AND (owner_device_id = '' OR owner_device_id = ?)`,
+		id, actorDeviceID,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 1 {
+		return nil
+	}
+	var curOwner string
+	qErr := s.db.QueryRow(`SELECT owner_device_id FROM automations WHERE id = ?`, id).Scan(&curOwner)
+	if errors.Is(qErr, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if qErr != nil {
+		return qErr
+	}
+	return ErrForbidden
 }
 
 func (s *Store) RecordAutomationRun(ruleID, ruleName, source, status, summary string, updateRuleTriggerTs bool, now int64) error {

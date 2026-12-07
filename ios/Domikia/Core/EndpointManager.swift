@@ -18,12 +18,24 @@ public final class EndpointManager: @unchecked Sendable {
 
     public static func isPrivateLanHost(_ rawHost: String) -> Bool {
         let host = rawHost.lowercased()
-        if isLoopbackHost(host) || host.hasSuffix(".local") {
+        if isLoopbackHost(host) {
             return true
         }
-        let parts = host.split(separator: ".").compactMap { Int($0) }
-        guard parts.count == 4, parts.allSatisfy({ $0 >= 0 && $0 <= 255 }) else {
+        let rawParts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard rawParts.count == 4 else {
             return false
+        }
+        var parts: [Int] = []
+        parts.reserveCapacity(4)
+        for sub in rawParts {
+            guard (1 ... 3).contains(sub.count),
+                  sub.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  (sub.count == 1 || sub.first != "0"),
+                  let val = Int(sub),
+                  (0 ... 255).contains(val) else {
+                return false
+            }
+            parts.append(val)
         }
         if parts[0] == 10 { return true }
         if parts[0] == 172 && (16 ... 31).contains(parts[1]) { return true }
@@ -46,12 +58,17 @@ public final class EndpointManager: @unchecked Sendable {
             return (nil, "网关地址不能包含子路径")
         }
         let httpScheme: String
+        #if DEBUG
+        let effectiveAllowLanHttp = allowInsecureLanHttp
+        #else
+        let effectiveAllowLanHttp = false
+        #endif
         switch schemeRaw {
         case "https":
             httpScheme = "https"
         case "http":
-            if !isLoopbackHost(host) && !(allowInsecureLanHttp && isPrivateLanHost(host)) {
-                return (nil, "已禁用非回环明文 HTTP；请使用 HTTPS，或在开发测试时显式允许局域网 HTTP")
+            if !isLoopbackHost(host) && !(effectiveAllowLanHttp && isPrivateLanHost(host)) {
+                return (nil, "已禁用非回环明文 HTTP；请使用 HTTPS")
             }
             httpScheme = "http"
         default:
@@ -76,12 +93,17 @@ public final class EndpointManager: @unchecked Sendable {
             return (nil, "请求地址不能包含凭据或锚点")
         }
         let normScheme: String
+        #if DEBUG
+        let effectiveAllowLanHttp = allowInsecureLanHttp
+        #else
+        let effectiveAllowLanHttp = false
+        #endif
         switch schemeRaw {
         case "https", "wss":
             normScheme = "https"
         case "http", "ws":
-            if !isLoopbackHost(host) && !(allowInsecureLanHttp && isPrivateLanHost(host)) {
-                return (nil, "已禁用非回环明文 HTTP；请使用 HTTPS，或在开发测试时显式允许局域网 HTTP")
+            if !isLoopbackHost(host) && !(effectiveAllowLanHttp && isPrivateLanHost(host)) {
+                return (nil, "已禁用非回环明文 HTTP；请使用 HTTPS")
             }
             normScheme = "http"
         default:
