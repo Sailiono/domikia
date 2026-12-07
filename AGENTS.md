@@ -8,7 +8,7 @@ Whenever **Demo Mode** (`demoMode == true`) is enabled on **any** client platfor
 
 1. **Zero Geographic, Location, or Personal Identifiers**
    - Never hardcode or display real city/province names (including time-of-use tariff titles or preset automation descriptions). Use generic labels such as `"TOU Tariff · General Schedule"` / `"峰谷时段 · 通用分时电价"`.
-   - Never display license-plate strings with real regional/province prefixes or real device model names; use neutral placeholders (e.g. `"demo-ios-phone"`, `"demo-harmony-phone"`, `"demo-android-phone"`). Open-source in-app Demo Mode (`domikia-oss`) displays only neutral markers (`DEMO·00000`, `generic_ev`), while external README showcase recordings must explicitly label any fictional demo plate (`沪A·888888`) as simulated non-affiliated showcase media.
+   - Never display license-plate strings with real regional/province prefixes or real device model names; use neutral placeholders (e.g. `"DEMO·00000"`, `"demo-ios-phone"`, `"demo-harmony-phone"`, `"demo-android-phone"`). Open-source in-app Demo Mode (`domikia-oss`) displays only neutral markers (`DEMO·00000`, `generic_ev`), and showcase media must clearly disclaim that any rendered vehicle exterior, plate, or telemetry is simulated and non-affiliated.
    - Never expose real LAN IPs, private hostnames, tunnel URLs, geofence coordinates, or Wi-Fi SSIDs.
 
 2. **Zero Third-Party Hardware or Vehicle Brands in UI Defaults**

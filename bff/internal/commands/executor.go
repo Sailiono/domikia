@@ -752,30 +752,35 @@ func (e *Executor) checkRate(deviceID string, spec ActionSpec, now int64) bool {
 	return true
 }
 
-func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expectedRev int64, plugCycleID string, params map[string]any) (int64, error) {
+func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expectedRev int64, plugCycleID string, params map[string]any) (int64, string, error) {
 	snap, ok := e.engine.Module(resourceID)
+	return e.verifyPreconditionSnapshot(snap, ok, resourceID, actionID, expectedRev, plugCycleID, params)
+}
+
+func (e *Executor) verifyPreconditionSnapshot(snap projection.ModuleSnapshot, ok bool, resourceID, actionID string, expectedRev int64, plugCycleID string, params map[string]any) (int64, string, error) {
 	if !ok || snap.Stale {
-		return 0, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "设备状态陈旧或离线，拒绝执行"}
+		return 0, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "设备状态陈旧或离线，拒绝执行"}
 	}
 	if expectedRev <= 0 {
-		return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "missing_control_rev", Message: "缺少状态版本号，请刷新后再试"}
+		return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "missing_control_rev", Message: "缺少状态版本号，请刷新后再试"}
 	}
 	if snap.ControlRev != expectedRev {
-		return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "stale_control_rev", Message: "状态已变化，请确认最新状态后再试"}
+		return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "stale_control_rev", Message: "状态已变化，请确认最新状态后再试"}
 	}
+	vehStateRev := ""
 	if resourceID == e.cfg.Resources.Vehicle.ID {
 		if e.vehicleCmd != nil || e.cfg.DirectVehicle.Enabled {
 			if src, _ := snap.Data["source"].(string); src != "provider" {
-				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "直连车控遥测尚未就绪，拒绝以其他来源状态执行控制"}
+				return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "直连车控遥测尚未就绪，拒绝以其他来源状态执行控制"}
 			}
 		}
 		now := e.nowFn()
 		if snap.ObservedAt <= 0 || now-snap.ObservedAt > 120 || snap.ObservedAt-now > 5 {
-			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_stale", Message: "车辆状态已过期，请刷新后再试"}
+			return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_stale", Message: "车辆状态已过期，请刷新后再试"}
 		}
 		freshMeas := snap.MeasuredAt != nil && now-*snap.MeasuredAt <= 180 && *snap.MeasuredAt-now <= 15
 		if !freshMeas {
-			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_stale", Message: "车辆遥测测量时间戳缺失或已过期，请先刷新"}
+			return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_stale", Message: "车辆遥测测量时间戳缺失或已过期，请先刷新"}
 		}
 		moving, _ := snap.Data["moving"].(bool)
 		parkedKnown, _ := snap.Data["parkedKnown"].(bool)
@@ -783,40 +788,41 @@ func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expecte
 		moveStatus, hasMove := toFiniteFloat(snap.Data["moveStatus"])
 		speedKmh, hasSpeed := toFiniteFloat(snap.Data["speedKmh"])
 		if moving || (parkedKnown && !parked) || (hasMove && moveStatus != 0) || (hasSpeed && (speedKmh < 0 || speedKmh > 0.1)) {
-			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_moving", Message: "车辆处于行驶状态，已拦截远程控制"}
+			return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_moving", Message: "车辆处于行驶状态，已拦截远程控制"}
 		}
 		moveKnown, _ := snap.Data["moveStatusKnown"].(bool)
 		speedKnown, _ := snap.Data["speedKnown"].(bool)
 		if !moveKnown || !speedKnown || !hasMove || !hasSpeed {
-			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_unknown", Message: "车辆运动状态未知，已拒绝远程写入"}
+			return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_unknown", Message: "车辆运动状态未知，已拒绝远程写入"}
 		}
 		if !parkedKnown || !parked {
-			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_not_parked", Message: "车辆未确认处于驻车(P)挡，已拦截远程控制"}
+			return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_not_parked", Message: "车辆未确认处于驻车(P)挡，已拦截远程控制"}
 		}
 		if e.vehicleCmd != nil || e.cfg.DirectVehicle.Enabled {
 			stateRev, _ := snap.Data["stateRev"].(string)
-			if strings.TrimSpace(stateRev) == "" {
-				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_rev_missing", Message: "车端状态版本号缺失，请等待直连遥测同步后再试"}
+			vehStateRev = strings.TrimSpace(stateRev)
+			if vehStateRev == "" {
+				return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_rev_missing", Message: "车端状态版本号缺失，请等待直连遥测同步后再试"}
 			}
 		}
 	}
 	if resourceID == e.cfg.Resources.Charger.ID {
 		if e.chargerCmd != nil || e.cfg.DirectCharger.Enabled {
 			if src, _ := snap.Data["source"].(string); src != "provider" {
-				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "直连充电桩遥测尚未就绪，拒绝以其他来源状态执行控制"}
+				return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "直连充电桩遥测尚未就绪，拒绝以其他来源状态执行控制"}
 			}
 		}
 		now := e.nowFn()
 		if snap.ObservedAt <= 0 || now-snap.ObservedAt > 120 || snap.ObservedAt-now > 5 {
-			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "充电桩状态已过期，请刷新后再试"}
+			return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "充电桩状态已过期，请刷新后再试"}
 		}
 		if snap.MeasuredAt == nil || now-*snap.MeasuredAt > 180 || *snap.MeasuredAt-now > 15 {
-			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "充电桩测量帧缺失或已过期，请刷新后再试"}
+			return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "充电桩测量帧缺失或已过期，请刷新后再试"}
 		}
 		if actionID == "set_target_soc" {
 			val, ok := toFiniteFloat(params["soc"])
 			if !ok || val < 50 || val > 100 {
-				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusBadRequest, Code: "invalid_params", Message: ErrInvalidParams.Error()}
+				return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusBadRequest, Code: "invalid_params", Message: ErrInvalidParams.Error()}
 			}
 			effMaxKnown, _ := snap.Data["effectiveMaxSocKnown"].(bool)
 			effMax, hasEffMax := toFiniteFloat(snap.Data["effectiveMaxSocPct"])
@@ -824,15 +830,15 @@ func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expecte
 			effObs, hasEffObs := toFiniteFloat(snap.Data["effectiveMaxSocObservedAt"])
 			effMeas, hasEffMeas := toFiniteFloat(snap.Data["effectiveMaxSocMeasuredAt"])
 			if (e.vehicleCmd != nil || e.cfg.DirectVehicle.Enabled) && effSource != "provider" {
-				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_limit_unavailable", Message: "车端充电上限遥测来源未就绪，已拒绝修改桩端目标电量"}
+				return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_limit_unavailable", Message: "车端充电上限遥测来源未就绪，已拒绝修改桩端目标电量"}
 			}
 			if !effMaxKnown || !hasEffMax || effMax < 50 || effMax > 100 ||
 				!hasEffObs || int64(effObs) <= 0 || now-int64(effObs) > 120 || int64(effObs)-now > 5 ||
 				!hasEffMeas || int64(effMeas) <= 0 || now-int64(effMeas) > 180 || int64(effMeas)-now > 15 {
-				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_limit_unavailable", Message: "车端实时充电上限缺失或已过期，已拒绝修改桩端目标电量"}
+				return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_limit_unavailable", Message: "车端实时充电上限缺失或已过期，已拒绝修改桩端目标电量"}
 			}
 			if val > effMax {
-				return snap.ControlRev, &ActionError{
+				return snap.ControlRev, "", &ActionError{
 					HTTPStatus: http.StatusConflict,
 					Code:       "above_vehicle_limit",
 					Message:    fmt.Sprintf("目标电量 %.0f%% 超过当前车端上限 %.0f%%", val, effMax),
@@ -845,36 +851,36 @@ func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expecte
 		chargingKnown, _ := snap.Data["chargingKnown"].(bool)
 		curCycle, _ := snap.Data["plugCycleId"].(string)
 		if ((actionID == "start" || actionID == "stop") && (!pluggedKnown || !chargingKnown)) || (actionID == "guest_allow" && !pluggedKnown) {
-			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "charger_state_unknown", Message: "充电桩实时状态未知，已拒绝控制写入"}
+			return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "charger_state_unknown", Message: "充电桩实时状态未知，已拒绝控制写入"}
 		}
 		if actionID == "start" && (!plugged || charging) {
-			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "invalid_charger_state", Message: "当前非已插枪待机状态，无法启动充电"}
+			return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "invalid_charger_state", Message: "当前非已插枪待机状态，无法启动充电"}
 		}
 		if actionID == "stop" && (!plugged || !charging) {
-			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "invalid_charger_state", Message: "当前未在充电中，无需停止"}
+			return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "invalid_charger_state", Message: "当前未在充电中，无需停止"}
 		}
 		if actionID == "guest_allow" && !plugged {
-			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "invalid_charger_state", Message: "当前未插枪，无法开启访客充电放行"}
+			return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "invalid_charger_state", Message: "当前未插枪，无法开启访客充电放行"}
 		}
 		if actionID == "start" || actionID == "stop" || actionID == "guest_allow" || actionID == "guest_deny" {
 			if curCycle == "" || plugCycleID != curCycle {
-				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "plug_cycle_changed", Message: "当前插枪会话无效或已变更，操作已拦截"}
+				return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "plug_cycle_changed", Message: "当前插枪会话无效或已变更，操作已拦截"}
 			}
 		}
 		if e.chargerCmd == nil && !e.cfg.DirectCharger.Enabled {
 			if (actionID == "guest_allow" || actionID == "set_guest_limit") && strings.TrimSpace(e.cfg.Resources.Charger.GuestLimit) == "" {
-				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "guest_limit_missing", Message: "未配置访客限额实体 guest_limit，拒绝开启或修改访客限额"}
+				return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "guest_limit_missing", Message: "未配置访客限额实体 guest_limit，拒绝开启或修改访客限额"}
 			}
 			if scriptID, errCode := e.haChargerSessionScript(actionID); errCode != "" && !isValidHAScriptEntity(scriptID) {
 				msg := "HA 通道执行插枪会话敏感动作必须配置原子校枪脚本（script.<name>），或改用直连充电桩适配器"
 				if errCode == "guest_allow_script_required" {
 					msg = "HA 通道执行访客放行必须配置原子核验插枪会话的 guest_allow_script（script.<name>），或改用直连充电桩适配器"
 				}
-				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: errCode, Message: msg}
+				return snap.ControlRev, "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: errCode, Message: msg}
 			}
 		}
 	}
-	return snap.ControlRev, nil
+	return snap.ControlRev, vehStateRev, nil
 }
 
 // CreateChallenge mints a 60s single-use signing challenge for L3 actions.
@@ -923,7 +929,7 @@ func (e *Executor) CreateChallenge(dev store.Device, req ChallengeRequest) (stor
 		return store.ChallengeRecord{}, &ActionError{HTTPStatus: http.StatusForbidden, Code: "biometric_not_approved", Message: "管理员尚未授权该设备执行生物识别高危操作"}
 	}
 	if spec.Precondition || spec.Level == "L3" {
-		if _, err := e.verifyPreconditionLocked(req.ResourceID, req.ActionID, req.ExpectedControlRev, req.PlugCycleID, req.Params); err != nil {
+		if _, _, err := e.verifyPreconditionLocked(req.ResourceID, req.ActionID, req.ExpectedControlRev, req.PlugCycleID, req.Params); err != nil {
 			return store.ChallengeRecord{}, err
 		}
 	}
@@ -1001,25 +1007,31 @@ func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteReq
 	curRev := int64(0)
 	vehStateRev := ""
 	if spec.Precondition || spec.Level == "L3" {
-		curRev, err = e.verifyPreconditionLocked(req.ResourceID, req.ActionID, req.ExpectedControlRev, req.PlugCycleID, req.Params)
+		curRev, vehStateRev, err = e.verifyPreconditionLocked(req.ResourceID, req.ActionID, req.ExpectedControlRev, req.PlugCycleID, req.Params)
 		if err != nil {
 			e.store.RecordRejectedAudit(dev.ID, req.ResourceID, req.ActionID, spec.Level, err.Error(), now)
 			return store.CommandRecord{}, err
 		}
-	} else if snap, ok := e.engine.Module(req.ResourceID); ok {
-		curRev = snap.ControlRev
-	}
-	if req.ResourceID == e.cfg.Resources.Vehicle.ID && (e.vehicleCmd != nil || e.cfg.DirectVehicle.Enabled) {
+	} else {
 		snap, ok := e.engine.Module(req.ResourceID)
-		if !ok {
-			e.store.RecordRejectedAudit(dev.ID, req.ResourceID, req.ActionID, spec.Level, "vehicle_state_rev_missing", now)
-			return store.CommandRecord{}, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_rev_missing", Message: "车端状态版本号缺失，请等待直连遥测同步后再试"}
+		if ok {
+			curRev = snap.ControlRev
 		}
-		vehStateRev, _ = snap.Data["stateRev"].(string)
-		vehStateRev = strings.TrimSpace(vehStateRev)
-		if vehStateRev == "" {
-			e.store.RecordRejectedAudit(dev.ID, req.ResourceID, req.ActionID, spec.Level, "vehicle_state_rev_missing", now)
-			return store.CommandRecord{}, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_rev_missing", Message: "车端状态版本号缺失，请等待直连遥测同步后再试"}
+		if req.ResourceID == e.cfg.Resources.Vehicle.ID && (e.vehicleCmd != nil || e.cfg.DirectVehicle.Enabled) {
+			if !ok || snap.Stale {
+				e.store.RecordRejectedAudit(dev.ID, req.ResourceID, req.ActionID, spec.Level, "upstream_stale", now)
+				return store.CommandRecord{}, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "直连车控遥测尚未就绪，拒绝以其他来源状态执行控制"}
+			}
+			if src, _ := snap.Data["source"].(string); src != "provider" {
+				e.store.RecordRejectedAudit(dev.ID, req.ResourceID, req.ActionID, spec.Level, "upstream_stale", now)
+				return store.CommandRecord{}, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "直连车控遥测尚未就绪，拒绝以其他来源状态执行控制"}
+			}
+			rawRev, _ := snap.Data["stateRev"].(string)
+			vehStateRev = strings.TrimSpace(rawRev)
+			if vehStateRev == "" {
+				e.store.RecordRejectedAudit(dev.ID, req.ResourceID, req.ActionID, spec.Level, "vehicle_state_rev_missing", now)
+				return store.CommandRecord{}, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_rev_missing", Message: "车端状态版本号缺失，请等待直连遥测同步后再试"}
+			}
 		}
 	}
 	if req.ResourceID == "room.entertainment" && req.ActionID == "pc_power_off" {
@@ -1136,12 +1148,6 @@ func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteReq
 		}
 		if req.PlugCycleID != "" {
 			fwdParams["_expectedCycleId"] = req.PlugCycleID
-		} else if req.ActionID == "start" || req.ActionID == "stop" || req.ActionID == "guest_allow" || req.ActionID == "guest_deny" {
-			if snap, ok := e.engine.Module(req.ResourceID); ok {
-				if curCycle, _ := snap.Data["plugCycleId"].(string); curCycle != "" {
-					fwdParams["_expectedCycleId"] = curCycle
-				}
-			}
 		}
 		switch req.ActionID {
 		case "set_mode":
@@ -1412,14 +1418,15 @@ func (e *Executor) ExecuteAutomatedOwnedWithSession(ctx context.Context, actorID
 	plugCycleID := ""
 	vehStateRev := ""
 	var expectedRev int64
-	if snap, ok := e.engine.Module(resourceID); ok {
+	snap, ok := e.engine.Module(resourceID)
+	if ok {
 		expectedRev = snap.ControlRev
 		if resourceID == e.cfg.Resources.Charger.ID {
 			plugCycleID, _ = snap.Data["plugCycleId"].(string)
 		}
 		if resourceID == e.cfg.Resources.Vehicle.ID {
-			vehStateRev, _ = snap.Data["stateRev"].(string)
-			vehStateRev = strings.TrimSpace(vehStateRev)
+			rawRev, _ := snap.Data["stateRev"].(string)
+			vehStateRev = strings.TrimSpace(rawRev)
 			if snap.MeasuredAt == nil || now-*snap.MeasuredAt > 300 || *snap.MeasuredAt-now > 15 {
 				e.store.RecordAudit(actorID, resourceID, actionID, spec.Level, "rejected", "vehicle_measurement_stale", "", now)
 				return "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_stale", Message: "车辆测量帧缺失或已过期，已拦截自动化写入"}
@@ -1428,11 +1435,34 @@ func (e *Executor) ExecuteAutomatedOwnedWithSession(ctx context.Context, actorID
 	}
 
 	if spec.Precondition {
-		if _, err := e.verifyPreconditionLocked(resourceID, actionID, expectedRev, plugCycleID, params); err != nil {
+		_, validatedStateRev, err := e.verifyPreconditionSnapshot(snap, ok, resourceID, actionID, expectedRev, plugCycleID, params)
+		if err != nil {
 			if !dryRun {
 				e.store.RecordAudit(actorID, resourceID, actionID, spec.Level, "rejected", err.Error(), "", now)
 			}
 			return "", err
+		}
+		if validatedStateRev != "" {
+			vehStateRev = validatedStateRev
+		}
+	} else if resourceID == e.cfg.Resources.Vehicle.ID && (e.vehicleCmd != nil || e.cfg.DirectVehicle.Enabled) {
+		if !ok || snap.Stale {
+			if !dryRun {
+				e.store.RecordAudit(actorID, resourceID, actionID, spec.Level, "rejected", "upstream_stale", "", now)
+			}
+			return "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "直连车控遥测尚未就绪，拒绝以其他来源状态执行自动化写入"}
+		}
+		if src, _ := snap.Data["source"].(string); src != "provider" {
+			if !dryRun {
+				e.store.RecordAudit(actorID, resourceID, actionID, spec.Level, "rejected", "upstream_stale", "", now)
+			}
+			return "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "直连车控遥测尚未就绪，拒绝以其他来源状态执行自动化写入"}
+		}
+		if vehStateRev == "" {
+			if !dryRun {
+				e.store.RecordAudit(actorID, resourceID, actionID, spec.Level, "rejected", "vehicle_state_rev_missing", "", now)
+			}
+			return "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_rev_missing", Message: "车端状态版本号缺失，已拦截自动化写入"}
 		}
 	}
 
@@ -1453,15 +1483,6 @@ func (e *Executor) ExecuteAutomatedOwnedWithSession(ctx context.Context, actorID
 	timeout := 10 * time.Second
 	useDirectVehicle := resourceID == e.cfg.Resources.Vehicle.ID && e.vehicleCmd != nil
 	useDirectCharger := resourceID == e.cfg.Resources.Charger.ID && e.chargerCmd != nil
-	if useDirectVehicle {
-		snap, ok := e.engine.Module(resourceID)
-		curRevStr, _ := snap.Data["stateRev"].(string)
-		curRevStr = strings.TrimSpace(curRevStr)
-		if !ok || curRevStr == "" || curRevStr != vehStateRev {
-			e.store.RecordAudit(actorID, resourceID, actionID, spec.Level, "rejected", "vehicle_state_rev_missing", "", now)
-			return "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_rev_missing", Message: "车端状态版本号缺失或已变更，已拦截自动化写入"}
-		}
-	}
 	if useDirectVehicle || useDirectCharger {
 		timeout = 28 * time.Second
 	}

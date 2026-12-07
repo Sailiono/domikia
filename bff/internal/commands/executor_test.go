@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -3146,5 +3147,105 @@ func TestDirectVehicleCommandRequiresAndForwardsProviderStateRev(t *testing.T) {
 	}
 	if len(vehCmd.calls) != 2 || !strings.Contains(vehCmd.calls[1], `"_expectedStateRev":"vrev-direct-42"`) {
 		t.Fatalf("expected automated call to forward _expectedStateRev vrev-direct-42, got %v", vehCmd.calls)
+	}
+}
+
+func TestDirectVehicleExecuteForwardsValidatedStateRevUnderConcurrentUpdates(t *testing.T) {
+	cfg := config.Config{
+		DirectVehicle: config.DirectVehicleConfig{Enabled: true},
+		Resources: config.ResourcesConfig{
+			Vehicle: config.VehicleMapping{ID: "vehicle.primary"},
+			Charger: config.ChargerMapping{ID: "charger.primary"},
+		},
+	}
+	_ = cfg.NormalizeAndValidate()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	exec := commands.NewExecutor(cfg, st, eng, nil)
+	vehCmd := &fakeDirectCmd{}
+	exec.SetDirectProviders(vehCmd, nil)
+
+	nowTS := time.Now().Unix()
+	const attempts = 60
+	devs := make([]store.Device, attempts+1)
+	for i := range devs {
+		code, _, _ := st.CreatePairingCode(fmt.Sprintf("RacePhone-%d", i), time.Minute, nowTS)
+		_, sessPub, jkt := newKeypair(t)
+		_, actPub, _ := newKeypair(t)
+		devs[i], _ = st.RedeemPairingCode(code, "ios", fmt.Sprintf("RacePhone-%d", i), sessPub, actPub, jkt, nowTS)
+	}
+
+	eng.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: true, Parked: boolPtr(true), Moving: false,
+		MoveStatus: intPtr(0), MoveStatusKnown: true,
+		SpeedKmh: floatPtr(0), SpeedKnown: true,
+		StateRev:   "vrev-parked-0",
+		MeasuredAt: &nowTS, ReceivedAt: nowTS,
+	})
+	initRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
+	res, err := exec.Execute(context.Background(), devs[0], commands.ExecuteRequest{
+		ResourceID: "vehicle.primary", ActionID: "ac_off",
+		ExpectedControlRev: initRev, IdempotencyKey: "idem-race-init",
+	})
+	if err != nil || res.Status != "confirmed" || len(vehCmd.calls) != 1 || !strings.Contains(vehCmd.calls[0], `"_expectedStateRev":"vrev-parked-0"`) {
+		t.Fatalf("expected initial parked call to succeed with vrev-parked-0, err=%v res=%+v calls=%v", err, res, vehCmd.calls)
+	}
+
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for n := 1; ; n++ {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+			ts := time.Now().Unix()
+			if n%2 == 1 {
+				eng.OnDirectVehicle(provider.VehicleSnapshot{
+					Connected: true, Online: true, Parked: boolPtr(false), Moving: true,
+					MoveStatus: intPtr(1), MoveStatusKnown: true,
+					SpeedKmh: floatPtr(45), SpeedKnown: true,
+					StateRev:   fmt.Sprintf("vrev-moving-%d", n),
+					MeasuredAt: &ts, ReceivedAt: ts,
+				})
+			} else {
+				eng.OnDirectVehicle(provider.VehicleSnapshot{
+					Connected: true, Online: true, Parked: boolPtr(true), Moving: false,
+					MoveStatus: intPtr(0), MoveStatusKnown: true,
+					SpeedKmh: floatPtr(0), SpeedKnown: true,
+					StateRev:   fmt.Sprintf("vrev-parked-%d", n),
+					MeasuredAt: &ts, ReceivedAt: ts,
+				})
+			}
+		}
+	}()
+
+	for i := 1; i <= attempts; i++ {
+		m := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"]
+		_, _ = exec.Execute(context.Background(), devs[i], commands.ExecuteRequest{
+			ResourceID: "vehicle.primary", ActionID: "ac_off",
+			ExpectedControlRev: m.ControlRev, IdempotencyKey: fmt.Sprintf("idem-race-%d", i),
+		})
+	}
+	close(stopCh)
+	wg.Wait()
+
+	if len(vehCmd.calls) < 1 {
+		t.Fatalf("expected at least 1 executed vehicle call, got 0")
+	}
+	for idx, call := range vehCmd.calls {
+		if strings.Contains(call, `"_expectedStateRev":"vrev-moving-`) {
+			t.Fatalf("call %d forwarded moving stateRev after validation race: %s", idx, call)
+		}
+		if !strings.Contains(call, `"_expectedStateRev":"vrev-parked-`) {
+			t.Fatalf("call %d missing validated parked stateRev: %s", idx, call)
+		}
 	}
 }
