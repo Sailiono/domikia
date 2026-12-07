@@ -39,7 +39,7 @@ Whenever **Demo Mode** (`demoMode == true`) is enabled on **any** client platfor
    - **Scroll-Triggered Floating Dock Collapse & Status Pill Merge** (matching iOS `tabBarMinimizeBehavior(.onScrollDown)` + `tabViewBottomAccessory` and HarmonyOS HDS horizontal mini-bar behavior):
      - At scroll top or when scrolling back up, show the full bottom tab bar (and full active status bar when charging, climate control, or command sync is active).
      - **When scrolling down through page content**, smoothly collapse the bottom navigation bar into a compact single-side icon capsule while merging the active status pill side-by-side in the same row on the opposite side to free vertical viewport space.
-     - **When scrolling back up** or **tapping the collapsed navigation capsule**, smoothly expand the full navigation bar again.
+     - **Bidirectional Symmetric Motion**: Scrolling back up (or tapping the collapsed navigation capsule) must follow the **exact physical reverse trajectory** of scrolling down (the collapsed tab capsule expands back toward full width while the merged status bar lifts smoothly back up-left above it). Never trigger abrupt horizontal slide-in-from-left jumps or asymmetric layout rebuilds.
    - **Core Interaction Flows**: Keep L3 high-risk confirmation dialogs, long-press title toggle for Demo Mode, tap-active-tab scroll-to-top, toast notifications, and sync status indicators consistent across all clients.
 
 2. **Platform-Native Feature Adaptation**
