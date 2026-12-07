@@ -34,7 +34,11 @@ import (
 //go:embed admin_ui.html
 var adminUIHTML []byte
 
-const maxBodyBytes = 32 * 1024
+const (
+	maxBodyBytes     = 32 * 1024
+	refreshFailLimit = 20
+	refreshWindowSec = 60
+)
 
 // Server hosts separate App & Admin HTTP routers over the shared Domikia core.
 type Server struct {
@@ -272,14 +276,14 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
-	ipPenalized := s.isIPRateExceeded(ip, "refresh_fail", 20, 60)
+	ipPenalized := s.isIPRateExceeded(ip, "refresh_fail", refreshFailLimit, refreshWindowSec)
 	proof := strings.TrimSpace(r.Header.Get("DPoP"))
 	if proof == "" {
-		s.recordIPRate(ip, "refresh_fail", 60)
 		if ipPenalized {
 			writeErr(w, http.StatusTooManyRequests, "rate_limited", "请求过于频繁")
 			return
 		}
+		s.recordIPRate(ip, "refresh_fail", refreshFailLimit, refreshWindowSec)
 		writeErr(w, http.StatusUnauthorized, "missing_dpop", "缺少 DPoP 证明")
 		return
 	}
@@ -287,15 +291,17 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		RefreshToken string `json:"refreshToken"`
 	}
 	if !s.decodeJSON(w, r, &body) {
-		s.recordIPRate(ip, "refresh_fail", 60)
+		if !ipPenalized {
+			s.recordIPRate(ip, "refresh_fail", refreshFailLimit, refreshWindowSec)
+		}
 		return
 	}
 	if strings.TrimSpace(body.RefreshToken) == "" {
-		s.recordIPRate(ip, "refresh_fail", 60)
 		if ipPenalized {
 			writeErr(w, http.StatusTooManyRequests, "rate_limited", "请求过于频繁")
 			return
 		}
+		s.recordIPRate(ip, "refresh_fail", refreshFailLimit, refreshWindowSec)
 		writeErr(w, http.StatusBadRequest, "missing_refresh_token", "缺少刷新令牌")
 		return
 	}
@@ -313,7 +319,7 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	tokSum := sha256.Sum256([]byte(body.RefreshToken))
 	tokKey := hex.EncodeToString(tokSum[:16])
-	if !s.allowIPRate(tokKey, "refresh_tok", 10, 60) {
+	if !s.allowIPRate(tokKey, "refresh_tok", 10, refreshWindowSec) {
 		writeErr(w, http.StatusTooManyRequests, "rate_limited", "请求过于频繁")
 		return
 	}
@@ -324,7 +330,7 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrTokenReuse) {
-			s.recordIPRate(ip, "refresh_fail", 60)
+			s.recordIPRate(ip, "refresh_fail", refreshFailLimit, refreshWindowSec)
 			if dev.ID != "" {
 				s.engine.EvictDevice(dev.ID)
 			}
@@ -332,7 +338,7 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, store.ErrDeviceRevoked) {
-			s.recordIPRate(ip, "refresh_fail", 60)
+			s.recordIPRate(ip, "refresh_fail", refreshFailLimit, refreshWindowSec)
 			if dev.ID != "" {
 				s.engine.EvictDevice(dev.ID)
 			}
@@ -340,7 +346,7 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, store.ErrTokenInvalid) {
-			s.recordIPRate(ip, "refresh_fail", 60)
+			s.recordIPRate(ip, "refresh_fail", refreshFailLimit, refreshWindowSec)
 			writeErr(w, http.StatusUnauthorized, "refresh_failed", "刷新会话失败，请重新配对")
 			return
 		}
@@ -1369,17 +1375,26 @@ func (s *Server) isIPRateExceeded(ip, bucket string, limit int, windowSec int64)
 	return len(kept) >= limit
 }
 
-func (s *Server) recordIPRate(ip, bucket string, windowSec int64) {
+func (s *Server) recordIPRate(ip, bucket string, limit int, windowSec int64) {
+	if limit <= 0 {
+		return
+	}
 	now := s.nowFn()
 	key := ip + ":" + bucket
 	s.ipRateMu.Lock()
 	defer s.ipRateMu.Unlock()
-	s.pruneAndCapIPRatesLocked(now, windowSec)
+	if _, exists := s.ipRates[key]; !exists {
+		s.pruneAndCapIPRatesLocked(now, windowSec)
+	}
 	kept := s.ipRates[key][:0]
 	for _, ts := range s.ipRates[key] {
 		if now-ts < windowSec {
 			kept = append(kept, ts)
 		}
+	}
+	if len(kept) >= limit {
+		s.ipRates[key] = kept[:limit]
+		return
 	}
 	s.ipRates[key] = append(kept, now)
 }
@@ -1389,7 +1404,9 @@ func (s *Server) allowIPRate(ip, bucket string, limit int, windowSec int64) bool
 	key := ip + ":" + bucket
 	s.ipRateMu.Lock()
 	defer s.ipRateMu.Unlock()
-	s.pruneAndCapIPRatesLocked(now, windowSec)
+	if _, exists := s.ipRates[key]; !exists {
+		s.pruneAndCapIPRatesLocked(now, windowSec)
+	}
 	kept := s.ipRates[key][:0]
 	for _, ts := range s.ipRates[key] {
 		if now-ts < windowSec {

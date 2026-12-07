@@ -649,6 +649,24 @@ func TestRefreshRateLimitResistsSharedProxyFloodAndTrustsDockerBridge(t *testing
 			t.Fatalf("expected junk refresh flood attempt %d to return 429, got %d", i, badRec.Code)
 		}
 	}
+	for i := 0; i < 150; i++ {
+		noDPoPReq := httptest.NewRequest(http.MethodPost, "https://domikia.example.com/v1/session/refresh", strings.NewReader(`{"refreshToken":"rt_missing_dpop"}`))
+		noDPoPReq.RemoteAddr = sharedAttackerIP
+		noDPoPRec := httptest.NewRecorder()
+		srv.AppHandler().ServeHTTP(noDPoPRec, noDPoPReq)
+		if noDPoPRec.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected post-limit missing-DPoP burst[%d] to return 429, got %d", i, noDPoPRec.Code)
+		}
+
+		bogusReq := httptest.NewRequest(http.MethodPost, "https://domikia.example.com/v1/session/refresh", strings.NewReader(`{"refreshToken":"rt_bogus_burst"}`))
+		bogusReq.RemoteAddr = sharedAttackerIP
+		bogusReq.Header.Set("DPoP", "invalid-proof")
+		bogusRec := httptest.NewRecorder()
+		srv.AppHandler().ServeHTTP(bogusRec, bogusReq)
+		if bogusRec.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected post-limit bogus-token burst[%d] to return 429, got %d", i, bogusRec.Code)
+		}
+	}
 
 	validBody, _ := json.Marshal(map[string]string{"refreshToken": pairOut.RefreshToken})
 	validReq := httptest.NewRequest(http.MethodPost, "https://domikia.example.com/v1/session/refresh", bytes.NewReader(validBody))
