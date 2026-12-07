@@ -1,5 +1,7 @@
 # Domikia
 
+**English** | [简体中文](README.zh-CN.md)
+
 **Safety-first self-hosted gateway & native cross-platform companion (iOS / HarmonyOS)** built on open JSON contracts for **Home Assistant**, **energy/EVSE adapters**, **space automation**, and **unified 3D model packs**.
 
 ## Key Highlights
@@ -23,6 +25,17 @@ flowchart LR
   BFF <-->|"REST + WebSocket + DPoP"| HM["HarmonyOS App (ArkUI + ArkGraphics 3D)"]
   ADMIN["Admin Web UI (127.0.0.1:8091)"] --> BFF
 ```
+
+## Repository Layout
+
+| Path | Description |
+|---|---|
+| [bff/](bff/) | Go BFF gateway (DPoP & P-256 challenge auth, SQLite WAL, HA client, provider pollers, projection engine, loopback Admin UI) |
+| [contract/](contract/) | Open JSON Schemas (`protocol`, `catalog`, `provider`, `model_pack`), design tokens, and demo fixtures |
+| [ios/](ios/) | Native iOS SwiftUI + RealityKit + Live Activity client & XcodeGen spec ([project.yml](ios/project.yml)) |
+| [harmony/](harmony/) | Native HarmonyOS ArkUI + ArkGraphics 3D + HUKS + widgets & Live View client |
+| [examples/mock-evse-provider/](examples/mock-evse-provider/) | Python 3 stdlib reference adapter implementing Provider Protocol v1 |
+| [tools/](tools/) | Procedural 3D sample EV generator and `.glb` + `.usdz` Model Pack bundler |
 
 ## 1-Minute Quickstart (Docker Demo Mode)
 
@@ -48,6 +61,12 @@ go run ./cmd/domikia-bff --config ./config.example.yaml --demo
 ```
 
 Open `http://127.0.0.1:8091/` in your browser for the embedded Admin Console. In `--demo` mode, `domikia-bff` automatically isolates state under `.domikia-demo/` (`demo.db`, `demo-jwt.secret`, `models/`) so demo pairings and uploads never mix with live data.
+
+## Live Home Assistant & Production Deployment
+
+1. Copy [bff/config.example.yaml](bff/config.example.yaml) (bare metal) or [bff/config.docker.example.yaml](bff/config.docker.example.yaml) (Docker) to `config.yaml` (ignored by Git).
+2. Set `home_assistant.ws_url`, `home_assistant.rest_url`, `DOMIKIA_HA_TOKEN`, `server.public_base_urls`, `server.allowed_origins`, `server.trusted_proxy_ips`, and map your `resources` / `rooms` entities.
+3. For Docker live mode, update [docker-compose.yml](docker-compose.yml) to remove `--demo`, mount `./config.yaml:/data/config.yaml:ro` with a dedicated live volume, and terminate TLS in front of `127.0.0.1:8090` (Nginx / Caddy forwarding HTTPS + WebSocket). Keep `:8091` strictly on loopback.
 
 ## Connecting Providers & Custom 3D Models
 
@@ -78,6 +97,7 @@ Open `http://127.0.0.1:8091/` in your browser for the embedded Admin Console. In
 - **Transport**: Plain HTTP (`http://domikia.local:8090` / `http://127.0.0.1:8090`) is intended strictly for local LAN/loopback development. Deploy production gateways behind HTTPS (`https://` / `wss://`); configured custom gateways will never silently fail over to cleartext LAN HTTP.
 - **L3 Hardware Keys**: The official iOS and HarmonyOS clients gate `biometric_v2` action keys locally via Secure Enclave / HUKS biometric prompts. On the server side, the BFF validates enrolled P-256 public key possession and challenge signatures (server-enforced App Attest / HUKS hardware attestation for untrusted custom clients is not yet implemented).
 
-## Disclaimer
+## Contributing & Disclaimer
 
-Domikia is provided under the [Apache License 2.0](LICENSE) for personal smart-home, energy-monitoring, and standard-protocol automation use. Users are solely responsible for ensuring that any external data sources, adapters, or 3D assets they connect comply with applicable laws and third-party terms.
+- Please read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting PRs or adapters.
+- Domikia is provided under the [Apache License 2.0](LICENSE) for personal smart-home, energy-monitoring, and standard-protocol automation use. Users are solely responsible for ensuring that any external data sources, adapters, or 3D assets they connect comply with applicable laws and third-party terms.
