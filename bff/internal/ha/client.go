@@ -248,7 +248,7 @@ func (c *Client) handleCompressedEvent(raw json.RawMessage, initialized *bool) {
 			Plus  *compressedState `json:"+"`
 			Minus *struct {
 				A []string `json:"a"`
-			} `json:"-"`
+			} `json:"-,"`
 		} `json:"c"`
 		R []string `json:"r"`
 	}

@@ -1,6 +1,69 @@
 package ha
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
+
+type recordingSink struct {
+	snapshot     map[string]EntityState
+	deltaChanged map[string]EntityState
+	removedAttrs map[string][]string
+	removedEnts  []string
+	upstreamUp   []bool
+}
+
+func (r *recordingSink) OnUpstreamStatus(connected bool) {
+	r.upstreamUp = append(r.upstreamUp, connected)
+}
+
+func (r *recordingSink) OnEntitySnapshot(states map[string]EntityState) {
+	r.snapshot = states
+}
+
+func (r *recordingSink) OnEntityDelta(changed map[string]EntityState, removedAttrs map[string][]string, removedEntities []string) {
+	r.deltaChanged = changed
+	r.removedAttrs = removedAttrs
+	r.removedEnts = removedEntities
+}
+
+func TestHandleCompressedEventDecodesRemovedAttributes(t *testing.T) {
+	sink := &recordingSink{}
+	cli := &Client{sink: sink}
+	initialized := false
+
+	initPayload := json.RawMessage(`{
+		"a": {
+			"sensor.chg_status": {
+				"s": "待机",
+				"a": {"status_code": 102, "plug_cycle_id": "cyc_1"},
+				"lu": 1765000100
+			}
+		}
+	}`)
+	cli.handleCompressedEvent(initPayload, &initialized)
+	if !initialized {
+		t.Fatal("expected initialized=true after initial snapshot event")
+	}
+	st, ok := sink.snapshot["sensor.chg_status"]
+	if !ok || st.Attributes["status_code"] != float64(102) || st.Attributes["plug_cycle_id"] != "cyc_1" {
+		t.Fatalf("unexpected initial snapshot attributes: %+v", st)
+	}
+
+	deltaPayload := json.RawMessage(`{
+		"c": {
+			"sensor.chg_status": {
+				"+": {"lu": 1765000200},
+				"-": {"a": ["status_code", "plug_cycle_id"]}
+			}
+		}
+	}`)
+	cli.handleCompressedEvent(deltaPayload, &initialized)
+	gotRemoved := sink.removedAttrs["sensor.chg_status"]
+	if len(gotRemoved) != 2 || gotRemoved[0] != "status_code" || gotRemoved[1] != "plug_cycle_id" {
+		t.Fatalf("expected removedAttrs [status_code plug_cycle_id], got %#v", sink.removedAttrs)
+	}
+}
 
 func TestCompressedStateFallsBackToLastChanged(t *testing.T) {
 	s := "home"

@@ -21,6 +21,9 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+
 	"github.com/Sailiono/domikia/bff/internal/auth"
 	"github.com/Sailiono/domikia/bff/internal/charger"
 	"github.com/Sailiono/domikia/bff/internal/commands"
@@ -2527,5 +2530,203 @@ func TestGuestAllowRequiresConfirmedPluggedConnection(t *testing.T) {
 	})
 	if err != nil || resHAOK.Status != "confirmed" || len(haUp.calls) != 1 || !strings.HasPrefix(haUp.calls[0], "script.chg_guest_allow:") {
 		t.Fatalf("expected HA guest_allow to dispatch script when plugged, err=%v res=%+v calls=%v", err, resHAOK, haUp.calls)
+	}
+}
+
+func TestHACompressedAttributeRemovalRejectsChargerPreconditions(t *testing.T) {
+	cfg := config.Config{
+		Resources: config.ResourcesConfig{
+			Charger: config.ChargerMapping{
+				ID:               "charger.primary",
+				Status:           "sensor.chg_status",
+				Plugged:          "binary_sensor.chg_plugged",
+				Charging:         "switch.chg_charging",
+				GuestAllow:       "switch.chg_guest_allow",
+				GuestLimit:       "number.chg_guest_limit",
+				StartScript:      "script.chg_start",
+				GuestAllowScript: "script.chg_guest_allow",
+			},
+		},
+	}
+	_ = cfg.NormalizeAndValidate()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	up := &fakeUpstream{}
+	exec := commands.NewExecutor(cfg, st, eng, up)
+
+	nowUnix := time.Now().Unix()
+	code, _, _ := st.CreatePairingCodeWithOptions("WSPhone", time.Minute, true, nowUnix)
+	_, sessPub, jkt := newKeypair(t)
+	_, actPub, _ := newKeypair(t)
+	dev, _ := st.RedeemPairingCodeWithPolicy(code, "ios", "WSPhone", sessPub, actPub, jkt, "biometric_v2", nowUnix)
+
+	deltaCh := make(chan map[string]any, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		ctx := r.Context()
+		if err := wsjson.Write(ctx, conn, map[string]any{"type": "auth_required"}); err != nil {
+			return
+		}
+		var authReq map[string]any
+		if err := wsjson.Read(ctx, conn, &authReq); err != nil {
+			return
+		}
+		if err := wsjson.Write(ctx, conn, map[string]any{"type": "auth_ok"}); err != nil {
+			return
+		}
+
+		subID := int64(1)
+		for i := 0; i < 2; i++ {
+			var req struct {
+				ID   int64  `json:"id"`
+				Type string `json:"type"`
+			}
+			if err := wsjson.Read(ctx, conn, &req); err != nil {
+				return
+			}
+			if req.Type == "subscribe_entities" {
+				subID = req.ID
+				_ = wsjson.Write(ctx, conn, map[string]any{"id": req.ID, "type": "result", "success": true, "result": nil})
+			} else {
+				_ = wsjson.Write(ctx, conn, map[string]any{"id": req.ID, "type": "result", "success": true, "result": map[string]any{"is_admin": true}})
+			}
+		}
+
+		lu := float64(time.Now().Unix())
+		initEv := map[string]any{
+			"id":   subID,
+			"type": "event",
+			"event": map[string]any{
+				"a": map[string]any{
+					"sensor.chg_status":         map[string]any{"s": "待机", "a": map[string]any{"status_code": 102, "plug_cycle_id": "cyc_ws1"}, "lu": lu},
+					"binary_sensor.chg_plugged": map[string]any{"s": "unavailable", "lu": lu},
+					"switch.chg_charging":       map[string]any{"s": "off", "lu": lu},
+					"switch.chg_guest_allow":    map[string]any{"s": "off", "lu": lu},
+				},
+			},
+		}
+		if err := wsjson.Write(ctx, conn, initEv); err != nil {
+			return
+		}
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev, ok := <-deltaCh:
+				if !ok {
+					return
+				}
+				if err := wsjson.Write(ctx, conn, map[string]any{"id": subID, "type": "event", "event": ev}); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	cli := ha.NewClient(wsURL, "", "tok", cfg.AllowlistedEntities(), eng)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cli.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		srv.CloseClientConnections()
+		srv.Close()
+		<-done
+	}()
+
+	waitForModule := func(desc string, cond func(mod projection.ModuleSnapshot) bool) projection.ModuleSnapshot {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			mod := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+			if cond(mod) {
+				return mod
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		mod := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+		t.Fatalf("timed out waiting for %s; last data=%+v", desc, mod.Data)
+		return mod
+	}
+
+	waitForModule("initial plugged cycle cyc_ws1", func(mod projection.ModuleSnapshot) bool {
+		pk, _ := mod.Data["pluggedKnown"].(bool)
+		pl, _ := mod.Data["plugged"].(bool)
+		return pk && pl && mod.Data["plugCycleId"] == "cyc_ws1"
+	})
+
+	// Delta 1: remove plug_cycle_id via HA compressed "-" attribute diff
+	deltaCh <- map[string]any{
+		"c": map[string]any{
+			"sensor.chg_status": map[string]any{
+				"+": map[string]any{"lu": float64(time.Now().Unix())},
+				"-": map[string]any{"a": []string{"plug_cycle_id"}},
+			},
+		},
+	}
+	modNoCycle := waitForModule("plugCycleId cleared after '-' attr removal", func(mod projection.ModuleSnapshot) bool {
+		return mod.Data["plugCycleId"] == nil
+	})
+	for _, act := range []string{"start", "guest_allow"} {
+		_, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+			ResourceID: "charger.primary", ActionID: act,
+			ExpectedControlRev: modNoCycle.ControlRev, PlugCycleID: "cyc_ws1", IdempotencyKey: "idem-rm-cyc-" + act,
+		})
+		ae, ok := err.(*commands.ActionError)
+		if !ok || ae.HTTPStatus != http.StatusPreconditionFailed || ae.Code != "plug_cycle_changed" {
+			t.Fatalf("after plug_cycle_id removal action=%s expected 412 plug_cycle_changed, got %v", act, err)
+		}
+	}
+
+	// Delta 2: restore plug_cycle_id = cyc_ws2
+	deltaCh <- map[string]any{
+		"c": map[string]any{
+			"sensor.chg_status": map[string]any{
+				"+": map[string]any{"a": map[string]any{"plug_cycle_id": "cyc_ws2"}, "lu": float64(time.Now().Unix())},
+			},
+		},
+	}
+	waitForModule("plugCycleId restored to cyc_ws2", func(mod projection.ModuleSnapshot) bool {
+		return mod.Data["plugCycleId"] == "cyc_ws2"
+	})
+
+	// Delta 3: remove status_code via HA compressed "-" attribute diff -> pluggedKnown=false & plugCycleId=nil
+	deltaCh <- map[string]any{
+		"c": map[string]any{
+			"sensor.chg_status": map[string]any{
+				"+": map[string]any{"lu": float64(time.Now().Unix())},
+				"-": map[string]any{"a": []string{"status_code"}},
+			},
+		},
+	}
+	modNoStatus := waitForModule("pluggedKnown=false after status_code removal", func(mod projection.ModuleSnapshot) bool {
+		pk, _ := mod.Data["pluggedKnown"].(bool)
+		return !pk && mod.Data["plugCycleId"] == nil
+	})
+	for _, act := range []string{"start", "guest_allow"} {
+		_, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+			ResourceID: "charger.primary", ActionID: act,
+			ExpectedControlRev: modNoStatus.ControlRev, PlugCycleID: "cyc_ws2", IdempotencyKey: "idem-rm-st-" + act,
+		})
+		ae, ok := err.(*commands.ActionError)
+		if !ok || ae.HTTPStatus != http.StatusPreconditionFailed || ae.Code != "charger_state_unknown" {
+			t.Fatalf("after status_code removal action=%s expected 412 charger_state_unknown, got %v", act, err)
+		}
+	}
+	if len(up.calls) != 0 {
+		t.Fatalf("expected 0 HA upstream calls across attribute removal cases, got %v", up.calls)
 	}
 }
