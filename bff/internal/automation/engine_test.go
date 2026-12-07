@@ -42,6 +42,29 @@ func (f *fakeDirectCommander) count() int {
 	return len(f.calls)
 }
 
+type hookDirectCommander struct {
+	mu     sync.Mutex
+	calls  []string
+	onExec func(action string) error
+}
+
+func (h *hookDirectCommander) ExecuteAction(_ context.Context, action string, _ map[string]any) error {
+	h.mu.Lock()
+	h.calls = append(h.calls, action)
+	fn := h.onExec
+	h.mu.Unlock()
+	if fn != nil {
+		return fn(action)
+	}
+	return nil
+}
+
+func (h *hookDirectCommander) count() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.calls)
+}
+
 func setupTestEnv(t *testing.T) (*store.Store, *projection.Engine, *commands.Executor, *fakeDirectCommander, *Engine) {
 	t.Helper()
 	st, err := store.Open(":memory:")
@@ -655,5 +678,127 @@ func TestAutomationMutationsRejectedAfterSessionFamilyRevoked(t *testing.T) {
 	reEnabled, err := eng.ToggleRuleWithSession(dev.ID, famID2, created.ID, true)
 	if err != nil || !reEnabled.Enabled {
 		t.Fatalf("expected active session family to toggle rule on, err=%v rule=%+v", err, reEnabled)
+	}
+}
+
+func TestScheduledAutomationActionBlockedAfterSessionRevocationMidRun(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := config.Config{}
+	cfg.Resources.Vehicle.ID = "vehicle.primary"
+	cfg.Resources.Charger.ID = "charger.primary"
+	cfg.DirectVehicle.Enabled = true
+	cfg.DirectCharger.Enabled = true
+
+	proj := projection.NewEngine(cfg, st)
+	exec := commands.NewExecutor(cfg, st, proj, nil)
+
+	now := time.Now().Unix()
+	boolPtr := func(b bool) *bool { return &b }
+	intPtr := func(v int) *int { return &v }
+	floatPtr := func(v float64) *float64 { return &v }
+
+	proj.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: true, Parked: boolPtr(true), Moving: false,
+		MoveStatus: intPtr(0), MoveStatusKnown: true,
+		SpeedKmh: floatPtr(0), SpeedKnown: true,
+		StateRev: "vrev_sched_1", MeasuredAt: &now, ReceivedAt: now,
+	})
+	proj.OnDirectCharger(charger.Snapshot{
+		Connected: true, ObservedAt: now, MeasuredAt: &now,
+		Plugged: boolPtr(true), Charging: boolPtr(false), PlugCycleID: "cyc_sched_1",
+	})
+
+	genKey := func() (string, string) {
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spki, err := x509.MarshalPKIXPublicKey(&k.PublicKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := sha256.Sum256(spki)
+		return base64.StdEncoding.EncodeToString(spki), hex.EncodeToString(h[:])
+	}
+	sessPub, jkt := genKey()
+	actPub, _ := genKey()
+	code, _, err := st.CreatePairingCodeWithOptions("SchedMidPhone", time.Minute, false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, err := st.RedeemPairingCodeWithPolicy(code, "ios", "SchedMidPhone", sessPub, actPub, jkt, "legacy", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt1, famID, _, err := st.IssueRefreshToken(dev.ID, "", 24*time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := st.RotateRefreshToken(rt1, 24*time.Hour, now+1, nil); err != nil {
+		t.Fatalf("clean rotation failed: %v", err)
+	}
+
+	vehHook := &hookDirectCommander{
+		onExec: func(action string) error {
+			// Simulate refresh-token reuse revoking famID mid-run after Action 1 executes
+			if _, _, _, err := st.RotateRefreshToken(rt1, 24*time.Hour, now+2, nil); err != store.ErrTokenReuse {
+				t.Fatalf("expected ErrTokenReuse during mid-run revocation, got %v", err)
+			}
+			_ = famID
+			return nil
+		},
+	}
+	chgCmd := &fakeDirectCommander{}
+	exec.SetDirectProviders(vehHook, chgCmd)
+
+	eng := NewEngine(st, proj, exec)
+	eng.nowFn = func() int64 { return now }
+
+	hhmm := time.Unix(now, 0).Format("15:04")
+	created, err := eng.ValidateAndSaveWithSession(dev.ID, famID, RuleDTO{
+		ID:          "rule_sched_mid_rev",
+		Name:        "定时两步自动化",
+		Enabled:     true,
+		Trigger:     TriggerSpec{Kind: "schedule", TimeHHMM: hhmm},
+		Actions:     []ActionSpec{{ResourceID: "vehicle.primary", ActionID: "ac_off"}, {ResourceID: "charger.primary", ActionID: "start"}},
+		CooldownSec: 60,
+	}, true)
+	if err != nil {
+		t.Fatalf("save scheduled rule: %v", err)
+	}
+	initialVer := created.Version
+
+	// First tick initializes previous telemetry baselines
+	eng.EvaluateTick(context.Background(), now-60)
+	// Second tick matches hhmm, reserves rule, runs Action 1 (revoking family), and must block Action 2
+	eng.EvaluateTick(context.Background(), now)
+
+	if vehHook.count() != 1 {
+		t.Fatalf("expected Action 1 to run once before revocation, got %d", vehHook.count())
+	}
+	if chgCmd.count() != 0 {
+		t.Fatalf("expected Action 2 to be blocked after mid-run session revocation, got %d charger calls", chgCmd.count())
+	}
+
+	afterRec, err := st.GetAutomation(created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterRec.Enabled || afterRec.Version <= initialVer {
+		t.Fatalf("expected rule disabled and version incremented after revocation, got enabled=%v ver=%d initialVer=%d", afterRec.Enabled, afterRec.Version, initialVer)
+	}
+
+	_, err = exec.ExecuteAutomatedWithGuards(context.Background(), "automation:"+created.ID, dev.ID, "", created.ID, initialVer, "charger.primary", "start", nil, false)
+	var actErr *commands.ActionError
+	if !errors.As(err, &actErr) || actErr.HTTPStatus != http.StatusConflict || actErr.Code != "rule_revoked" {
+		t.Fatalf("expected 409 rule_revoked for stale reservation, got err=%v", err)
+	}
+	if chgCmd.count() != 0 {
+		t.Fatalf("expected 0 charger dispatches after stale reservation check, got %d", chgCmd.count())
 	}
 }

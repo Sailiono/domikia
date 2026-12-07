@@ -416,7 +416,7 @@ func (e *Engine) RunRuleNowWithSession(ctx context.Context, actorDeviceID, sessi
 		}
 	}
 
-	return e.executeRuleActions(ctx, actorDeviceID, sessionFamilyID, dto, dryRun, runSourceLabel(dryRun), now)
+	return e.executeRuleActions(ctx, actorDeviceID, sessionFamilyID, dto, dryRun, runSourceLabel(dryRun), now, 0)
 }
 
 func (e *Engine) Run(ctx context.Context) {
@@ -569,7 +569,7 @@ func (e *Engine) EvaluateTick(ctx context.Context, nowUnix int64) int {
 		if dto.Trigger.Kind == "schedule" {
 			e.markFiredMinute(dto.ID, curDateMin)
 		}
-		res, _ := e.executeRuleActions(ctx, "automation:"+dto.ID, "", dto, false, "trigger:"+dto.Trigger.Kind, nowUnix)
+		res, _ := e.executeRuleActions(ctx, "automation:"+dto.ID, "", dto, false, "trigger:"+dto.Trigger.Kind, nowUnix, dto.Version)
 		e.leaveRule(dto.ID)
 		if res.Status == "ok" || res.Status == "partial" {
 			fired++
@@ -578,12 +578,16 @@ func (e *Engine) EvaluateTick(ctx context.Context, nowUnix int64) int {
 	return fired
 }
 
-func (e *Engine) executeRuleActions(ctx context.Context, actorID, sessionFamilyID string, dto RuleDTO, dryRun bool, source string, nowUnix int64) (RunResult, error) {
+func (e *Engine) executeRuleActions(ctx context.Context, actorID, sessionFamilyID string, dto RuleDTO, dryRun bool, source string, nowUnix, reservedRuleVersion int64) (RunResult, error) {
 	parts := make([]string, 0, len(dto.Actions))
 	okCount := 0
 	var authErr error
+	reservedRuleID := ""
+	if reservedRuleVersion > 0 {
+		reservedRuleID = dto.ID
+	}
 	for _, a := range dto.Actions {
-		msg, err := e.exec.ExecuteAutomatedOwnedWithSession(ctx, actorID, dto.OwnerDeviceID, sessionFamilyID, a.ResourceID, a.ActionID, a.Params, dryRun)
+		msg, err := e.exec.ExecuteAutomatedWithGuards(ctx, actorID, dto.OwnerDeviceID, sessionFamilyID, reservedRuleID, reservedRuleVersion, a.ResourceID, a.ActionID, a.Params, dryRun)
 		label := a.Label
 		if label == "" {
 			label = a.ResourceID + "." + a.ActionID
@@ -615,7 +619,8 @@ func (e *Engine) executeRuleActions(ctx context.Context, actorID, sessionFamilyI
 		status = "dry_ok"
 	}
 	summary := strings.Join(parts, "；")
-	_ = e.store.RecordAutomationRun(dto.ID, dto.Name, source, status, summary, !dryRun, nowUnix)
+	updateRuleTriggerTs := !dryRun && (authErr == nil || okCount > 0)
+	_ = e.store.RecordAutomationRun(dto.ID, dto.Name, source, status, summary, updateRuleTriggerTs, nowUnix)
 	res := RunResult{
 		RuleID:   dto.ID,
 		RuleName: dto.Name,

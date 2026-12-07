@@ -889,11 +889,16 @@ func (s *Server) handleRotateActionKey(w http.ResponseWriter, r *http.Request, d
 		writeErr(w, http.StatusBadRequest, "invalid_action_pub", "无效确认公钥")
 		return
 	}
+	sess, ok := authSessionFromContext(r.Context())
+	if !ok || sess.FamilyID == "" {
+		writeErr(w, http.StatusUnauthorized, "invalid_token", "访问令牌无效或已过期")
+		return
+	}
 	if auth.JWKThumbprint(newPub) == dev.SessionJKT {
 		writeErr(w, http.StatusBadRequest, "action_key_must_differ", "高危确认公钥不能与会话公钥相同")
 		return
 	}
-	updated, err := s.store.RotateActionKey(dev.ID, body.ChallengeID, strings.TrimSpace(body.NewActionPub), body.ActionKeyPolicy, s.nowFn(), func(curDev store.Device, ch store.ActionKeyChallengeRecord) error {
+	updated, err := s.store.RotateActionKeyWithSession(dev.ID, sess.FamilyID, body.ChallengeID, strings.TrimSpace(body.NewActionPub), body.ActionKeyPolicy, s.nowFn(), func(curDev store.Device, ch store.ActionKeyChallengeRecord) error {
 		oldPub, err := auth.ParseP256PublicKey(curDev.ActionPubB64)
 		if err != nil {
 			return err
@@ -905,6 +910,10 @@ func (s *Server) handleRotateActionKey(w http.ResponseWriter, r *http.Request, d
 		return auth.VerifyP256Signature(newPub, payload, body.NewSignature)
 	})
 	if err != nil {
+		if errors.Is(err, store.ErrSessionRevoked) {
+			writeErr(w, http.StatusUnauthorized, "session_revoked", "会话已失效或已被撤销，请重新配对")
+			return
+		}
 		if errors.Is(err, store.ErrDeviceRevoked) {
 			writeErr(w, http.StatusUnauthorized, "device_revoked", "设备未授权或已被撤销")
 			return

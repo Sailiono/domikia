@@ -885,6 +885,9 @@ func (e *Executor) verifyPreconditionSnapshot(snap projection.ModuleSnapshot, ok
 
 // CreateChallenge mints a 60s single-use signing challenge for L3 actions.
 func (e *Executor) CreateChallenge(dev store.Device, req ChallengeRequest) (store.ChallengeRecord, error) {
+	if !e.isKnownResource(req.ResourceID) {
+		return store.ChallengeRecord{}, &ActionError{HTTPStatus: http.StatusBadRequest, Code: "invalid_action", Message: ErrUnknownAction.Error()}
+	}
 	if !e.hasUpstreamFor(req.ResourceID) {
 		return store.ChallengeRecord{}, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "控制通道未就绪，处于只读待命状态"}
 	}
@@ -1350,6 +1353,10 @@ func (e *Executor) ExecuteAutomatedOwned(ctx context.Context, actorID, ownerDevi
 }
 
 func (e *Executor) ExecuteAutomatedOwnedWithSession(ctx context.Context, actorID, ownerDeviceID, sessionFamilyID, resourceID, actionID string, params map[string]any, dryRun bool) (string, error) {
+	return e.ExecuteAutomatedWithGuards(ctx, actorID, ownerDeviceID, sessionFamilyID, "", 0, resourceID, actionID, params, dryRun)
+}
+
+func (e *Executor) ExecuteAutomatedWithGuards(ctx context.Context, actorID, ownerDeviceID, sessionFamilyID, ruleID string, expectedRuleVersion int64, resourceID, actionID string, params map[string]any, dryRun bool) (string, error) {
 	if !e.isKnownResource(resourceID) {
 		return "", &ActionError{
 			HTTPStatus: http.StatusBadRequest,
@@ -1389,6 +1396,15 @@ func (e *Executor) ExecuteAutomatedOwnedWithSession(ctx context.Context, actorID
 	if ownerDeviceID != "" {
 		if _, err := e.store.GetActiveDevice(ownerDeviceID); err != nil {
 			return "", &ActionError{HTTPStatus: http.StatusUnauthorized, Code: "device_revoked", Message: "规则所属设备已被撤销，已拦截自动化执行"}
+		}
+	}
+	if ruleID != "" && expectedRuleVersion > 0 {
+		valid, vErr := e.store.IsAutomationReservationValid(ruleID, expectedRuleVersion)
+		if vErr != nil {
+			return "", &ActionError{HTTPStatus: http.StatusServiceUnavailable, Code: "store_unavailable", Message: "自动化规则状态校验暂时不可用"}
+		}
+		if !valid {
+			return "", &ActionError{HTTPStatus: http.StatusConflict, Code: "rule_revoked", Message: "自动化规则已禁用、修改或被撤销，已拦截执行"}
 		}
 	}
 

@@ -899,6 +899,14 @@ func (s *Store) RotateActionKey(
 	now int64,
 	verifySigs func(dev Device, ch ActionKeyChallengeRecord) error,
 ) (Device, error) {
+	return s.RotateActionKeyWithSession(deviceID, "", challengeID, newActionPub, newPolicy, now, verifySigs)
+}
+
+func (s *Store) RotateActionKeyWithSession(
+	deviceID, sessionFamilyID, challengeID, newActionPub, newPolicy string,
+	now int64,
+	verifySigs func(dev Device, ch ActionKeyChallengeRecord) error,
+) (Device, error) {
 	if newPolicy != "biometric_v2" {
 		return Device{}, ErrActionKeyChallengeInvalid
 	}
@@ -922,6 +930,9 @@ func (s *Store) RotateActionKey(
 	}
 	if dev.RevokedAt > 0 {
 		return Device{}, ErrDeviceRevoked
+	}
+	if err := verifyActiveSessionTx(tx, deviceID, sessionFamilyID, now); err != nil {
+		return Device{}, err
 	}
 	dev.BiometricApproved = bioApproved == 1
 	if !dev.BiometricApproved {
@@ -1439,6 +1450,23 @@ func (s *Store) UpdateAutomationOwnedWithSession(rule AutomationRule, actorDevic
 		return ErrForbidden
 	}
 	return ErrRuleConflict
+}
+
+func (s *Store) IsAutomationReservationValid(ruleID string, expectedVersion int64) (bool, error) {
+	if ruleID == "" || expectedVersion <= 0 {
+		return false, nil
+	}
+	var cnt int
+	err := s.db.QueryRow(
+		`SELECT COUNT(*) FROM automations
+		 WHERE id = ? AND enabled = 1 AND version = ?
+		   AND (owner_device_id = '' OR EXISTS (SELECT 1 FROM devices d WHERE d.id = automations.owner_device_id AND d.revoked_at = 0))`,
+		ruleID, expectedVersion,
+	).Scan(&cnt)
+	if err != nil {
+		return false, err
+	}
+	return cnt == 1, nil
 }
 
 func (s *Store) TryReserveAutomationExecution(id string, now, minAllowedPrevTs, expectedVersion int64) (bool, error) {
