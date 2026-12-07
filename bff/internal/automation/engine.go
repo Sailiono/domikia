@@ -359,11 +359,24 @@ func (e *Engine) DeleteRule(actorDeviceID, id string) error {
 }
 
 func (e *Engine) RunRuleNow(ctx context.Context, actorDeviceID, id string, dryRun bool) (RunResult, error) {
+	return e.RunRuleNowWithSession(ctx, actorDeviceID, "", id, dryRun)
+}
+
+func (e *Engine) RunRuleNowWithSession(ctx context.Context, actorDeviceID, sessionFamilyID, id string, dryRun bool) (RunResult, error) {
+	actor := strings.TrimSpace(actorDeviceID)
+	if sessionFamilyID != "" && actor != "" && !strings.HasPrefix(actor, "automation:") {
+		active, sErr := e.store.IsSessionFamilyActive(actor, sessionFamilyID, e.nowFn())
+		if sErr != nil {
+			return RunResult{}, &commands.ActionError{HTTPStatus: 503, Code: "store_unavailable", Message: "会话状态校验暂时不可用"}
+		}
+		if !active {
+			return RunResult{}, &commands.ActionError{HTTPStatus: 401, Code: "session_revoked", Message: "会话已失效或已被撤销，请重新配对"}
+		}
+	}
 	rec, err := e.store.GetAutomation(id)
 	if err != nil {
 		return RunResult{}, err
 	}
-	actor := strings.TrimSpace(actorDeviceID)
 	if !strings.HasPrefix(actor, "automation:") && rec.OwnerDeviceID != "" && rec.OwnerDeviceID != actor {
 		return RunResult{}, &commands.ActionError{HTTPStatus: 403, Code: "forbidden", Message: "无权触发其他设备创建的自动化规则"}
 	}
@@ -385,7 +398,7 @@ func (e *Engine) RunRuleNow(ctx context.Context, actorDeviceID, id string, dryRu
 		}
 	}
 
-	return e.executeRuleActions(ctx, actorDeviceID, dto, dryRun, runSourceLabel(dryRun), now), nil
+	return e.executeRuleActions(ctx, actorDeviceID, sessionFamilyID, dto, dryRun, runSourceLabel(dryRun), now)
 }
 
 func (e *Engine) Run(ctx context.Context) {
@@ -538,7 +551,7 @@ func (e *Engine) EvaluateTick(ctx context.Context, nowUnix int64) int {
 		if dto.Trigger.Kind == "schedule" {
 			e.markFiredMinute(dto.ID, curDateMin)
 		}
-		res := e.executeRuleActions(ctx, "automation:"+dto.ID, dto, false, "trigger:"+dto.Trigger.Kind, nowUnix)
+		res, _ := e.executeRuleActions(ctx, "automation:"+dto.ID, "", dto, false, "trigger:"+dto.Trigger.Kind, nowUnix)
 		e.leaveRule(dto.ID)
 		if res.Status == "ok" || res.Status == "partial" {
 			fired++
@@ -547,17 +560,23 @@ func (e *Engine) EvaluateTick(ctx context.Context, nowUnix int64) int {
 	return fired
 }
 
-func (e *Engine) executeRuleActions(ctx context.Context, actorID string, dto RuleDTO, dryRun bool, source string, nowUnix int64) RunResult {
+func (e *Engine) executeRuleActions(ctx context.Context, actorID, sessionFamilyID string, dto RuleDTO, dryRun bool, source string, nowUnix int64) (RunResult, error) {
 	parts := make([]string, 0, len(dto.Actions))
 	okCount := 0
+	var authErr error
 	for _, a := range dto.Actions {
-		msg, err := e.exec.ExecuteAutomatedOwned(ctx, actorID, dto.OwnerDeviceID, a.ResourceID, a.ActionID, a.Params, dryRun)
+		msg, err := e.exec.ExecuteAutomatedOwnedWithSession(ctx, actorID, dto.OwnerDeviceID, sessionFamilyID, a.ResourceID, a.ActionID, a.Params, dryRun)
 		label := a.Label
 		if label == "" {
 			label = a.ResourceID + "." + a.ActionID
 		}
 		if err != nil {
 			parts = append(parts, fmt.Sprintf("%s 失败(%s)", label, err.Error()))
+			if sessionFamilyID != "" {
+				if actErr, ok := err.(*commands.ActionError); ok && (actErr.HTTPStatus == 401 || actErr.HTTPStatus == 503) {
+					authErr = err
+				}
+			}
 			break
 		}
 		okCount++
@@ -579,13 +598,17 @@ func (e *Engine) executeRuleActions(ctx context.Context, actorID string, dto Rul
 	}
 	summary := strings.Join(parts, "；")
 	_ = e.store.RecordAutomationRun(dto.ID, dto.Name, source, status, summary, !dryRun, nowUnix)
-	return RunResult{
+	res := RunResult{
 		RuleID:   dto.ID,
 		RuleName: dto.Name,
 		DryRun:   dryRun,
 		Status:   status,
 		Summary:  summary,
 	}
+	if authErr != nil && okCount == 0 {
+		return res, authErr
+	}
+	return res, nil
 }
 
 func dryPrefix(dryRun bool) string {

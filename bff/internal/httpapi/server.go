@@ -367,7 +367,15 @@ func (s *Server) withAuth(next authedHandler) http.HandlerFunc {
 			return
 		}
 		dev, err := s.store.GetActiveDevice(claims.Sub)
-		if err != nil || dev.SessionJKT != claims.JKT {
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrDeviceRevoked) {
+				writeErr(w, http.StatusUnauthorized, "device_revoked", "设备未授权或已被撤销")
+				return
+			}
+			writeErr(w, http.StatusServiceUnavailable, "store_unavailable", "设备状态校验暂时不可用")
+			return
+		}
+		if dev.SessionJKT != claims.JKT {
 			writeErr(w, http.StatusUnauthorized, "device_revoked", "设备未授权或已被撤销")
 			return
 		}
@@ -722,7 +730,12 @@ func (s *Server) handleRunAutomation(w http.ResponseWriter, r *http.Request, dev
 		writeErr(w, http.StatusBadRequest, "missing_dry_run", "必须明确指定 dryRun 布尔值")
 		return
 	}
-	res, err := s.auto.RunRuleNow(r.Context(), dev.ID, r.PathValue("id"), *body.DryRun)
+	sess, ok := authSessionFromContext(r.Context())
+	if !ok || sess.FamilyID == "" {
+		writeErr(w, http.StatusUnauthorized, "invalid_token", "访问令牌无效或已过期")
+		return
+	}
+	res, err := s.auto.RunRuleNowWithSession(r.Context(), dev.ID, sess.FamilyID, r.PathValue("id"), *body.DryRun)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "not_found", "规则不存在")

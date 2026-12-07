@@ -906,11 +906,20 @@ func (e *Engine) projectChargerLocked() projectedModule {
 		sessionWh = int64(math.Round(*sessKwh * 1000))
 	}
 
-	var cycleID any = st.Attributes["plug_cycle_id"]
-	if cycleID == nil {
-		if alt, ok := e.raw[ch.Plugged].Attributes["plug_cycle_id"]; ok {
-			cycleID = alt
+	stCycleRaw, _ := st.Attributes["plug_cycle_id"].(string)
+	plugCycleRaw, _ := e.raw[ch.Plugged].Attributes["plug_cycle_id"].(string)
+	stCycle := strings.TrimSpace(stCycleRaw)
+	plugCycle := strings.TrimSpace(plugCycleRaw)
+	var cycleID any
+	switch {
+	case stCycle != "" && plugCycle != "":
+		if stCycle == plugCycle {
+			cycleID = stCycle
 		}
+	case stCycle != "":
+		cycleID = stCycle
+	case plugCycle != "":
+		cycleID = plugCycle
 	}
 
 	vehicleTag := st.Attributes["vehicle"]

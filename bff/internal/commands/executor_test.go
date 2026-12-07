@@ -1918,3 +1918,80 @@ func TestConflictingHAChargerReadingsFailClosed(t *testing.T) {
 		t.Fatalf("expected 0 upstream calls on conflicting charger readings, got %v", up.calls)
 	}
 }
+
+func TestConflictingHAPlugCycleIDsFailClosed(t *testing.T) {
+	cfg := config.Config{
+		Resources: config.ResourcesConfig{
+			Charger: config.ChargerMapping{
+				ID: "charger.primary", Status: "sensor.chg_status", Plugged: "binary_sensor.chg_plugged", Charging: "switch.chg_charging",
+				GuestAllow: "switch.chg_guest_allow", GuestLimit: "number.chg_guest_limit",
+			},
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	up := &fakeUpstream{}
+	exec := commands.NewExecutor(cfg, st, eng, up)
+
+	now := time.Now().Unix()
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	code, _, _ := st.CreatePairingCodeWithOptions("PhoneCycle", time.Minute, true, now)
+	_, sessPub, jkt := newKeypair(t)
+	_, actPub, _ := newKeypair(t)
+	dev, _ := st.RedeemPairingCodeWithPolicy(code, "ios", "PhoneCycle", sessPub, actPub, jkt, "biometric_v2", now)
+
+	eng.OnUpstreamStatus(true)
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", Attributes: map[string]any{"plug_cycle_id": "cyc_new"}, LastUpdated: nowISO},
+		"switch.chg_charging":       {EntityID: "switch.chg_charging", State: "off", LastUpdated: nowISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_old"}, LastUpdated: nowISO},
+	})
+	mod := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+	if mod.Data["plugCycleId"] != nil && mod.Data["plugCycleId"] != "" {
+		t.Fatalf("expected conflicting HA plug_cycle_id attributes to project empty/nil plugCycleId, got %v", mod.Data["plugCycleId"])
+	}
+
+	for _, cid := range []string{"cyc_old", "cyc_new"} {
+		if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+			ResourceID: "charger.primary", ActionID: "start",
+			ExpectedControlRev: mod.ControlRev, PlugCycleID: cid, IdempotencyKey: "idem-cycle-conflict-" + cid,
+		}); err == nil {
+			t.Fatalf("expected start with %q during cycle conflict to fail closed", cid)
+		} else if ae := err.(*commands.ActionError); ae.Code != "plug_cycle_changed" {
+			t.Fatalf("expected plug_cycle_changed, got %+v", ae)
+		}
+	}
+	if _, err := exec.CreateChallenge(dev, commands.ChallengeRequest{
+		ResourceID: "charger.primary", ActionID: "guest_allow",
+		ExpectedControlRev: mod.ControlRev, PlugCycleID: "cyc_old", IdempotencyKey: "idem-cycle-guest-old",
+	}); err == nil {
+		t.Fatal("expected CreateChallenge with conflicted cyc_old to fail closed")
+	} else if ae := err.(*commands.ActionError); ae.Code != "plug_cycle_changed" {
+		t.Fatalf("expected plug_cycle_changed on CreateChallenge, got %+v", ae)
+	}
+	if len(up.calls) != 0 {
+		t.Fatalf("expected 0 upstream calls during cycle conflict, got %v", up.calls)
+	}
+
+	// Once both entities agree on cyc_new, start succeeds
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", Attributes: map[string]any{"plug_cycle_id": "cyc_new"}, LastUpdated: nowISO},
+		"switch.chg_charging":       {EntityID: "switch.chg_charging", State: "off", LastUpdated: nowISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_new"}, LastUpdated: nowISO},
+	})
+	mod2 := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+	res, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "start",
+		ExpectedControlRev: mod2.ControlRev, PlugCycleID: "cyc_new", IdempotencyKey: "idem-cycle-agreed-ok",
+	})
+	if err != nil || res.Status != "confirmed" {
+		t.Fatalf("expected agreed cyc_new start to succeed, err=%v res=%+v", err, res)
+	}
+}

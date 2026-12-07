@@ -1294,6 +1294,10 @@ func (e *Executor) ExecuteAutomated(ctx context.Context, actorID, resourceID, ac
 }
 
 func (e *Executor) ExecuteAutomatedOwned(ctx context.Context, actorID, ownerDeviceID, resourceID, actionID string, params map[string]any, dryRun bool) (string, error) {
+	return e.ExecuteAutomatedOwnedWithSession(ctx, actorID, ownerDeviceID, "", resourceID, actionID, params, dryRun)
+}
+
+func (e *Executor) ExecuteAutomatedOwnedWithSession(ctx context.Context, actorID, ownerDeviceID, sessionFamilyID, resourceID, actionID string, params map[string]any, dryRun bool) (string, error) {
 	if !e.isKnownResource(resourceID) {
 		return "", &ActionError{
 			HTTPStatus: http.StatusBadRequest,
@@ -1315,10 +1319,19 @@ func (e *Executor) ExecuteAutomatedOwned(ctx context.Context, actorID, ownerDevi
 	defer lk.Unlock()
 
 	now := e.nowFn()
-	// Re-check device and rule-owner active status inside the lock before dispatch.
+	// Re-check device, rule-owner, and initiating session family status inside the lock before dispatch.
 	if actorID != "" && !strings.HasPrefix(actorID, "automation:") {
 		if _, err := e.store.GetActiveDevice(actorID); err != nil {
 			return "", &ActionError{HTTPStatus: http.StatusUnauthorized, Code: "device_revoked", Message: "设备未授权或已被撤销"}
+		}
+		if sessionFamilyID != "" {
+			active, sErr := e.store.IsSessionFamilyActive(actorID, sessionFamilyID, now)
+			if sErr != nil {
+				return "", &ActionError{HTTPStatus: http.StatusServiceUnavailable, Code: "store_unavailable", Message: "会话状态校验暂时不可用"}
+			}
+			if !active {
+				return "", &ActionError{HTTPStatus: http.StatusUnauthorized, Code: "session_revoked", Message: "会话已失效或已被撤销，请重新配对"}
+			}
 		}
 	}
 	if ownerDeviceID != "" {

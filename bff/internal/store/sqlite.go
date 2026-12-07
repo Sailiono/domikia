@@ -689,6 +689,9 @@ func (s *Store) RotateRefreshToken(rawToken string, ttl time.Duration, now int64
 		if _, rErr := tx.Exec(`UPDATE refresh_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at = 0`, now, famID); rErr != nil {
 			return dev, "", famID, rErr
 		}
+		if _, aErr := tx.Exec(`UPDATE automations SET enabled = 0, version = version + 1, updated_at = ? WHERE owner_device_id = ? AND enabled = 1`, now, dev.ID); aErr != nil {
+			return dev, "", famID, aErr
+		}
 		if cErr := tx.Commit(); cErr != nil {
 			return dev, "", famID, cErr
 		}
@@ -704,6 +707,7 @@ func (s *Store) RotateRefreshToken(rawToken string, ttl time.Duration, now int64
 	}
 	if rows, _ := res.RowsAffected(); rows != 1 {
 		_, _ = tx.Exec(`UPDATE refresh_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at = 0`, now, famID)
+		_, _ = tx.Exec(`UPDATE automations SET enabled = 0, version = version + 1, updated_at = ? WHERE owner_device_id = ? AND enabled = 1`, now, dev.ID)
 		_ = tx.Commit()
 		return dev, "", famID, ErrTokenReuse
 	}

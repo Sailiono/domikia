@@ -2,10 +2,20 @@ package automation
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Sailiono/domikia/bff/internal/charger"
 	"github.com/Sailiono/domikia/bff/internal/commands"
 	"github.com/Sailiono/domikia/bff/internal/config"
 	"github.com/Sailiono/domikia/bff/internal/ha"
@@ -412,5 +422,116 @@ func TestStaleHALocationRejectedUnderFreshProviderAndOwnershipEnforced(t *testin
 	}
 	if vehCmd.count() != 0 || resFuture.Status != "skipped" {
 		t.Fatalf("future-dated tracker must skip at_home and not trigger geofence, status=%s calls=%d", resFuture.Status, vehCmd.count())
+	}
+}
+
+func TestManualAutomationRunRejectedAfterSessionFamilyRevoked(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := config.Config{}
+	cfg.Resources.Vehicle.ID = "vehicle.primary"
+	cfg.Resources.Charger.ID = "charger.primary"
+	cfg.DirectVehicle.Enabled = true
+	cfg.DirectCharger.Enabled = true
+
+	proj := projection.NewEngine(cfg, st)
+	exec := commands.NewExecutor(cfg, st, proj, nil)
+	vehCmd := &fakeDirectCommander{}
+	chgCmd := &fakeDirectCommander{}
+	exec.SetDirectProviders(vehCmd, chgCmd)
+
+	eng := NewEngine(st, proj, exec)
+	now := time.Now().Unix()
+	eng.nowFn = func() int64 { return now }
+
+	boolPtr := func(b bool) *bool { return &b }
+	proj.OnDirectCharger(charger.Snapshot{
+		Connected:   true,
+		ObservedAt:  now,
+		MeasuredAt:  &now,
+		Plugged:     boolPtr(true),
+		Charging:    boolPtr(false),
+		PlugCycleID: "cyc_auto_fam",
+	})
+
+	genKey := func() (string, string) {
+		priv, gErr := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if gErr != nil {
+			t.Fatal(gErr)
+		}
+		der, _ := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+		xb, yb := make([]byte, 32), make([]byte, 32)
+		priv.PublicKey.X.FillBytes(xb)
+		priv.PublicKey.Y.FillBytes(yb)
+		raw := make([]byte, 65)
+		raw[0] = 0x04
+		copy(raw[1:33], xb)
+		copy(raw[33:65], yb)
+		sum := sha256.Sum256(raw)
+		return base64.StdEncoding.EncodeToString(der), hex.EncodeToString(sum[:])
+	}
+	sessPub, jkt := genKey()
+	actPub, _ := genKey()
+
+	code, _, err := st.CreatePairingCodeWithOptions("AutoFamPhone", time.Minute, false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, err := st.RedeemPairingCodeWithPolicy(code, "ios", "AutoFamPhone", sessPub, actPub, jkt, "legacy", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt1, famID, _, err := st.IssueRefreshToken(dev.ID, "", 24*time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := st.RotateRefreshToken(rt1, 24*time.Hour, now+1, nil); err != nil {
+		t.Fatalf("clean rotation failed: %v", err)
+	}
+
+	_, err = eng.ValidateAndSave(dev.ID, RuleDTO{
+		ID:          "rule_auto_fam_rev",
+		Name:        "自动充电规则",
+		Enabled:     true,
+		Trigger:     TriggerSpec{Kind: "manual"},
+		Actions:     []ActionSpec{{ResourceID: "charger.primary", ActionID: "start"}},
+		CooldownSec: 60,
+	}, true)
+	if err != nil {
+		t.Fatalf("save owned rule: %v", err)
+	}
+
+	// Revoke refresh family by replaying rt1 (keeps dev active)
+	if _, _, _, err := st.RotateRefreshToken(rt1, 24*time.Hour, now+2, nil); err != store.ErrTokenReuse {
+		t.Fatalf("expected ErrTokenReuse, got %v", err)
+	}
+
+	// Owned enabled rules belonging to that device must be atomically disabled
+	rec, err := st.GetAutomation("rule_auto_fam_rev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Enabled {
+		t.Fatalf("expected owned rule to be disabled when refresh family was revoked")
+	}
+
+	// Manual run with revoked family must fail closed (401 session_revoked) with 0 dispatches
+	_, err = eng.RunRuleNowWithSession(context.Background(), dev.ID, famID, "rule_auto_fam_rev", false)
+	var actErr *commands.ActionError
+	if !errors.As(err, &actErr) || actErr.HTTPStatus != http.StatusUnauthorized || actErr.Code != "session_revoked" {
+		t.Fatalf("expected 401 session_revoked on RunRuleNowWithSession, got err=%v", err)
+	}
+
+	// Lock-recheck inside ExecuteAutomatedOwnedWithSession must also reject revoked family directly
+	_, err = exec.ExecuteAutomatedOwnedWithSession(context.Background(), dev.ID, dev.ID, famID, "charger.primary", "start", nil, false)
+	if !errors.As(err, &actErr) || actErr.HTTPStatus != http.StatusUnauthorized || actErr.Code != "session_revoked" {
+		t.Fatalf("expected 401 session_revoked inside ExecuteAutomatedOwnedWithSession, got err=%v", err)
+	}
+	if chgCmd.count() != 0 {
+		t.Fatalf("expected 0 charger dispatches after session family revocation, got %d", chgCmd.count())
 	}
 }
