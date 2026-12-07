@@ -852,7 +852,7 @@ func weekdayAllowed(days []int, cur int) bool {
 }
 
 func freshHomeBool(mod projection.ModuleSnapshot, hasMod bool, nowUnix int64) (bool, bool) {
-	if !hasMod || mod.Stale || mod.ObservedAt <= 0 || nowUnix-mod.ObservedAt > 180 {
+	if !hasMod || mod.Stale || mod.ObservedAt <= 0 || nowUnix-mod.ObservedAt > 180 || mod.ObservedAt-nowUnix > 5 {
 		return false, false
 	}
 	v, ok := mod.Data["home"].(bool)
@@ -885,7 +885,7 @@ func freshPluggedBool(mod projection.ModuleSnapshot, hasMod bool, nowUnix int64)
 }
 
 func freshBool(mod projection.ModuleSnapshot, hasMod bool, key string, nowUnix int64, requireMeasured bool) (bool, bool) {
-	if !hasMod || mod.Stale || mod.ObservedAt <= 0 || nowUnix-mod.ObservedAt > 180 {
+	if !hasMod || mod.Stale || mod.ObservedAt <= 0 || nowUnix-mod.ObservedAt > 180 || mod.ObservedAt-nowUnix > 5 {
 		return false, false
 	}
 	if requireMeasured && (mod.MeasuredAt == nil || nowUnix-*mod.MeasuredAt > 300 || *mod.MeasuredAt-nowUnix > 15) {
@@ -896,7 +896,7 @@ func freshBool(mod projection.ModuleSnapshot, hasMod bool, key string, nowUnix i
 }
 
 func freshFloat(mod projection.ModuleSnapshot, hasMod bool, key string, nowUnix int64, requireMeasured bool) (float64, bool) {
-	if !hasMod || mod.Stale || mod.ObservedAt <= 0 || nowUnix-mod.ObservedAt > 180 {
+	if !hasMod || mod.Stale || mod.ObservedAt <= 0 || nowUnix-mod.ObservedAt > 180 || mod.ObservedAt-nowUnix > 5 {
 		return 0, false
 	}
 	if requireMeasured && (mod.MeasuredAt == nil || nowUnix-*mod.MeasuredAt > 300 || *mod.MeasuredAt-nowUnix > 15) {

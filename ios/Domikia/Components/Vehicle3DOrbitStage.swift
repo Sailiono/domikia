@@ -4,7 +4,30 @@ import RealityKit
 import SwiftUI
 import UIKit
 
-private enum VehicleStagePreviewCache {
+private final class CacheStateBox: @unchecked Sendable {
+    let lock = NSLock()
+    var writeEpoch: Int = 0
+}
+
+enum VehicleStagePreviewCache {
+    private static let state = CacheStateBox()
+
+    static func currentEpoch() -> Int {
+        state.lock.withLock { state.writeEpoch }
+    }
+
+    static func invalidateAndClear() {
+        state.lock.withLock {
+            state.writeEpoch += 1
+            if let darkUrl = cacheURL(isDark: true) {
+                try? FileManager.default.removeItem(at: darkUrl)
+            }
+            if let lightUrl = cacheURL(isDark: false) {
+                try? FileManager.default.removeItem(at: lightUrl)
+            }
+        }
+    }
+
     static func cacheURL(isDark: Bool) -> URL? {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent(isDark ? "vehicle_stage_cache_dark.jpg" : "vehicle_stage_cache_light.jpg")
@@ -18,11 +41,14 @@ private enum VehicleStagePreviewCache {
         return UIImage(data: data)
     }
 
-    static func save(image: UIImage, isDark: Bool) {
+    static func save(image: UIImage, isDark: Bool, epoch: Int) {
         guard let url = cacheURL(isDark: isDark) else { return }
         Task.detached(priority: .utility) {
             guard let data = image.jpegData(compressionQuality: 0.88) else { return }
-            try? data.write(to: url, options: .atomic)
+            state.lock.withLock {
+                guard epoch == state.writeEpoch else { return }
+                try? data.write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
+            }
         }
     }
 }
@@ -259,12 +285,14 @@ private final class VehicleARViewCoordinator: NSObject, UIGestureRecognizerDeleg
 
     func capturePreviewSnapshotIfHero(isDark: Bool) {
         let gen = loadGen
+        let cacheEpoch = VehicleStagePreviewCache.currentEpoch()
         snapshotTask?.cancel()
         snapshotTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(380))
             guard !Task.isCancelled,
                   let self,
                   gen == self.loadGen,
+                  cacheEpoch == VehicleStagePreviewCache.currentEpoch(),
                   self.loaded,
                   !self.isTopDown,
                   !(self.lastDemoMode ?? false),
@@ -276,9 +304,10 @@ private final class VehicleARViewCoordinator: NSObject, UIGestureRecognizerDeleg
             arView.snapshot(saveToHDR: false) { [weak self] image in
                 guard let self, let image,
                       gen == self.loadGen,
+                      cacheEpoch == VehicleStagePreviewCache.currentEpoch(),
                       !(self.lastDemoMode ?? false),
                       !self.isTopDown else { return }
-                VehicleStagePreviewCache.save(image: image, isDark: isDark)
+                VehicleStagePreviewCache.save(image: image, isDark: isDark, epoch: cacheEpoch)
             }
         }
     }

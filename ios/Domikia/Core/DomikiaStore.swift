@@ -357,6 +357,10 @@ public final class DomikiaStore {
         )
     }
 
+    private func canShowLiveError(entryModeGen: Int, entryPairGen: Int) -> Bool {
+        !demoMode && modeGen == entryModeGen && pairGen == entryPairGen
+    }
+
     public func setDemoMode(_ enabled: Bool) {
         guard demoMode != enabled else { return }
         modeGen += 1
@@ -367,6 +371,7 @@ public final class DomikiaStore {
         completeClearTask = nil
         if enabled {
             closeStream()
+            VehicleStagePreviewCache.invalidateAndClear()
             busyAction = false
             pendingActionKey = ""
             pendingActionLabel = ""
@@ -491,6 +496,7 @@ public final class DomikiaStore {
             throw ApiError(status: 0, code: "demo_mode_aborted", message: "演示模式下已禁止真实设备配对")
         }
         let entryModeGen = modeGen
+        let entryPairGen = pairGen
         let targetUrl = _customBaseUrl.isEmpty ? EndpointManager.defaultLanUrl : _customBaseUrl
         let urlValidation = EndpointManager.validateAndNormalizeGatewayUrl(targetUrl, allowInsecureLanHttp: allowInsecureLanHttp)
         guard urlValidation.url != nil else {
@@ -504,8 +510,8 @@ public final class DomikiaStore {
 
         do {
             await probeNetwork()
-            guard !demoMode && modeGen == entryModeGen else {
-                throw ApiError(status: 0, code: "demo_mode_aborted", message: "已切换至演示模式，已取消配对")
+            guard !demoMode && modeGen == entryModeGen && pairGen == entryPairGen else {
+                throw ApiError(status: 0, code: "demo_mode_aborted", message: "已切换至演示模式或状态已变更，已取消配对")
             }
             guard endpoints.getLabel() != "离线" else {
                 throw ApiError(status: 0, code: "offline", message: "暂未探测到 Domikia 服务端，请确认网络或填写隧道地址")
@@ -514,10 +520,10 @@ public final class DomikiaStore {
             guard let resolvedOrigin = EndpointManager.origin(of: baseUrl), !resolvedOrigin.isEmpty else {
                 throw ApiError(status: 0, code: "insecure_transport", message: "无法解析有效网关来源")
             }
-            let fence = LiveFence(modeEpoch: entryModeGen, pairEpoch: pairGen)
+            let fence = LiveFence(modeEpoch: entryModeGen, pairEpoch: entryPairGen)
             let outcome = try await api.pair(baseUrl: baseUrl, code: code, deviceName: deviceName, liveFence: fence)
-            guard !demoMode && modeGen == entryModeGen else {
-                throw ApiError(status: 0, code: "demo_mode_aborted", message: "已切换至演示模式，已取消配对")
+            guard !demoMode && modeGen == entryModeGen && pairGen == entryPairGen else {
+                throw ApiError(status: 0, code: "demo_mode_aborted", message: "已切换至演示模式或状态已变更，已取消配对")
             }
             guard KeychainSecretStore.write("accessToken", value: outcome.accessToken),
                   KeychainSecretStore.write("refreshToken", value: outcome.refreshToken) else {
@@ -545,15 +551,19 @@ public final class DomikiaStore {
 
             HapticEngine.trigger(.success)
             await syncAll(includeMeters: true)
-            if wsWantConnected && !demoMode {
+            if wsWantConnected && !demoMode && modeGen == entryModeGen {
                 await connectStream()
             }
-            statusBanner = "硬件密钥配对成功"
-            toastSeq += 1
+            if !demoMode && modeGen == entryModeGen {
+                statusBanner = "硬件密钥配对成功"
+                toastSeq += 1
+            }
         } catch {
             let msg = formatErr(error, fallback: "配对失败")
-            lastError = msg
-            toastSeq += 1
+            if !demoMode && modeGen == entryModeGen {
+                lastError = msg
+                toastSeq += 1
+            }
             throw ApiError(status: 0, code: "pair_failed", message: msg)
         }
     }
@@ -598,10 +608,9 @@ public final class DomikiaStore {
         KeychainSecretStore.write("refreshToken", value: "")
         DomikiaKeychainCrypto.shared.deleteDeviceKeys()
         activeModelFileUrl = nil
+        VehicleStagePreviewCache.invalidateAndClear()
         if let cacheBase = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
             try? FileManager.default.removeItem(at: cacheBase.appendingPathComponent("domikia_models", isDirectory: true))
-            try? FileManager.default.removeItem(at: cacheBase.appendingPathComponent("vehicle_stage_cache_dark.jpg"))
-            try? FileManager.default.removeItem(at: cacheBase.appendingPathComponent("vehicle_stage_cache_light.jpg"))
         }
         appleFeatures?.endAllActivitiesForIsolation()
     }
@@ -635,16 +644,21 @@ public final class DomikiaStore {
             let savedRefresh = KeychainSecretStore.write("refreshToken", value: refreshToken)
             let savedAccess = KeychainSecretStore.write("accessToken", value: accessToken)
             if !savedRefresh || !savedAccess {
-                lastError = "令牌持久化失败，重启后可能需重新配对"
-                toastSeq += 1
+                if canShowLiveError(entryModeGen: mGen, entryPairGen: pGen) {
+                    lastError = "令牌持久化失败，重启后可能需重新配对"
+                    toastSeq += 1
+                }
                 return false
             }
-            return !demoMode
+            return canShowLiveError(entryModeGen: mGen, entryPairGen: pGen)
         } catch let apiErr as ApiError {
             if pGen == pairGen && api.isSessionRevokedCode(apiErr.code) {
+                let showUI = canShowLiveError(entryModeGen: mGen, entryPairGen: pGen)
                 unpairLocal()
-                lastError = "设备会话已被撤销，请重新配对"
-                toastSeq += 1
+                if showUI {
+                    lastError = "设备会话已被撤销，请重新配对"
+                    toastSeq += 1
+                }
             }
             return false
         } catch {
@@ -717,15 +731,18 @@ public final class DomikiaStore {
         } catch let apiErr as ApiError {
             guard pGen == pairGen else { return }
             if api.isSessionRevokedCode(apiErr.code) {
+                let showUI = canShowLiveError(entryModeGen: mGen, entryPairGen: pGen)
                 unpairLocal()
-                lastError = "设备未授权或已被撤销，请重新配对"
-                toastSeq += 1
-            } else if userInitiated || rawSnapshotObj == nil {
+                if showUI {
+                    lastError = "设备未授权或已被撤销，请重新配对"
+                    toastSeq += 1
+                }
+            } else if canShowLiveError(entryModeGen: mGen, entryPairGen: pGen) && (userInitiated || rawSnapshotObj == nil) {
                 lastError = formatErr(apiErr, fallback: "同步失败")
                 toastSeq += 1
             }
         } catch {
-            guard pGen == pairGen else { return }
+            guard canShowLiveError(entryModeGen: mGen, entryPairGen: pGen) else { return }
             if userInitiated || rawSnapshotObj == nil {
                 lastError = formatErr(error, fallback: "同步失败")
                 toastSeq += 1
@@ -1071,14 +1088,19 @@ public final class DomikiaStore {
     }
 
     public func triggerActionKeyUpgradeManual() async {
+        guard !demoMode else { return }
+        let mGen = modeGen
+        let pGen = pairGen
         busyAction = true
         lastError = ""
         defer { busyAction = false }
         do {
             _ = try await upgradeActionKeyToBiometric(authTitle: "升级 Face ID 高危密钥")
         } catch {
-            lastError = formatErr(error, fallback: "硬件密钥升级失败")
-            toastSeq += 1
+            if canShowLiveError(entryModeGen: mGen, entryPairGen: pGen) {
+                lastError = formatErr(error, fallback: "硬件密钥升级失败")
+                toastSeq += 1
+            }
         }
     }
 

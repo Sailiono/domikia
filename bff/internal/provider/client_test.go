@@ -288,6 +288,18 @@ func TestVehicleProviderOmittedMotionFlagsAndMissingOK(t *testing.T) {
 	if err != nil || snapFlat.Connected {
 		t.Fatalf("expected flat state omitting connected to fail closed (Connected=false), got %+v err=%v", snapFlat, err)
 	}
+	if snapFlat.ReceivedAt != 0 {
+		t.Fatalf("expected flat state omitting observedAt to yield ReceivedAt=0, got %d", snapFlat.ReceivedAt)
+	}
+	// Verify flat state supplying receivedAt without observedAt still yields ReceivedAt=0
+	rtFlatRecv := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return jsonResp(http.StatusOK, map[string]any{"connected": true, "online": true, "receivedAt": 1765000000}), nil
+	})
+	cliFlatRecv, _ := provider.NewVehicleClientWithHTTP("http://provider.local:8093", "tok-123", 10*time.Second, nil, &http.Client{Transport: rtFlatRecv})
+	snapFlatRecv, err := cliFlatRecv.PollOnce(context.Background())
+	if err != nil || snapFlatRecv.ReceivedAt != 0 {
+		t.Fatalf("expected flat receivedAt without observedAt to stay 0, got %+v err=%v", snapFlatRecv, err)
+	}
 	if _, err := cli.FetchManifest(context.Background()); err == nil {
 		t.Fatal("expected manifest kind mismatch error")
 	}

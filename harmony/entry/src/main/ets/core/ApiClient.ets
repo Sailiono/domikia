@@ -132,7 +132,7 @@ export class ApiClient {
       if (this.demoBlocked) {
         throw new ApiError(0, 'demo_mode_aborted', '已切换为演示模式，已取消配对');
       }
-      if (fence !== undefined && this.modeEpoch !== fence.modeEpoch) {
+      if (fence !== undefined && (this.modeEpoch !== fence.modeEpoch || this.pairEpoch !== fence.pairEpoch)) {
         throw new ApiError(0, 'demo_mode_aborted', '会话状态已变更，已取消配对');
       }
       return;
@@ -141,7 +141,7 @@ export class ApiClient {
       if (this.demoBlocked) {
         throw new ApiError(0, 'demo_mode_aborted', '已切换为演示模式，已取消令牌刷新');
       }
-      if (fence !== undefined && this.pairEpoch !== fence.pairEpoch) {
+      if (fence !== undefined && (this.modeEpoch !== fence.modeEpoch || this.pairEpoch !== fence.pairEpoch)) {
         throw new ApiError(0, 'demo_mode_aborted', '配对状态已变更，已取消令牌刷新');
       }
     }

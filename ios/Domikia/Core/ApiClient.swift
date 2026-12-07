@@ -109,14 +109,14 @@ public final class ApiClient: @unchecked Sendable {
             if demoBlocked {
                 throw ApiError(status: 0, code: "demo_mode_aborted", message: "已切换为演示模式，已取消配对")
             }
-            if let fence, modeEpoch != fence.modeEpoch {
+            if let fence, (modeEpoch != fence.modeEpoch || pairEpoch != fence.pairEpoch) {
                 throw ApiError(status: 0, code: "demo_mode_aborted", message: "会话状态已变更，已取消配对")
             }
         case .refresh:
             if demoBlocked {
                 throw ApiError(status: 0, code: "demo_mode_aborted", message: "已切换为演示模式，已取消令牌刷新")
             }
-            if let fence, pairEpoch != fence.pairEpoch {
+            if let fence, (modeEpoch != fence.modeEpoch || pairEpoch != fence.pairEpoch) {
                 throw ApiError(status: 0, code: "demo_mode_aborted", message: "配对状态已变更，已取消令牌刷新")
             }
         }

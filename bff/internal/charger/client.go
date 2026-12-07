@@ -279,6 +279,10 @@ func (c *Client) PollOnce(ctx context.Context) (Snapshot, error) {
 			c.markDisconnected()
 			return Snapshot{}, err
 		}
+		if env.CycleID != "" && snap.PlugCycleID != "" && env.CycleID != snap.PlugCycleID {
+			c.markDisconnected()
+			return Snapshot{}, fmt.Errorf("conflicting plug cycle id: envelope=%q data=%q", env.CycleID, snap.PlugCycleID)
+		}
 		if snap.PlugCycleID == "" && env.CycleID != "" {
 			snap.PlugCycleID = env.CycleID
 		}
@@ -293,17 +297,13 @@ func (c *Client) PollOnce(ctx context.Context) (Snapshot, error) {
 			c.markDisconnected()
 			return Snapshot{}, err
 		}
-		if env.ObservedAt > 0 {
-			snap.ObservedAt = env.ObservedAt
-		}
+		snap.ObservedAt = env.ObservedAt
 		if snap.MeasuredAt == nil && env.MeasuredAt != nil {
 			snap.MeasuredAt = env.MeasuredAt
 		}
 	}
 	if env.Connected != nil {
 		snap.Connected = *env.Connected
-	} else if snap.CloudOnline != nil {
-		snap.Connected = *snap.CloudOnline
 	} else {
 		snap.Connected = false
 	}

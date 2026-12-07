@@ -8,14 +8,18 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/Sailiono/domikia/bff/internal/auth"
 	"github.com/Sailiono/domikia/bff/internal/charger"
@@ -1469,5 +1473,56 @@ func TestHardenedSecurityFailClosedMatrix(t *testing.T) {
 		PlugCycleID:        "cyc_no_obs", IdempotencyKey: "idem-chg-no-obs",
 	}); err == nil {
 		t.Fatal("expected direct charger missing ObservedAt to fail closed")
+	}
+
+	// 8. Migration of legacy DB with self-asserted biometric_v2 MUST NOT grant bio_approved and must downgrade policy
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rawDB.Exec(`CREATE TABLE devices (
+		id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL,
+		session_pub TEXT NOT NULL, action_pub TEXT NOT NULL,
+		action_key_version INTEGER NOT NULL DEFAULT 1, action_key_policy TEXT NOT NULL DEFAULT 'legacy',
+		session_jkt TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, revoked_at INTEGER NOT NULL DEFAULT 0
+	)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sessPub2, jkt2 := newKeypair(t)
+	_, actPub2, _ := newKeypair(t)
+	_, err = rawDB.Exec(
+		`INSERT INTO devices (id, name, platform, session_pub, action_pub, action_key_version, action_key_policy, session_jkt, created_at, last_seen_at, revoked_at)
+		 VALUES ('dev_legacy_mig', 'OldPhone', 'ios', ?, ?, 2, 'biometric_v2', ?, ?, ?, 0)`,
+		sessPub2, actPub2, jkt2, now, now,
+	)
+	_ = rawDB.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	migStore, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migStore.Close()
+	migDev, err := migStore.GetActiveDevice("dev_legacy_mig")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if migDev.BiometricApproved || migDev.ActionKeyPolicy != "legacy" {
+		t.Fatalf("migrated unverified biometric_v2 device must fail closed: %+v", migDev)
+	}
+	migExec := commands.NewExecutor(cfg, migStore, eng, nil)
+	migExec.SetDirectProviders(vehCmd, chgCmd)
+	if _, err := migExec.CreateChallenge(migDev, commands.ChallengeRequest{
+		ResourceID: "vehicle.primary", ActionID: "sentry_off", ExpectedControlRev: vehRev, IdempotencyKey: "idem-mig-deny-chg",
+	}); err == nil {
+		t.Fatal("expected unapproved migrated device CreateChallenge to fail closed")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 || (ae.Code != "biometric_not_approved" && ae.Code != "action_key_upgrade_required") {
+		t.Fatalf("expected 403 biometric/upgrade rejection, got %+v", ae)
+	}
+	if _, err := migStore.RotateActionKey(migDev.ID, "akc_none", actPub2, "biometric_v2", now, func(store.Device, store.ActionKeyChallengeRecord) error { return nil }); err != store.ErrBiometricNotApproved {
+		t.Fatalf("expected ErrBiometricNotApproved on migrated unapproved device, got %v", err)
 	}
 }

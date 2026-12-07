@@ -47,8 +47,9 @@ struct DomikiaCard {
           .padding({ left: 6, right: 2 })
           .onClick(() => {
             postCardAction(this, {
-              action: 'message',
-              params: { action: 'refresh' }
+              action: 'router',
+              abilityName: 'EntryAbility',
+              params: { targetTab: 0 }
             });
           })
       }

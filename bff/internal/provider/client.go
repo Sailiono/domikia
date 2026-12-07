@@ -336,7 +336,10 @@ func decodeVehicleState(raw []byte, _ int64) (VehicleSnapshot, error) {
 	if _, hasConnected := rawMap["connected"]; !hasConnected {
 		snap.Connected = false
 	}
-	if snap.ReceivedAt <= 0 {
+	// Require contract-compliant observedAt; never treat flat receivedAt as an observation clock.
+	if env.ObservedAt > 0 {
+		snap.ReceivedAt = env.ObservedAt
+	} else {
 		snap.ReceivedAt = 0
 	}
 	return snap, nil

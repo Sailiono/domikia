@@ -325,12 +325,8 @@ export class DomikiaStore implements StreamListener {
     this.api.syncTransportGate(this.demoMode, this.modeGen, this.pairGen, this.pairedOrigin, this.allowInsecureLanHttp);
   }
 
-  getModeGen(): number {
-    return this.modeGen;
-  }
-
-  getPairGen(): number {
-    return this.pairGen;
+  private canShowLiveError(entryModeGen: number, entryPairGen: number): boolean {
+    return !this.demoMode && this.modeGen === entryModeGen && this.pairGen === entryPairGen;
   }
 
   setDemoMode(enabled: boolean): void {
@@ -584,37 +580,10 @@ export class DomikiaStore implements StreamListener {
     }).catch(() => {});
   }
 
-  pushWidgetUpdateForForm(formId: string, expectedModeGen?: number, expectedPairGen?: number): void {
-    const gen = ++this.widgetGen;
-    this.widgetChain = this.widgetChain.then(async () => {
-      if (gen !== this.widgetGen) {
-        return;
-      }
-      if (expectedModeGen !== undefined && expectedModeGen !== this.modeGen) {
-        return;
-      }
-      if (expectedPairGen !== undefined && expectedPairGen !== this.pairGen) {
-        return;
-      }
-      const binding = formBindingData.createFormBindingData(this.buildWidgetPayload());
-      await this.updateOneFormWithRetry(formId, binding);
-    }).catch(() => {});
-  }
-
   triggerHaptic(durationMs: number = 22): void {
     try {
       vibrator.startVibration({ type: 'time', duration: durationMs }, { id: 0, usage: 'touch' }).catch(() => {});
     } catch (_e) {
-    }
-  }
-
-  async refreshSnapshotOnce(): Promise<void> {
-    if (this.demoMode || !this.isPaired()) {
-      return;
-    }
-    await this.probeNetwork();
-    if (!this.demoMode && this.isPaired()) {
-      await this.syncAll(false);
     }
   }
 
@@ -698,6 +667,7 @@ export class DomikiaStore implements StreamListener {
       throw new Error('演示模式下已禁止真实设备配对');
     }
     const entryModeGen = this.modeGen;
+    const entryPairGen = this.pairGen;
     const targetUrl = this.customBaseUrl.length > 0 ? this.customBaseUrl : EndpointManager.DEFAULT_LAN_URL;
     const urlCheck = EndpointManager.validateAndNormalizeGatewayUrl(targetUrl, this.allowInsecureLanHttp);
     if (!urlCheck.ok) {
@@ -710,8 +680,8 @@ export class DomikiaStore implements StreamListener {
     this.bump();
     try {
       await this.probeNetwork();
-      if (this.demoMode || this.modeGen !== entryModeGen) {
-        throw new Error('已切换至演示模式，已取消配对');
+      if (this.demoMode || this.modeGen !== entryModeGen || this.pairGen !== entryPairGen) {
+        throw new Error('已切换至演示模式或状态已变更，已取消配对');
       }
       if (this.endpoints.getLabel() === '离线') {
         throw new Error('暂未探测到 Domikia 服务端，请确认网络或填写隧道地址');
@@ -721,9 +691,9 @@ export class DomikiaStore implements StreamListener {
       if (!originCheck.ok || originCheck.origin.length === 0) {
         throw new Error('无法解析有效网关来源');
       }
-      const outcome = await this.api.pair(baseUrl, code, deviceName, new LiveFence(entryModeGen, this.pairGen));
-      if (this.demoMode || this.modeGen !== entryModeGen) {
-        throw new Error('已切换至演示模式，已取消配对');
+      const outcome = await this.api.pair(baseUrl, code, deviceName, new LiveFence(entryModeGen, entryPairGen));
+      if (this.demoMode || this.modeGen !== entryModeGen || this.pairGen !== entryPairGen) {
+        throw new Error('已切换至演示模式或状态已变更，已取消配对');
       }
       const savedPairedRefresh = writeSecureToken(SECURE_REFRESH_TOKEN_KEY, outcome.refreshToken);
       const savedPairedAccess = writeSecureToken(SECURE_ACCESS_TOKEN_KEY, outcome.accessToken);
@@ -753,15 +723,20 @@ export class DomikiaStore implements StreamListener {
 
       this.triggerHaptic(35);
       await this.syncAll(true);
-      if (this.wsWantConnected && !this.demoMode) {
+      if (this.wsWantConnected && !this.demoMode && this.modeGen === entryModeGen) {
         await this.connectStream();
       }
-      this.statusBanner = '硬件密钥配对成功';
-      this.toastSeq++;
+      if (!this.demoMode && this.modeGen === entryModeGen) {
+        this.statusBanner = '硬件密钥配对成功';
+        this.toastSeq++;
+      }
     } catch (e) {
-      this.lastError = this.formatErr(e as Object, '配对失败');
-      this.toastSeq++;
-      throw new Error(this.lastError);
+      const msg = this.formatErr(e as Object, '配对失败');
+      if (!this.demoMode && this.modeGen === entryModeGen) {
+        this.lastError = msg;
+        this.toastSeq++;
+      }
+      throw new Error(msg);
     } finally {
       this.loading = false;
       this.bump();
@@ -841,12 +816,13 @@ export class DomikiaStore implements StreamListener {
       return false;
     }
     const pGen = this.pairGen;
+    const mGen = this.modeGen;
     const rt = this.refreshToken;
     if (rt.length === 0) {
       return false;
     }
     try {
-      const next = await this.api.refresh(this.endpoints.getBaseUrl(), rt, new LiveFence(this.modeGen, pGen));
+      const next = await this.api.refresh(this.endpoints.getBaseUrl(), rt, new LiveFence(mGen, pGen));
       if (pGen !== this.pairGen || next.accessToken.length === 0 || next.refreshToken.length === 0) {
         return false;
       }
@@ -856,21 +832,26 @@ export class DomikiaStore implements StreamListener {
       const savedRefresh = writeSecureToken(SECURE_REFRESH_TOKEN_KEY, this.refreshToken);
       const savedAccess = writeSecureToken(SECURE_ACCESS_TOKEN_KEY, this.accessToken);
       if (!savedRefresh || !savedAccess) {
-        this.lastError = '令牌持久化失败，重启后可能需重新配对';
-        this.toastSeq++;
-        this.bump();
+        if (this.canShowLiveError(mGen, pGen)) {
+          this.lastError = '令牌持久化失败，重启后可能需重新配对';
+          this.toastSeq++;
+          this.bump();
+        }
         return false;
       }
-      return !this.demoMode;
+      return this.canShowLiveError(mGen, pGen);
     } catch (e) {
       if (pGen !== this.pairGen) {
         return false;
       }
       if (e instanceof ApiError && this.api.isSessionRevokedCode(e.code)) {
+        const showUI = this.canShowLiveError(mGen, pGen);
         this.unpairLocal();
-        this.lastError = '设备会话已被撤销，请重新配对';
-        this.toastSeq++;
-        this.bump();
+        if (showUI) {
+          this.lastError = '设备会话已被撤销，请重新配对';
+          this.toastSeq++;
+          this.bump();
+        }
       }
       return false;
     }
@@ -945,14 +926,19 @@ export class DomikiaStore implements StreamListener {
         return;
       }
       if (e instanceof ApiError && this.api.isSessionRevokedCode(e.code)) {
+        const showUI = this.canShowLiveError(mGen, pGen);
         this.unpairLocal();
-        this.lastError = '设备未授权或已被撤销，请重新配对';
-        this.toastSeq++;
-      } else if (userInitiated || this.rawSnapshotObj === undefined) {
-        this.lastError = this.formatErr(e as Object, '同步失败');
-        this.toastSeq++;
-      } else {
-        this.formatErr(e as Object, '后台同步失败');
+        if (showUI) {
+          this.lastError = '设备未授权或已被撤销，请重新配对';
+          this.toastSeq++;
+        }
+      } else if (this.canShowLiveError(mGen, pGen)) {
+        if (userInitiated || this.rawSnapshotObj === undefined) {
+          this.lastError = this.formatErr(e as Object, '同步失败');
+          this.toastSeq++;
+        } else {
+          this.formatErr(e as Object, '后台同步失败');
+        }
       }
     } finally {
       this.loading = false;
@@ -1420,14 +1406,22 @@ export class DomikiaStore implements StreamListener {
   }
 
   async triggerActionKeyUpgradeManual(): Promise<void> {
+    if (this.demoMode) {
+      return;
+    }
+    const mGen = this.modeGen;
+    const pGen = this.pairGen;
     this.busyAction = true;
     this.lastError = '';
     this.bump();
     try {
       await this.upgradeActionKeyToBiometric('升级系统人脸/指纹高危密钥');
     } catch (e) {
-      this.lastError = this.formatErr(e as Object, '硬件密钥升级失败');
-      this.toastSeq++;
+      const msg = this.formatErr(e as Object, '硬件密钥升级失败');
+      if (this.canShowLiveError(mGen, pGen)) {
+        this.lastError = msg;
+        this.toastSeq++;
+      }
     } finally {
       this.busyAction = false;
       this.bump();

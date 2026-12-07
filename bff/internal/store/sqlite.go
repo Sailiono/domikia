@@ -403,8 +403,8 @@ func (s *Store) ensureDeviceActionKeyColumns() error {
 		if _, err := s.db.Exec(`ALTER TABLE devices ADD COLUMN bio_approved INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return fmt.Errorf("add bio_approved: %w", err)
 		}
-		if _, err := s.db.Exec(`UPDATE devices SET bio_approved = 1 WHERE action_key_policy = 'biometric_v2'`); err != nil {
-			return fmt.Errorf("backfill bio_approved: %w", err)
+		if _, err := s.db.Exec(`UPDATE devices SET action_key_policy = 'legacy' WHERE bio_approved = 0 AND action_key_policy != 'legacy'`); err != nil {
+			return fmt.Errorf("downgrade unverified bio_approved rows: %w", err)
 		}
 	}
 	return nil

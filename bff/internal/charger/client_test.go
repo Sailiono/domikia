@@ -161,3 +161,41 @@ func TestDirectChargerKindMismatchAndMissingOKUncertain(t *testing.T) {
 		t.Fatalf("expected missing ok/uncertain in 200 reply to return indeterminate error, got %v", err)
 	}
 }
+
+func TestDirectChargerRejectsCycleConflictAndMissingEnvelopeConnected(t *testing.T) {
+	mode := "missing_connected"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode {
+		case "missing_connected":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"observedAt": 1765000000,
+				"data":       map[string]any{"cloud_online": true, "plugged": true},
+			})
+		case "cycle_conflict":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"connected":  true,
+				"observedAt": 1765000000,
+				"cycleId":    "cyc_env",
+				"data":       map[string]any{"plugged": true, "plug_cycle_id": "cyc_nested"},
+			})
+		}
+	}))
+	defer ts.Close()
+	tokFile := filepath.Join(t.TempDir(), "charger.token")
+	_ = os.WriteFile(tokFile, []byte("tok"), 0o600)
+	cli, err := charger.NewClient(ts.URL, tokFile, time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := cli.PollOnce(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Connected {
+		t.Fatalf("expected missing envelope connected to fail closed even with cloud_online=true")
+	}
+	mode = "cycle_conflict"
+	if _, err := cli.PollOnce(context.Background()); err == nil {
+		t.Fatal("expected conflicting envelope cycleId and data.plug_cycle_id to fail")
+	}
+}

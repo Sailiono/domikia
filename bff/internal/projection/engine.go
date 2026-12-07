@@ -549,18 +549,19 @@ func (e *Engine) haHomeWithMeasuredAtLocked(trackerID string) (any, any) {
 	if home == nil {
 		return nil, nil
 	}
+	now := e.nowFn()
 	ts := parseTimestamp(trEnt.LastUpdated)
 	if ts == nil {
 		ts = parseTimestamp(trEnt.LastChanged)
 	}
-	if ts != nil {
-		t := *ts
-		if e.haTrackerObservedAt > 0 && e.haTrackerObservedAt < t {
-			t = e.haTrackerObservedAt
-		}
-		return home, t
+	if ts == nil || *ts-now > 15 {
+		return home, nil
 	}
-	return home, nil
+	t := *ts
+	if e.haTrackerObservedAt > 0 && e.haTrackerObservedAt < t {
+		t = e.haTrackerObservedAt
+	}
+	return home, t
 }
 
 func (e *Engine) projectVehicleLocked() projectedModule {

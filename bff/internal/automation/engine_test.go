@@ -382,4 +382,35 @@ func TestStaleHALocationRejectedUnderFreshProviderAndOwnershipEnforced(t *testin
 	if vehCmd.count() != 0 {
 		t.Fatalf("stale HA tracker must not trigger geofence, got %d calls", vehCmd.count())
 	}
+
+	// Verify future-dated HA tracker (>15s ahead of now) is NOT made fresh by reconnect clamp
+	proj2.OnEntitySnapshot(map[string]ha.EntityState{
+		"device_tracker.ev": {
+			EntityID:    "device_tracker.ev",
+			State:       "home",
+			LastUpdated: time.Unix(now+3600, 0).UTC().Format(time.RFC3339),
+		},
+	})
+	mod := proj2.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"]
+	if mod.Data["homeMeasuredAt"] != nil {
+		t.Fatalf("future-dated HA tracker must yield nil homeMeasuredAt, got %v", mod.Data["homeMeasuredAt"])
+	}
+	_, err = eng2.ValidateAndSave("dev_owner_a", RuleDTO{
+		ID:         "rule_home_future_check",
+		Name:       "未来时钟检查",
+		Trigger:    TriggerSpec{Kind: "manual"},
+		Conditions: []ConditionSpec{{Kind: "at_home"}},
+		Actions:    []ActionSpec{{ResourceID: "vehicle.primary", ActionID: "prepare_on"}},
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng2.EvaluateTick(context.Background(), now)
+	resFuture, err := eng2.RunRuleNow(context.Background(), "dev_owner_a", "rule_home_future_check", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vehCmd.count() != 0 || resFuture.Status != "skipped" {
+		t.Fatalf("future-dated tracker must skip at_home and not trigger geofence, status=%s calls=%d", resFuture.Status, vehCmd.count())
+	}
 }

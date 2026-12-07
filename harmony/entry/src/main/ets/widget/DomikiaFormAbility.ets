@@ -18,17 +18,13 @@ export default class DomikiaFormAbility extends FormExtensionAbility {
   onUpdateForm(formId: string): void {
     const store = DomikiaStore.getInstance();
     store.init(this.context);
-    store.pushWidgetUpdateForForm(formId, store.getModeGen(), store.getPairGen());
+    formProvider.updateForm(formId, formBindingData.createFormBindingData(store.buildWidgetPayload())).catch(() => {});
   }
 
   onFormEvent(formId: string, _message: string): void {
     const store = DomikiaStore.getInstance();
     store.init(this.context);
-    const mGen = store.getModeGen();
-    const pGen = store.getPairGen();
-    store.refreshSnapshotOnce().then(() => {
-      store.pushWidgetUpdateForForm(formId, mGen, pGen);
-    }).catch(() => {});
+    formProvider.updateForm(formId, formBindingData.createFormBindingData(store.buildWidgetPayload())).catch(() => {});
   }
 
   onRemoveForm(formId: string): void {

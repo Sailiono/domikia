@@ -830,6 +830,9 @@ func (e *Executor) CreateChallenge(dev store.Device, req ChallengeRequest) (stor
 	if activeDev.ActionKeyPolicy != "biometric_v2" {
 		return store.ChallengeRecord{}, &ActionError{HTTPStatus: http.StatusForbidden, Code: "action_key_upgrade_required", Message: "高危操作需先升级为系统人脸/指纹硬件密钥"}
 	}
+	if !activeDev.BiometricApproved {
+		return store.ChallengeRecord{}, &ActionError{HTTPStatus: http.StatusForbidden, Code: "biometric_not_approved", Message: "管理员尚未授权该设备执行生物识别高危操作"}
+	}
 	paramsHash, _ := canonicalParamsHash(req.Params)
 	ch, err := e.store.CreateChallenge(activeDev.ID, req.ResourceID, req.ActionID, paramsHash, req.ExpectedControlRev, req.PlugCycleID, req.IdempotencyKey, e.nowFn())
 	if errors.Is(err, store.ErrTooManyChallenges) {
@@ -932,6 +935,10 @@ func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteReq
 		if dev.ActionKeyPolicy != "biometric_v2" {
 			e.store.RecordRejectedAudit(dev.ID, req.ResourceID, req.ActionID, spec.Level, "action_key_upgrade_required", now)
 			return store.CommandRecord{}, &ActionError{HTTPStatus: http.StatusForbidden, Code: "action_key_upgrade_required", Message: "高危操作需先升级为系统人脸/指纹硬件密钥"}
+		}
+		if !dev.BiometricApproved {
+			e.store.RecordRejectedAudit(dev.ID, req.ResourceID, req.ActionID, spec.Level, "biometric_not_approved", now)
+			return store.CommandRecord{}, &ActionError{HTTPStatus: http.StatusForbidden, Code: "biometric_not_approved", Message: "管理员尚未授权该设备执行生物识别高危操作"}
 		}
 		pub, err := auth.ParseP256PublicKey(dev.ActionPubB64)
 		if err != nil {
