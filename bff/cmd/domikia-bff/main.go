@@ -43,8 +43,15 @@ func main() {
 		}
 		cfg.Server.SQLitePath = filepath.Join(demoDir, "demo.db")
 		cfg.Server.JWTSecretFile = filepath.Join(demoDir, "demo-jwt.secret")
+		cfg.Server.AdminTokenFile = filepath.Join(demoDir, "demo-admin.token")
 		cfg.Server.ModelsDir = filepath.Join(demoDir, "models")
 		log.Printf("demo mode isolated storage: dir=%s", demoDir)
+	}
+	if cfg.ResolveAdminToken() == "" {
+		if _, err := auth.LoadOrCreateAdminToken(cfg.Server.AdminTokenFile); err != nil {
+			log.Fatalf("load admin token (%s): %v", cfg.Server.AdminTokenFile, err)
+		}
+		log.Printf("admin bearer token initialized at %s (0600)", cfg.Server.AdminTokenFile)
 	}
 	haToken := ""
 	if !*demoMode {
@@ -178,6 +185,7 @@ func main() {
 	}
 
 	autoEng := automation.NewEngine(st, eng, exec)
+	autoEng.SetLocation(cfg.ResolveLocation())
 	if err := autoEng.SeedPresetsIfEmpty(); err != nil {
 		log.Printf("WARN: seed automation presets: %v", err)
 	}

@@ -129,6 +129,15 @@ export class EndpointManager {
       out.error = '无效主机名';
       return out;
     }
+    if (authority.startsWith('[')) {
+      if (!/^[0-9a-f:.]+$/.test(host)) {
+        out.error = '无效 IPv6 主机字符';
+        return out;
+      }
+    } else if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(host)) {
+      out.error = '无效主机名格式';
+      return out;
+    }
     let portNum = 0;
     if (portStr.length > 0) {
       if (!/^\d{1,5}$/.test(portStr)) {

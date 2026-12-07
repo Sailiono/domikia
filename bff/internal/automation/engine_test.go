@@ -8,6 +8,7 @@ import (
 
 	"github.com/Sailiono/domikia/bff/internal/commands"
 	"github.com/Sailiono/domikia/bff/internal/config"
+	"github.com/Sailiono/domikia/bff/internal/ha"
 	"github.com/Sailiono/domikia/bff/internal/projection"
 	"github.com/Sailiono/domikia/bff/internal/provider"
 	"github.com/Sailiono/domikia/bff/internal/store"
@@ -62,11 +63,13 @@ func feedParkedVehicle(proj *projection.Engine, now int64, home, locked, moving 
 		mStatus = 1
 		spd = 35.0
 	}
+	parkedTrue := true
 	proj.OnDirectVehicle(provider.VehicleSnapshot{
 		Connected:       true,
 		Online:          true,
 		Home:            &home,
 		Locked:          &locked,
+		Parked:          &parkedTrue,
 		Moving:          moving,
 		MoveStatus:      &mStatus,
 		MoveStatusKnown: true,
@@ -277,5 +280,81 @@ func TestRevokingOwnerDeviceDisablesOwnedAutomation(t *testing.T) {
 	feedParkedVehicle(proj, now, false, true, false, 15, 20, 78)
 	if fired := eng.EvaluateTick(context.Background(), now); fired != 0 || vehCmd.count() != 0 {
 		t.Fatalf("revoked owner rule must never fire: fired=%d calls=%d", fired, vehCmd.count())
+	}
+}
+
+func TestStaleHALocationRejectedUnderFreshProviderAndOwnershipEnforced(t *testing.T) {
+	st, proj, _, vehCmd, eng := setupTestEnv(t)
+	now := time.Now().Unix()
+	eng.nowFn = func() int64 { return now }
+
+	// Seed stale HA home tracker alongside fresh direct mobility telemetry (without Home)
+	proj.OnUpstreamStatus(true)
+	_ = proj
+	staleCfg := config.Config{}
+	staleCfg.Resources.Vehicle.ID = "vehicle.primary"
+	staleCfg.Resources.Vehicle.Tracker = "device_tracker.ev"
+	staleCfg.DirectVehicle.Enabled = true
+	proj2 := projection.NewEngine(staleCfg, st)
+	exec2 := commands.NewExecutor(staleCfg, st, proj2, nil)
+	exec2.SetDirectProviders(vehCmd, nil)
+	eng2 := NewEngine(st, proj2, exec2)
+	eng2.nowFn = func() int64 { return now }
+	eng2.SetLocation(time.UTC)
+
+	// Provide stale HA home tracker (>600s old) AND fresh direct vehicle provider omitting Home
+	mStatus := 0
+	spd := 0.0
+	parked := true
+	locked := true
+	meas := now
+	proj2.OnUpstreamStatus(true)
+	proj2.OnEntitySnapshot(map[string]ha.EntityState{
+		"device_tracker.ev": {
+			EntityID:    "device_tracker.ev",
+			State:       "home",
+			LastUpdated: time.Unix(now-600, 0).UTC().Format(time.RFC3339),
+		},
+	})
+	proj2.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: true, Parked: &parked, Locked: &locked,
+		MoveStatus: &mStatus, MoveStatusKnown: true, SpeedKmh: &spd, SpeedKnown: true,
+		MeasuredAt: &meas, ReceivedAt: meas,
+	})
+	_, err := eng2.ValidateAndSave("dev_owner_a", RuleDTO{
+		ID:         "rule_home_cond",
+		Name:       "到家条件检查",
+		Trigger:    TriggerSpec{Kind: "manual"},
+		Conditions: []ConditionSpec{{Kind: "at_home"}},
+		Actions:    []ActionSpec{{ResourceID: "vehicle.primary", ActionID: "prepare_on"}},
+	}, true)
+	if err != nil {
+		t.Fatalf("save rule: %v", err)
+	}
+	resNoHome, err := eng2.RunRuleNow(context.Background(), "dev_owner_a", "rule_home_cond", false)
+	if err != nil || resNoHome.Status != "skipped" {
+		t.Fatalf("expected at_home condition without fresh HA tracker to skip, got res=%+v err=%v", resNoHome, err)
+	}
+
+	// Non-owner device must be rejected (403) for update, toggle, delete, and manual run
+	if _, err := eng2.ValidateAndSave("dev_other", RuleDTO{
+		ID:      "rule_home_cond",
+		Name:    "越权篡改",
+		Trigger: TriggerSpec{Kind: "manual"},
+		Actions: []ActionSpec{{ResourceID: "vehicle.primary", ActionID: "prepare_on"}},
+	}, false); err == nil {
+		t.Fatal("expected non-owner update to fail")
+	}
+	if _, err := eng2.ToggleRule("dev_other", "rule_home_cond", true); err == nil {
+		t.Fatal("expected non-owner toggle to fail")
+	}
+	if _, err := eng2.RunRuleNow(context.Background(), "dev_other", "rule_home_cond", true); err == nil {
+		t.Fatal("expected non-owner run to fail")
+	}
+	if err := eng2.DeleteRule("dev_other", "rule_home_cond"); err == nil {
+		t.Fatal("expected non-owner delete to fail")
+	}
+	if err := eng2.DeleteRule("dev_owner_a", "rule_home_cond"); err != nil {
+		t.Fatalf("expected owner delete to succeed, got %v", err)
 	}
 }

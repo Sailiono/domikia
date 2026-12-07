@@ -92,6 +92,7 @@ func newRandHex(t *testing.T) string {
 }
 
 func TestAdminImportAndAppResolveModelPack(t *testing.T) {
+	t.Setenv("DOMIKIA_ADMIN_TOKEN", "test-admin-secret-token-0123456789")
 	cfg := config.Config{
 		Server: config.ServerConfig{
 			AppListen:      "127.0.0.1:8090",
@@ -133,7 +134,16 @@ func TestAdminImportAndAppResolveModelPack(t *testing.T) {
 	}
 	_ = zw.Close()
 
+	// Unauthenticated Admin requests must fail closed with 401
+	unauthImport := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8091/admin/v1/models", bytes.NewReader(zipBuf.Bytes()))
+	unauthImportRec := httptest.NewRecorder()
+	srv.AdminHandler().ServeHTTP(unauthImportRec, unauthImport)
+	if unauthImportRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated admin import, got %d", unauthImportRec.Code)
+	}
+
 	importReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8091/admin/v1/models", &zipBuf)
+	importReq.Header.Set("Authorization", "Bearer test-admin-secret-token-0123456789")
 	importRec := httptest.NewRecorder()
 	srv.AdminHandler().ServeHTTP(importRec, importReq)
 	if importRec.Code != http.StatusOK {
@@ -142,6 +152,7 @@ func TestAdminImportAndAppResolveModelPack(t *testing.T) {
 
 	// 2. Mint pairing code and pair device through real HTTP handlers
 	codeReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8091/admin/v1/pairing-codes", strings.NewReader(`{"deviceName":"TestPhone"}`))
+	codeReq.Header.Set("Authorization", "Bearer test-admin-secret-token-0123456789")
 	codeRec := httptest.NewRecorder()
 	srv.AdminHandler().ServeHTTP(codeRec, codeReq)
 	if codeRec.Code != http.StatusOK {
@@ -202,6 +213,7 @@ func TestAdminImportAndAppResolveModelPack(t *testing.T) {
 }
 
 func TestAdminUIAndCSRFProtection(t *testing.T) {
+	t.Setenv("DOMIKIA_ADMIN_TOKEN", "csrf-test-admin-secret-0123456789")
 	cfg := config.Config{
 		Server: config.ServerConfig{
 			AppListen:      "127.0.0.1:8090",
@@ -240,7 +252,16 @@ func TestAdminUIAndCSRFProtection(t *testing.T) {
 		t.Fatalf("expected strict CSP header, got %q", csp)
 	}
 
+	// Unauthenticated admin API call must fail closed (401) even when no env/file set if omitted, and when wrong token
+	unauthStReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8091/admin/v1/status", nil)
+	unauthStRec := httptest.NewRecorder()
+	srv.AdminHandler().ServeHTTP(unauthStRec, unauthStReq)
+	if unauthStRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated admin status, got %d", unauthStRec.Code)
+	}
+
 	stReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8091/admin/v1/status", nil)
+	stReq.Header.Set("Authorization", "Bearer csrf-test-admin-secret-0123456789")
 	stRec := httptest.NewRecorder()
 	srv.AdminHandler().ServeHTTP(stRec, stReq)
 	if stRec.Code != http.StatusOK || !strings.Contains(stRec.Body.String(), `"demoMode":true`) {
@@ -248,6 +269,7 @@ func TestAdminUIAndCSRFProtection(t *testing.T) {
 	}
 
 	modReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8091/admin/v1/models", nil)
+	modReq.Header.Set("Authorization", "Bearer csrf-test-admin-secret-0123456789")
 	modRec := httptest.NewRecorder()
 	srv.AdminHandler().ServeHTTP(modRec, modReq)
 	if modRec.Code != http.StatusOK {
@@ -257,6 +279,7 @@ func TestAdminUIAndCSRFProtection(t *testing.T) {
 	// Cross-site Origin rejected
 	evilOrigin := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8091/admin/v1/pairing-codes", strings.NewReader(`{"deviceName":"Evil"}`))
 	evilOrigin.Header.Set("Origin", "https://evil.example")
+	evilOrigin.Header.Set("Authorization", "Bearer csrf-test-admin-secret-0123456789")
 	evilOriginRec := httptest.NewRecorder()
 	srv.AdminHandler().ServeHTTP(evilOriginRec, evilOrigin)
 	if evilOriginRec.Code != http.StatusForbidden {
@@ -266,16 +289,18 @@ func TestAdminUIAndCSRFProtection(t *testing.T) {
 	// Cross-site Sec-Fetch-Site rejected
 	evilFetch := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8091/admin/v1/pairing-codes", strings.NewReader(`{"deviceName":"Evil"}`))
 	evilFetch.Header.Set("Sec-Fetch-Site", "cross-site")
+	evilFetch.Header.Set("Authorization", "Bearer csrf-test-admin-secret-0123456789")
 	evilFetchRec := httptest.NewRecorder()
 	srv.AdminHandler().ServeHTTP(evilFetchRec, evilFetch)
 	if evilFetchRec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for Sec-Fetch-Site: cross-site, got %d", evilFetchRec.Code)
 	}
 
-	// Same-origin browser request allowed
+	// Same-origin browser request allowed with valid bearer token
 	sameReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8091/admin/v1/pairing-codes", strings.NewReader(`{"deviceName":"AdminBrowser"}`))
 	sameReq.Header.Set("Origin", "http://127.0.0.1:8091")
 	sameReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	sameReq.Header.Set("Authorization", "Bearer csrf-test-admin-secret-0123456789")
 	sameRec := httptest.NewRecorder()
 	srv.AdminHandler().ServeHTTP(sameRec, sameReq)
 	if sameRec.Code != http.StatusOK {

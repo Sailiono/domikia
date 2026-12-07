@@ -166,15 +166,25 @@ export class DomikiaStore implements StreamListener {
     const legacyAccess = this.prefs.getSync('accessToken', '') as string;
     const legacyRefresh = this.prefs.getSync('refreshToken', '') as string;
     if (legacyAccess.length > 0 || legacyRefresh.length > 0) {
-      if (secureAccess.length === 0 && legacyAccess.length > 0 && writeSecureToken(SECURE_ACCESS_TOKEN_KEY, legacyAccess)) {
+      let clearAccess = secureAccess.length > 0;
+      if (!clearAccess && legacyAccess.length > 0 && writeSecureToken(SECURE_ACCESS_TOKEN_KEY, legacyAccess)) {
         secureAccess = legacyAccess;
+        clearAccess = true;
       }
-      if (secureRefresh.length === 0 && legacyRefresh.length > 0 && writeSecureToken(SECURE_REFRESH_TOKEN_KEY, legacyRefresh)) {
+      let clearRefresh = secureRefresh.length > 0;
+      if (!clearRefresh && legacyRefresh.length > 0 && writeSecureToken(SECURE_REFRESH_TOKEN_KEY, legacyRefresh)) {
         secureRefresh = legacyRefresh;
+        clearRefresh = true;
       }
-      this.prefs.putSync('accessToken', '');
-      this.prefs.putSync('refreshToken', '');
-      this.flushPrefs().catch(() => {});
+      if (clearAccess && legacyAccess.length > 0) {
+        this.prefs.putSync('accessToken', '');
+      }
+      if (clearRefresh && legacyRefresh.length > 0) {
+        this.prefs.putSync('refreshToken', '');
+      }
+      if (clearAccess || clearRefresh) {
+        this.flushPrefs().catch(() => {});
+      }
     }
     this.accessToken = secureAccess;
     this.refreshToken = secureRefresh;
@@ -641,17 +651,21 @@ export class DomikiaStore implements StreamListener {
         throw new Error('暂未探测到 Domikia 服务端，请确认网络或填写隧道地址');
       }
       const baseUrl = this.endpoints.getBaseUrl();
+      const originCheck = EndpointManager.validateRequestTransport(baseUrl, this.allowInsecureLanHttp);
+      if (!originCheck.ok || originCheck.origin.length === 0) {
+        throw new Error('无法解析有效网关来源');
+      }
       const outcome = await this.api.pair(baseUrl, code, deviceName);
       if (this.demoMode || this.modeGen !== entryModeGen) {
         throw new Error('已切换至演示模式，已取消配对');
       }
-      if (!writeSecureToken(SECURE_ACCESS_TOKEN_KEY, outcome.accessToken) ||
-        !writeSecureToken(SECURE_REFRESH_TOKEN_KEY, outcome.refreshToken)) {
+      const savedPairedRefresh = writeSecureToken(SECURE_REFRESH_TOKEN_KEY, outcome.refreshToken);
+      const savedPairedAccess = writeSecureToken(SECURE_ACCESS_TOKEN_KEY, outcome.accessToken);
+      if (!savedPairedRefresh || !savedPairedAccess) {
         deleteSecureToken(SECURE_ACCESS_TOKEN_KEY);
         deleteSecureToken(SECURE_REFRESH_TOKEN_KEY);
         throw new Error('系统密钥资产库写入失败，无法保存配对凭据');
       }
-      const originCheck = EndpointManager.validateRequestTransport(baseUrl, this.allowInsecureLanHttp);
       this.pairGen++;
       this.deviceId = outcome.deviceId;
       this.deviceName = deviceName.trim();
@@ -659,7 +673,7 @@ export class DomikiaStore implements StreamListener {
       this.actionKeyVersion = outcome.actionKeyVersion;
       this.accessToken = outcome.accessToken;
       this.refreshToken = outcome.refreshToken;
-      this.pairedOrigin = originCheck.ok ? originCheck.origin : '';
+      this.pairedOrigin = originCheck.origin;
       this.api.setTokens(this.accessToken, this.refreshToken);
       this.syncApiGate();
       this.savePref('deviceId', this.deviceId);
@@ -762,8 +776,9 @@ export class DomikiaStore implements StreamListener {
       this.accessToken = next.accessToken;
       this.refreshToken = next.refreshToken;
       this.api.setTokens(this.accessToken, this.refreshToken);
-      if (!writeSecureToken(SECURE_ACCESS_TOKEN_KEY, this.accessToken) ||
-        !writeSecureToken(SECURE_REFRESH_TOKEN_KEY, this.refreshToken)) {
+      const savedRefresh = writeSecureToken(SECURE_REFRESH_TOKEN_KEY, this.refreshToken);
+      const savedAccess = writeSecureToken(SECURE_ACCESS_TOKEN_KEY, this.accessToken);
+      if (!savedRefresh || !savedAccess) {
         this.lastError = '令牌持久化失败，重启后可能需重新配对';
         this.toastSeq++;
         this.bump();
@@ -1449,6 +1464,8 @@ export class DomikiaStore implements StreamListener {
         const localHash = canonicalParamsSha256Hex(paramsJson);
         const nowSec = Math.floor(Date.now() / 1000);
         if (
+          ch.challengeId.length === 0 ||
+          ch.nonce.length === 0 ||
           ch.paramsHash !== localHash ||
           ch.expectedControlRev !== expectedRev ||
           ch.plugCycleId !== plugCycleId ||
@@ -1483,6 +1500,7 @@ export class DomikiaStore implements StreamListener {
         idemKey,
         challengeId,
         actionSig,
+        requireL3,
         fence
       );
     };

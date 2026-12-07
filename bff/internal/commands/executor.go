@@ -434,19 +434,20 @@ func (e *Executor) resolveChargerAction(actionID string, params map[string]any) 
 		}
 		lvl := "L2"
 		confirm := "slide"
-		precond := false
 		snap, hasSnap := e.engine.Module(e.cfg.Resources.Charger.ID)
 		allow, _ := snap.Data["guestAllow"].(bool)
 		allowKnown, hasAllowKnown := snap.Data["guestAllowKnown"].(bool)
 		useDirectCharger := e.cfg.DirectCharger.Enabled || e.chargerCmd != nil
 		source, _ := snap.Data["source"].(string)
 		sourceMatches := (useDirectCharger && source == "provider") || (!useDirectCharger && source == "ha")
-		if !hasSnap || snap.Stale || !sourceMatches || !hasAllowKnown || !allowKnown || allow {
+		now := e.nowFn()
+		freshObs := hasSnap && !snap.Stale && snap.ObservedAt > 0 && now-snap.ObservedAt <= 120 && snap.ObservedAt-now <= 5
+		freshMeas := snap.MeasuredAt != nil && now-*snap.MeasuredAt <= 180 && *snap.MeasuredAt-now <= 15
+		if !freshObs || !freshMeas || !sourceMatches || !hasAllowKnown || !allowKnown || allow {
 			lvl = "L3"
 			confirm = "page"
-			precond = true
 		}
-		return ActionSpec{Level: lvl, Precondition: precond, ConfirmStyle: confirm, RateBucket: "charger_cfg", RateLimit: 10, RateWindow: time.Minute},
+		return ActionSpec{Level: lvl, Precondition: true, ConfirmStyle: confirm, RateBucket: "charger_cfg", RateLimit: 10, RateWindow: time.Minute},
 			haCall{"number", "set_value", map[string]any{"entity_id": ch.GuestLimit, "value": math.Round(val*10) / 10}}, nil
 	case "refresh":
 		return ActionSpec{Level: "L1", RateBucket: "charger_refresh", RateLimit: 12, RateWindow: time.Minute},
@@ -755,14 +756,17 @@ func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expecte
 		if !moveKnown || !speedKnown || !hasMove || !hasSpeed {
 			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_unknown", Message: "车辆运动状态未知，已拒绝远程写入"}
 		}
+		if !parkedKnown || !parked {
+			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_not_parked", Message: "车辆未确认处于驻车(P)挡，已拦截远程控制"}
+		}
 	}
 	if resourceID == e.cfg.Resources.Charger.ID {
 		now := e.nowFn()
 		if snap.ObservedAt <= 0 || now-snap.ObservedAt > 120 || snap.ObservedAt-now > 5 {
 			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "充电桩状态已过期，请刷新后再试"}
 		}
-		if snap.MeasuredAt != nil && (now-*snap.MeasuredAt > 180 || *snap.MeasuredAt-now > 15) {
-			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "充电桩测量帧已过期，请刷新后再试"}
+		if snap.MeasuredAt == nil || now-*snap.MeasuredAt > 180 || *snap.MeasuredAt-now > 15 {
+			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "upstream_stale", Message: "充电桩测量帧缺失或已过期，请刷新后再试"}
 		}
 		plugged, _ := snap.Data["plugged"].(bool)
 		pluggedKnown, _ := snap.Data["pluggedKnown"].(bool)

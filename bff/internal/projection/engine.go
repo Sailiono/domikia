@@ -75,24 +75,27 @@ type Subscriber struct {
 
 // Engine holds trimmed entity state, projects strong-typed DTO modules, and emits coalesced patches.
 type Engine struct {
-	cfg       config.Config
-	epoch     string
-	allowSet  map[string]struct{}
-	energyIDs map[string]struct{}
-	store     *store.Store
-	nowFn     func() int64
+	cfg        config.Config
+	epoch      string
+	allowSet   map[string]struct{}
+	energyIDs  map[string]struct{}
+	chargerIDs map[string]struct{}
+	store      *store.Store
+	nowFn      func() int64
 
-	mu                sync.RWMutex
-	upstreamConnected bool
-	directVehicle     *provider.VehicleSnapshot
-	directCharger     *charger.Snapshot
-	raw               map[string]ha.EntityState
-	modules           map[string]ModuleSnapshot
-	history           map[string][]PatchRecord
-	subs              map[string]*Subscriber
-	pending           map[string]PatchRecord
-	flushScheduled    bool
-	meterRecomputes   int64
+	mu                  sync.RWMutex
+	upstreamConnected   bool
+	haChargerObservedAt int64
+	haTrackerObservedAt int64
+	directVehicle       *provider.VehicleSnapshot
+	directCharger       *charger.Snapshot
+	raw                 map[string]ha.EntityState
+	modules             map[string]ModuleSnapshot
+	history             map[string][]PatchRecord
+	subs                map[string]*Subscriber
+	pending             map[string]PatchRecord
+	flushScheduled      bool
+	meterRecomputes     int64
 }
 
 func NewEngine(cfg config.Config, st *store.Store) *Engine {
@@ -114,18 +117,31 @@ func NewEngine(cfg config.Config, st *store.Store) *Engine {
 			eIDs[eid] = struct{}{}
 		}
 	}
+	cIDs := make(map[string]struct{})
+	ch := cfg.Resources.Charger
+	for _, eid := range []string{
+		ch.Status, ch.Plugged, ch.Charging, ch.Mode, ch.TargetSOC,
+		ch.Power, ch.Voltage, ch.Current, ch.SessionEnergy,
+		ch.Efficiency, ch.MonthEnergy, ch.TotalEnergy,
+		ch.GuestAllow, ch.GuestAlert, ch.GuestLimit, ch.TokenDays,
+	} {
+		if eid != "" {
+			cIDs[eid] = struct{}{}
+		}
+	}
 	e := &Engine{
-		cfg:       cfg,
-		epoch:     "ep_" + hex.EncodeToString(buf),
-		allowSet:  allow,
-		energyIDs: eIDs,
-		store:     st,
-		nowFn:     func() int64 { return time.Now().Unix() },
-		raw:       make(map[string]ha.EntityState),
-		modules:   make(map[string]ModuleSnapshot),
-		history:   make(map[string][]PatchRecord),
-		subs:      make(map[string]*Subscriber),
-		pending:   make(map[string]PatchRecord),
+		cfg:        cfg,
+		epoch:      "ep_" + hex.EncodeToString(buf),
+		allowSet:   allow,
+		energyIDs:  eIDs,
+		chargerIDs: cIDs,
+		store:      st,
+		nowFn:      func() int64 { return time.Now().Unix() },
+		raw:        make(map[string]ha.EntityState),
+		modules:    make(map[string]ModuleSnapshot),
+		history:    make(map[string][]PatchRecord),
+		subs:       make(map[string]*Subscriber),
+		pending:    make(map[string]PatchRecord),
 	}
 	e.reprojectAllLocked(e.nowFn(), false, true)
 	return e
@@ -167,14 +183,13 @@ func (e *Engine) OnDirectVehicle(snap provider.VehicleSnapshot) {
 	defer e.mu.Unlock()
 	cp := snap
 	e.directVehicle = &cp
-	now := e.nowFn()
 	vehObservedAt := cp.ReceivedAt
 	veh := e.projectVehicleLocked()
 	e.applyModuleUpdateLocked(e.cfg.Resources.Vehicle.ID, vehObservedAt, veh.data, veh.measuredAt, !snap.Connected, vehicleControlKeys)
 	// Re-project charger effectiveMaxSocPct since vehicle limitSocPct may have changed without advancing charger ObservedAt.
 	chg := e.projectChargerLocked()
-	chgStale := !e.upstreamConnected
-	chgObservedAt := now
+	chgStale := !e.upstreamConnected || e.haChargerObservedAt <= 0
+	chgObservedAt := e.haChargerObservedAt
 	if e.directCharger != nil {
 		chgStale = !e.directCharger.Connected
 		chgObservedAt = e.directCharger.ObservedAt
@@ -208,22 +223,46 @@ func (e *Engine) OnDirectCharger(snap charger.Snapshot) {
 func (e *Engine) OnEntitySnapshot(states map[string]ha.EntityState) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	now := e.nowFn()
 	nextRaw := make(map[string]ha.EntityState, len(states))
+	hasCharger := false
+	hasTracker := false
+	trackerID := e.cfg.Resources.Vehicle.Tracker
 	for eid, st := range states {
 		if _, ok := e.allowSet[eid]; !ok {
 			continue
 		}
 		nextRaw[eid] = st
+		if _, isC := e.chargerIDs[eid]; isC {
+			hasCharger = true
+		}
+		if trackerID != "" && eid == trackerID {
+			hasTracker = true
+		}
+	}
+	if hasCharger {
+		e.haChargerObservedAt = now
+	} else {
+		e.haChargerObservedAt = 0
+	}
+	if hasTracker {
+		e.haTrackerObservedAt = now
+	} else {
+		e.haTrackerObservedAt = 0
 	}
 	e.raw = nextRaw
-	e.reprojectAllLocked(e.nowFn(), true, true)
+	e.reprojectAllLocked(now, true, true)
 }
 
 func (e *Engine) OnEntityDelta(changed map[string]ha.EntityState, removedAttrs map[string][]string, removed []string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	now := e.nowFn()
 	touched := false
 	touchedEnergy := false
+	touchedCharger := false
+	touchedTracker := false
+	trackerID := e.cfg.Resources.Vehicle.Tracker
 	for eid, st := range changed {
 		if _, ok := e.allowSet[eid]; !ok {
 			continue
@@ -247,6 +286,12 @@ func (e *Engine) OnEntityDelta(changed map[string]ha.EntityState, removedAttrs m
 		if _, isE := e.energyIDs[eid]; isE {
 			touchedEnergy = true
 		}
+		if _, isC := e.chargerIDs[eid]; isC {
+			touchedCharger = true
+		}
+		if trackerID != "" && eid == trackerID {
+			touchedTracker = true
+		}
 	}
 	for eid, keys := range removedAttrs {
 		if _, ok := e.allowSet[eid]; !ok {
@@ -266,6 +311,12 @@ func (e *Engine) OnEntityDelta(changed map[string]ha.EntityState, removedAttrs m
 		if _, isE := e.energyIDs[eid]; isE {
 			touchedEnergy = true
 		}
+		if _, isC := e.chargerIDs[eid]; isC {
+			touchedCharger = true
+		}
+		if trackerID != "" && eid == trackerID {
+			touchedTracker = true
+		}
 	}
 	for _, eid := range removed {
 		if _, ok := e.allowSet[eid]; !ok {
@@ -276,11 +327,23 @@ func (e *Engine) OnEntityDelta(changed map[string]ha.EntityState, removedAttrs m
 		if _, isE := e.energyIDs[eid]; isE {
 			touchedEnergy = true
 		}
+		if _, isC := e.chargerIDs[eid]; isC {
+			touchedCharger = true
+		}
+		if trackerID != "" && eid == trackerID {
+			touchedTracker = true
+		}
 	}
 	if !touched {
 		return
 	}
-	e.reprojectAllLocked(e.nowFn(), touchedEnergy, false)
+	if touchedCharger {
+		e.haChargerObservedAt = now
+	}
+	if touchedTracker {
+		e.haTrackerObservedAt = now
+	}
+	e.reprojectAllLocked(now, touchedEnergy, false)
 }
 
 func (e *Engine) Snapshot(filter []string) SnapshotEnvelope {
@@ -430,8 +493,8 @@ func (e *Engine) reprojectAllLocked(now int64, recomputeEnergy, forceAll bool) {
 	e.applyModuleUpdateLocked(e.cfg.Resources.Vehicle.ID, vehObservedAt, veh.data, veh.measuredAt, vehStale, vehicleControlKeys)
 
 	chg := e.projectChargerLocked()
-	chgStale := !e.upstreamConnected
-	chgObservedAt := now
+	chgStale := !e.upstreamConnected || e.haChargerObservedAt <= 0
+	chgObservedAt := e.haChargerObservedAt
 	if e.directCharger != nil {
 		chgStale = !e.directCharger.Connected
 		chgObservedAt = e.directCharger.ObservedAt
@@ -463,6 +526,36 @@ type projectedModule struct {
 	measuredAt *int64
 }
 
+func (e *Engine) haHomeWithMeasuredAtLocked(trackerID string) (any, any) {
+	if trackerID == "" || !e.upstreamConnected {
+		return nil, nil
+	}
+	trEnt, ok := e.raw[trackerID]
+	if !ok {
+		return nil, nil
+	}
+	var home any = nil
+	if trEnt.State == "home" {
+		home = true
+	} else if trEnt.State != "" && trEnt.State != "unknown" && trEnt.State != "unavailable" {
+		home = false
+	}
+	if home == nil {
+		return nil, nil
+	}
+	if ts := parseTimestamp(trEnt.LastUpdated); ts != nil {
+		t := *ts
+		if e.haTrackerObservedAt > 0 && e.haTrackerObservedAt < t {
+			t = e.haTrackerObservedAt
+		}
+		return home, t
+	}
+	if e.haTrackerObservedAt > 0 {
+		return home, e.haTrackerObservedAt
+	}
+	return home, nil
+}
+
 func (e *Engine) projectVehicleLocked() projectedModule {
 	v := e.cfg.Resources.Vehicle
 
@@ -484,12 +577,14 @@ func (e *Engine) projectVehicleLocked() projectedModule {
 	if e.directVehicle != nil {
 		dv := e.directVehicle
 		var home any = nil
+		var homeMeasuredAt any = nil
 		if dv.Home != nil {
 			home = *dv.Home
-		} else if tracker := e.raw[v.Tracker].State; tracker == "home" {
-			home = true
-		} else if tracker != "" && tracker != "unknown" && tracker != "unavailable" {
-			home = false
+			if dv.MeasuredAt != nil {
+				homeMeasuredAt = *dv.MeasuredAt
+			}
+		} else {
+			home, homeMeasuredAt = e.haHomeWithMeasuredAtLocked(v.Tracker)
 		}
 		var limitSoc any = nil
 		if dv.LimitSOCPct != nil {
@@ -508,6 +603,7 @@ func (e *Engine) projectVehicleLocked() projectedModule {
 				"name":                 nonEmptyOrDefault(v.Title, "My EV"),
 				"online":               dv.Online,
 				"home":                 home,
+				"homeMeasuredAt":       homeMeasuredAt,
 				"socPct":               derefFloat(dv.SOCPct),
 				"limitSocPct":          limitSoc,
 				"chargingState":        nonEmptyOrNil(dv.ChargingState),
@@ -592,13 +688,7 @@ func (e *Engine) projectVehicleLocked() projectedModule {
 	if rawLimit != nil && *rawLimit >= 50 && *rawLimit <= 100 {
 		limitSoc = int(math.Round(*rawLimit))
 	}
-	tracker := e.raw[v.Tracker].State
-	var home any = nil
-	if tracker == "home" {
-		home = true
-	} else if tracker != "" && tracker != "unknown" && tracker != "unavailable" {
-		home = false
-	}
+	home, homeMeasuredAt := e.haHomeWithMeasuredAtLocked(v.Tracker)
 
 	var measuredAt *int64
 	if ts := parseTimestamp(e.raw[v.Updated].State); ts != nil {
@@ -614,6 +704,7 @@ func (e *Engine) projectVehicleLocked() projectedModule {
 			"name":                 nonEmptyOrDefault(v.Title, "My EV"),
 			"online":               stateBool(e.raw[v.Online].State),
 			"home":                 home,
+			"homeMeasuredAt":       homeMeasuredAt,
 			"socPct":               derefFloat(soc),
 			"limitSocPct":          limitSoc,
 			"chargingState":        nonEmptyOrNil(e.raw[v.ChargeState].State),
@@ -749,7 +840,33 @@ func (e *Engine) projectChargerLocked() projectedModule {
 	guestAllowState := strings.TrimSpace(e.raw[ch.GuestAllow].State)
 	guestAllowKnown := guestAllowState == "on" || guestAllowState == "off"
 
+	var measuredAt *int64
+	corePresent := false
+	for _, eid := range []string{ch.Status, ch.Plugged, ch.Charging, ch.GuestAllow} {
+		if eid == "" {
+			continue
+		}
+		stEnt, exists := e.raw[eid]
+		if !exists {
+			continue
+		}
+		corePresent = true
+		ts := parseTimestamp(stEnt.LastUpdated)
+		if ts == nil {
+			measuredAt = nil
+			break
+		}
+		if measuredAt == nil || *ts < *measuredAt {
+			tVal := *ts
+			measuredAt = &tVal
+		}
+	}
+	if !corePresent {
+		measuredAt = nil
+	}
+
 	return projectedModule{
+		measuredAt: measuredAt,
 		data: map[string]any{
 			"source":             "ha",
 			"statusCode":         statusCode,

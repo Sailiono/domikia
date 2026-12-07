@@ -306,6 +306,13 @@ func (e *Engine) ValidateAndSave(actorDeviceID string, dto RuleDTO, isCreate boo
 	if err != nil {
 		return RuleDTO{}, err
 	}
+	actor := strings.TrimSpace(actorDeviceID)
+	if prev.OwnerDeviceID != "" && prev.OwnerDeviceID != actor {
+		return RuleDTO{}, &commands.ActionError{HTTPStatus: 403, Code: "forbidden", Message: "无权修改其他设备创建的自动化规则"}
+	}
+	if prev.OwnerDeviceID != "" {
+		dto.OwnerDeviceID = prev.OwnerDeviceID
+	}
 	dto.CreatedAt = prev.CreatedAt
 	dto.LastTriggeredAt = prev.LastTriggeredAt
 	dto.LastStatus = prev.LastStatus
@@ -327,14 +334,30 @@ func (e *Engine) ValidateAndSave(actorDeviceID string, dto RuleDTO, isCreate boo
 }
 
 func (e *Engine) ToggleRule(actorDeviceID, id string, enabled bool) (RuleDTO, error) {
-	rec, err := e.store.SetAutomationEnabledWithOwner(id, strings.TrimSpace(actorDeviceID), enabled, e.nowFn())
+	prev, err := e.store.GetAutomation(id)
+	if err != nil {
+		return RuleDTO{}, err
+	}
+	actor := strings.TrimSpace(actorDeviceID)
+	if prev.OwnerDeviceID != "" && prev.OwnerDeviceID != actor {
+		return RuleDTO{}, &commands.ActionError{HTTPStatus: 403, Code: "forbidden", Message: "无权修改其他设备创建的自动化规则"}
+	}
+	rec, err := e.store.SetAutomationEnabledWithOwner(id, actor, enabled, e.nowFn())
 	if err != nil {
 		return RuleDTO{}, err
 	}
 	return recordToDTO(rec)
 }
 
-func (e *Engine) DeleteRule(id string) error {
+func (e *Engine) DeleteRule(actorDeviceID, id string) error {
+	prev, err := e.store.GetAutomation(id)
+	if err != nil {
+		return err
+	}
+	actor := strings.TrimSpace(actorDeviceID)
+	if prev.OwnerDeviceID != "" && prev.OwnerDeviceID != actor {
+		return &commands.ActionError{HTTPStatus: 403, Code: "forbidden", Message: "无权删除其他设备创建的自动化规则"}
+	}
 	return e.store.DeleteAutomation(id)
 }
 
@@ -342,6 +365,10 @@ func (e *Engine) RunRuleNow(ctx context.Context, actorDeviceID, id string, dryRu
 	rec, err := e.store.GetAutomation(id)
 	if err != nil {
 		return RunResult{}, err
+	}
+	actor := strings.TrimSpace(actorDeviceID)
+	if !strings.HasPrefix(actor, "automation:") && rec.OwnerDeviceID != "" && rec.OwnerDeviceID != actor {
+		return RunResult{}, &commands.ActionError{HTTPStatus: 403, Code: "forbidden", Message: "无权触发其他设备创建的自动化规则"}
 	}
 	dto, err := recordToDTO(rec)
 	if err != nil {
@@ -589,12 +616,12 @@ func (e *Engine) checkConditions(conds []ConditionSpec, nowUnix int64) (bool, st
 	for _, c := range conds {
 		switch c.Kind {
 		case "at_home":
-			v, ok := freshBool(vehSnap, hasVeh, "home", nowUnix, true)
+			v, ok := freshHomeBool(vehSnap, hasVeh, nowUnix)
 			if !ok || !v {
 				return false, "车辆未停在家中围栏"
 			}
 		case "away_from_home":
-			v, ok := freshBool(vehSnap, hasVeh, "home", nowUnix, true)
+			v, ok := freshHomeBool(vehSnap, hasVeh, nowUnix)
 			if !ok || v {
 				return false, "车辆当前在家中"
 			}
@@ -825,6 +852,31 @@ func weekdayAllowed(days []int, cur int) bool {
 		}
 	}
 	return false
+}
+
+func freshHomeBool(mod projection.ModuleSnapshot, hasMod bool, nowUnix int64) (bool, bool) {
+	if !hasMod || mod.Stale || mod.ObservedAt <= 0 || nowUnix-mod.ObservedAt > 180 {
+		return false, false
+	}
+	v, ok := mod.Data["home"].(bool)
+	if !ok {
+		return false, false
+	}
+	var meas int64
+	switch raw := mod.Data["homeMeasuredAt"].(type) {
+	case int64:
+		meas = raw
+	case int:
+		meas = int64(raw)
+	case float64:
+		if !math.IsNaN(raw) && !math.IsInf(raw, 0) {
+			meas = int64(raw)
+		}
+	}
+	if meas <= 0 || nowUnix-meas > 300 || meas-nowUnix > 15 {
+		return false, false
+	}
+	return v, true
 }
 
 func freshBool(mod projection.ModuleSnapshot, hasMod bool, key string, nowUnix int64, requireMeasured bool) (bool, bool) {

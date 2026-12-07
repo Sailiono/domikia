@@ -408,8 +408,8 @@ export struct AutomationTab {
       return '尚未执行';
     }
     const d = new Date(ts * 1000);
-    const bjH = ((d.getUTCHours() + 8) % 24).toString().padStart(2, '0');
-    const bjM = d.getUTCMinutes().toString().padStart(2, '0');
+    const bjH = d.getHours().toString().padStart(2, '0');
+    const bjM = d.getMinutes().toString().padStart(2, '0');
     return `${bjH}:${bjM}`;
   }
 

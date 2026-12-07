@@ -16,7 +16,7 @@ RUN apk add --no-cache ca-certificates tzdata \
     && chown -R domikia:domikia /data /app
 
 WORKDIR /app
-COPY LICENSE NOTICE /app/
+COPY LICENSE NOTICE THIRD_PARTY_LICENSES /app/
 COPY --from=builder /out/domikia-bff /usr/local/bin/domikia-bff
 COPY bff/config.docker.example.yaml /app/config.example.yaml
 COPY contract/fixtures/snapshot_demo.json /app/contract/fixtures/snapshot_demo.json

@@ -69,9 +69,9 @@ cd bff
 go run ./cmd/domikia-bff --config ./config.example.yaml --demo
 ```
 
-启动后在浏览器打开 `http://127.0.0.1:8091/` 进入本地管理后台：
+启动后在浏览器打开 `http://127.0.0.1:8091/` 进入本地管理后台，并填入 `.domikia-demo/demo-admin.token`（或 `DOMIKIA_ADMIN_TOKEN`）中的管理 Bearer Token；生成配对码默认签发 `legacy` 策略，仅当管理端显式勾选/传入 `allowBiometricV2: true` 时才允许直接注册 `biometric_v2`：
 
-- **数据完全隔离**：在 `--demo` 模式下，`domikia-bff` 会自动把数据库、JWT 密钥与上传的模型隔离在配置数据库同级目录下的 `.domikia-demo/`（`demo.db`、`demo-jwt.secret`、`models/`），不会混入生产库。
+- **数据完全隔离**：在 `--demo` 模式下，`domikia-bff` 会自动把数据库、JWT 密钥、管理 Token 与上传的模型隔离在配置数据库同级目录下的 `.domikia-demo/`（`demo.db`、`demo-jwt.secret`、`demo-admin.token`、`models/`），不会混入生产库。
 
 ## 接入 Home Assistant 与生产部署
 
@@ -92,7 +92,7 @@ go run ./cmd/domikia-bff --config ./config.example.yaml --demo
 编辑 [docker-compose.yml](docker-compose.yml)：
 
 1. 去掉 `command` 中的 `--demo`（及 `--demo-fixture`），改为指向挂载配置 `["--config", "/data/config.yaml"]`。
-2. 挂载只读配置与独立的生产数据卷（例如 `./config.yaml:/data/config.yaml:ro` 和 `domikia_live_data:/data`），并通过环境文件传入 `DOMIKIA_HA_TOKEN`（可选设置 `DOMIKIA_ADMIN_TOKEN` 为本地管理接口启用 Bearer 鉴权）。
+2. 挂载只读配置与独立的生产数据卷（例如 `./config.yaml:/data/config.yaml:ro` 和 `domikia_live_data:/data`），通过环境文件传入 `DOMIKIA_HA_TOKEN`（及 `DOMIKIA_ADMIN_TOKEN`，或使用启动时自动生成的 `0600` `/data/admin.token`），并设置 `server.timezone` 以匹配本地峰谷电价与定时规则时区。
 3. 使用 Nginx / Caddy 配置 TLS 证书，将 `https://` 与 WebSocket `wss://` 流量反代至 `127.0.0.1:8090`；管理端口 `8091` 保持回环隔离，需要管理时通过 SSH 端口转发或 `docker compose exec` 访问，严禁直接暴露到公网。
 
 ## 客户端构建与配对

@@ -192,9 +192,7 @@ struct AutomationTabView: View {
     private func formatTs(_ ts: Int) -> String {
         guard ts > 0 else { return "尚未执行" }
         let d = Date(timeIntervalSince1970: TimeInterval(ts))
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600) ?? .gmt
-        let c = cal.dateComponents([.hour, .minute], from: d)
+        let c = Calendar.current.dateComponents([.hour, .minute], from: d)
         return String(format: "%02d:%02d", c.hour ?? 0, c.minute ?? 0)
     }
 

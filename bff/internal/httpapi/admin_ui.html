@@ -83,7 +83,7 @@
     <div class="row" id="statusBadges">
       <span class="badge" id="modeBadge">Loading...</span>
       <span class="badge" id="haBadge">HA: ...</span>
-      <input type="password" id="adminTokenInput" placeholder="Admin Bearer Token (optional)" style="max-width:210px;display:none">
+      <input type="password" id="adminTokenInput" placeholder="Admin Bearer Token (required)" style="max-width:220px">
     </div>
   </header>
 
@@ -95,6 +95,10 @@
         <input type="number" id="pairTTL" min="60" max="900" value="300" style="max-width:90px" title="TTL seconds">
         <button id="btnCreateCode">Generate Code</button>
       </div>
+      <label class="row sub" style="gap:6px;cursor:pointer">
+        <input type="checkbox" id="allowBioV2">
+        <span>Allow L3 biometric_v2 enrollment</span>
+      </label>
       <div class="code-box" id="codeBox">
         <div>
           <div class="code-val" id="codeVal"></div>
@@ -293,6 +297,7 @@ $("btnCreateCode").onclick = async () => {
       body: JSON.stringify({
         deviceName: $("devName").value.trim() || "Device",
         ttlSeconds: Number($("pairTTL").value) || 300,
+        allowBiometricV2: Boolean($("allowBioV2") && $("allowBioV2").checked),
       }),
     });
     $("codeVal").textContent = res.code;

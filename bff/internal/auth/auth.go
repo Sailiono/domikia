@@ -108,6 +108,37 @@ func LoadOrCreateSecret(path string) ([]byte, error) {
 	return buf, nil
 }
 
+// LoadOrCreateAdminToken loads a >=32-byte admin bearer token from path or creates it with 0600 permissions.
+func LoadOrCreateAdminToken(path string) (string, error) {
+	if raw, err := os.ReadFile(path); err == nil {
+		tok := strings.TrimSpace(string(raw))
+		if len(tok) < 32 {
+			return "", fmt.Errorf("admin token file %s must be at least 32 characters", path)
+		}
+		return tok, nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	tok := base64.RawURLEncoding.EncodeToString(buf)
+	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
+	if err := os.WriteFile(tmp, []byte(tok+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	_ = os.Chmod(tmp, 0o600)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return tok, nil
+}
+
 // ParseP256PublicKey decodes base64/base64url DER SPKI or raw uncompressed 65-byte SEC1 P-256 key.
 func ParseP256PublicKey(encoded string) (*ecdsa.PublicKey, error) {
 	clean := strings.TrimSpace(encoded)

@@ -147,14 +147,6 @@ func (s *Server) adminCSRFMiddleware(next http.Handler) http.Handler {
 			writeErr(w, http.StatusForbidden, "host_forbidden", "non-loopback admin host rejected")
 			return
 		}
-		if adminTok := s.cfg.ResolveAdminToken(); adminTok != "" && (strings.HasPrefix(r.URL.Path, "/admin/v1/") || strings.HasPrefix(r.URL.Path, "/internal/v1/")) {
-			authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
-			const prefix = "Bearer "
-			if !strings.HasPrefix(authHdr, prefix) || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(authHdr[len(prefix):])), []byte(adminTok)) != 1 {
-				writeErr(w, http.StatusUnauthorized, "admin_unauthorized", "admin bearer token required")
-				return
-			}
-		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 			sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
 			if sfs != "" && sfs != "same-origin" && sfs != "none" {
@@ -171,6 +163,15 @@ func (s *Server) adminCSRFMiddleware(next http.Handler) http.Handler {
 					writeErr(w, http.StatusForbidden, "csrf_forbidden", "non-loopback admin origin rejected")
 					return
 				}
+			}
+		}
+		if strings.HasPrefix(r.URL.Path, "/admin/v1/") || strings.HasPrefix(r.URL.Path, "/internal/v1/") {
+			adminTok := s.cfg.ResolveAdminToken()
+			authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+			const prefix = "Bearer "
+			if adminTok == "" || !strings.HasPrefix(authHdr, prefix) || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(authHdr[len(prefix):])), []byte(adminTok)) != 1 {
+				writeErr(w, http.StatusUnauthorized, "admin_unauthorized", "admin bearer token required")
+				return
 			}
 		}
 		next.ServeHTTP(w, r)
@@ -573,17 +574,17 @@ func (s *Server) handleUpdateAutomation(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, http.StatusOK, map[string]any{"rule": saved})
 }
 
-func (s *Server) handleDeleteAutomation(w http.ResponseWriter, r *http.Request, _ store.Device) {
+func (s *Server) handleDeleteAutomation(w http.ResponseWriter, r *http.Request, dev store.Device) {
 	if s.auto == nil {
 		writeErr(w, http.StatusServiceUnavailable, "automation_unavailable", "自动化引擎未启用")
 		return
 	}
-	if err := s.auto.DeleteRule(r.PathValue("id")); err != nil {
+	if err := s.auto.DeleteRule(dev.ID, r.PathValue("id")); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "not_found", "规则不存在")
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, "store_error", "删除规则失败")
+		s.writeCmdErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -606,7 +607,7 @@ func (s *Server) handleToggleAutomation(w http.ResponseWriter, r *http.Request, 
 			writeErr(w, http.StatusNotFound, "not_found", "规则不存在")
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, "store_error", "更新状态失败")
+		s.writeCmdErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"rule": updated})
@@ -794,8 +795,9 @@ func (s *Server) handleAdminListModels(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleAdminCreatePairing(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		DeviceName string `json:"deviceName"`
-		TTLSeconds int    `json:"ttlSeconds"`
+		DeviceName       string `json:"deviceName"`
+		TTLSeconds       int    `json:"ttlSeconds"`
+		AllowBiometricV2 bool   `json:"allowBiometricV2"`
 	}
 	if !s.decodeJSON(w, r, &body) {
 		return
@@ -804,7 +806,7 @@ func (s *Server) handleAdminCreatePairing(w http.ResponseWriter, r *http.Request
 	if body.TTLSeconds > 0 && body.TTLSeconds <= 900 {
 		ttl = time.Duration(body.TTLSeconds) * time.Second
 	}
-	code, exp, err := s.store.CreatePairingCode(body.DeviceName, ttl, s.nowFn())
+	code, exp, err := s.store.CreatePairingCodeWithOptions(body.DeviceName, ttl, body.AllowBiometricV2, s.nowFn())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "store_error", "创建配对码失败")
 		return

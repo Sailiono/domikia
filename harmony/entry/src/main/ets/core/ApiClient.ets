@@ -103,8 +103,8 @@ export class ApiClient {
     if (!res.ok) {
       throw new ApiError(0, 'insecure_transport', res.error.length > 0 ? res.error : '不安全的网关传输协议');
     }
-    if (requirePairedOrigin && this.pairedOrigin.length > 0 && res.origin !== this.pairedOrigin) {
-      throw new ApiError(0, 'origin_mismatch', '当前网关地址与已配对来源不一致，已拒绝发送会话凭据');
+    if (requirePairedOrigin && (this.pairedOrigin.length === 0 || res.origin !== this.pairedOrigin)) {
+      throw new ApiError(0, 'origin_mismatch', '当前网关来源未绑定或与已配对来源不一致，请重新配对');
     }
   }
 
@@ -400,8 +400,12 @@ export class ApiClient {
     idemKey: string,
     challengeId: string,
     actionSignature: string,
+    requireSignature: boolean = false,
     liveFence?: LiveFence
   ): Promise<CommandResult> {
+    if (requireSignature && (challengeId.length === 0 || actionSignature.length === 0)) {
+      throw new ApiError(0, 'l3_signature_missing', '高危操作缺少有效生物识别签名');
+    }
     const paramsObj = this.parseParamsObject(paramsJson);
     const reqObj: Record<string, Object> = {
       'resourceId': resourceId,

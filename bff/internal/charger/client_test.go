@@ -32,18 +32,18 @@ func TestDirectChargerPollAndAction(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/v1/manifest":
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"schemaVersion": 1,
-			"id":            "mock-evse",
-			"name":          "Mock EVSE",
-			"version":       "1.0.0",
-			"kind":          "energy.evse",
-			"capabilities": []map[string]any{
-				{"actionId": "start", "label": "Start", "level": "L2", "confirm": "slide", "requiresPrecondition": true},
-			},
-		})
-		return
-	case "/v1/state":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"schemaVersion": 1,
+				"id":            "mock-evse",
+				"name":          "Mock EVSE",
+				"version":       "1.0.0",
+				"kind":          "energy.evse",
+				"capabilities": []map[string]any{
+					{"actionId": "start", "label": "Start", "level": "L2", "confirm": "slide", "requiresPrecondition": true},
+				},
+			})
+			return
+		case "/v1/state":
 			charging := started
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"connected":  true,

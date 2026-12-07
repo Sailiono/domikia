@@ -332,7 +332,7 @@ func decodeVehicleState(raw []byte, now int64) (VehicleSnapshot, error) {
 	}
 	applyMotionKnownFlags(&snap, rawMap)
 	if _, hasConnected := rawMap["connected"]; !hasConnected {
-		snap.Connected = true
+		snap.Connected = false
 	}
 	if snap.ReceivedAt <= 0 {
 		snap.ReceivedAt = now

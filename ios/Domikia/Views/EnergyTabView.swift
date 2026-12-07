@@ -217,7 +217,7 @@ struct EnergyTabView: View {
                 Circle()
                     .fill(isValleyNow ? palette.teal : palette.amber)
                     .frame(width: 7, height: 7)
-                Text("\(isValleyNow ? "谷电 ¥0.335/度" : "峰平 ¥0.565/度") · \(periodCountdown)")
+                Text("\(isValleyNow ? "谷电 ¥0.30/度" : "峰电 ¥0.60/度") · \(periodCountdown)")
                     .font(.system(size: 11.5, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(palette.inkSecondary)

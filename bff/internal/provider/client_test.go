@@ -279,6 +279,15 @@ func TestVehicleProviderOmittedMotionFlagsAndMissingOK(t *testing.T) {
 	if snap.MoveStatusKnown || snap.SpeedKnown {
 		t.Fatalf("omitted motion fields must force known=false even if sender sent true: %+v", snap)
 	}
+	// Verify flat reply omitting "connected" fails closed to Connected=false
+	rtFlat := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return jsonResp(http.StatusOK, map[string]any{"online": true}), nil
+	})
+	cliFlat, _ := provider.NewVehicleClientWithHTTP("http://provider.local:8093", "tok-123", 10*time.Second, nil, &http.Client{Transport: rtFlat})
+	snapFlat, err := cliFlat.PollOnce(context.Background())
+	if err != nil || snapFlat.Connected {
+		t.Fatalf("expected flat state omitting connected to fail closed (Connected=false), got %+v err=%v", snapFlat, err)
+	}
 	if _, err := cli.FetchManifest(context.Background()); err == nil {
 		t.Fatal("expected manifest kind mismatch error")
 	}

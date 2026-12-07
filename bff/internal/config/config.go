@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -38,6 +39,8 @@ type ServerConfig struct {
 	AppListen       string   `yaml:"app_listen"`
 	AdminListen     string   `yaml:"admin_listen"`
 	AdminTokenEnv   string   `yaml:"admin_token_env"`
+	AdminTokenFile  string   `yaml:"admin_token_file"`
+	Timezone        string   `yaml:"timezone"`
 	PublicBaseURLs  []string `yaml:"public_base_urls"`
 	TrustedProxyIPs []string `yaml:"trusted_proxy_ips"`
 	AllowedOrigins  []string `yaml:"allowed_origins"`
@@ -228,6 +231,14 @@ func (c *Config) NormalizeAndValidate() error {
 	if c.Server.AdminTokenEnv == "" {
 		c.Server.AdminTokenEnv = "DOMIKIA_ADMIN_TOKEN"
 	}
+	if c.Server.AdminTokenFile == "" {
+		c.Server.AdminTokenFile = filepath.Join(filepath.Dir(c.Server.JWTSecretFile), "admin.token")
+	}
+	if tz := strings.TrimSpace(c.Server.Timezone); tz != "" {
+		if _, err := time.LoadLocation(tz); err != nil {
+			return fmt.Errorf("invalid server.timezone %q: %w", tz, err)
+		}
+	}
 	for _, rawProxy := range c.Server.TrustedProxyIPs {
 		p := strings.TrimSpace(rawProxy)
 		if p == "" {
@@ -303,13 +314,38 @@ func (c Config) ResolveHAToken() string {
 	return ""
 }
 
-// ResolveAdminToken reads the optional local Admin bearer token from the configured environment variable.
+// ResolveAdminToken reads the local Admin bearer token from env first, then admin_token_file.
 func (c Config) ResolveAdminToken() string {
 	envName := strings.TrimSpace(c.Server.AdminTokenEnv)
 	if envName == "" {
 		envName = "DOMIKIA_ADMIN_TOKEN"
 	}
-	return strings.TrimSpace(os.Getenv(envName))
+	if tok := strings.TrimSpace(os.Getenv(envName)); tok != "" {
+		return tok
+	}
+	if path := strings.TrimSpace(c.Server.AdminTokenFile); path != "" {
+		if raw, err := os.ReadFile(path); err == nil {
+			if tok := strings.TrimSpace(string(raw)); len(tok) >= 32 {
+				return tok
+			}
+		}
+	}
+	return ""
+}
+
+// ResolveLocation returns the configured IANA timezone, TZ env override, or time.Local.
+func (c Config) ResolveLocation() *time.Location {
+	if tz := strings.TrimSpace(c.Server.Timezone); tz != "" {
+		if loc, err := time.LoadLocation(tz); err == nil {
+			return loc
+		}
+	}
+	if envTZ := strings.TrimSpace(os.Getenv("TZ")); envTZ != "" {
+		if loc, err := time.LoadLocation(envTZ); err == nil {
+			return loc
+		}
+	}
+	return time.Local
 }
 
 // AllowlistedEntities returns the deduplicated slice of HA entity IDs required by configured modules.

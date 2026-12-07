@@ -290,8 +290,6 @@ func (c *Client) PollOnce(ctx context.Context) (Snapshot, error) {
 	}
 	if env.ObservedAt > 0 {
 		snap.ObservedAt = env.ObservedAt
-	} else if snap.ObservedAt <= 0 {
-		snap.ObservedAt = c.nowFn()
 	}
 	if snap.MeasuredAt == nil && env.MeasuredAt != nil {
 		snap.MeasuredAt = env.MeasuredAt

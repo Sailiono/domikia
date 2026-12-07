@@ -98,9 +98,9 @@ public final class ApiClient: @unchecked Sendable {
         guard let origin = validation.origin else {
             throw ApiError(status: 0, code: "insecure_transport", message: validation.error ?? "不安全的网关传输协议")
         }
-        if requirePairedOrigin && !pairedOrigin.isEmpty {
-            guard origin == pairedOrigin else {
-                throw ApiError(status: 0, code: "origin_mismatch", message: "当前网关地址与已配对来源不一致，已拒绝发送会话凭据")
+        if requirePairedOrigin {
+            guard !pairedOrigin.isEmpty, origin == pairedOrigin else {
+                throw ApiError(status: 0, code: "origin_mismatch", message: "当前网关来源未绑定或与已配对来源不一致，请重新配对")
             }
         }
     }
@@ -410,8 +410,12 @@ public final class ApiClient: @unchecked Sendable {
         idemKey: String,
         challengeId: String,
         actionSignature: String,
+        requireSignature: Bool = false,
         liveFence: LiveFence? = nil
     ) async throws -> CommandResult {
+        if requireSignature && (challengeId.isEmpty || actionSignature.isEmpty) {
+            throw ApiError(status: 0, code: "l3_signature_missing", message: "高危操作缺少有效生物识别签名")
+        }
         let paramsObj = try parseParamsObject(paramsJson)
         var bodyObj: [String: Any] = [
             "resourceId": resourceId,

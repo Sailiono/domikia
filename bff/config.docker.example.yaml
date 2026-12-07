@@ -1,8 +1,10 @@
 server:
   # Public-routed App API; bind 0.0.0.0 inside container and restrict host exposure via docker-compose ports.
   app_listen: "0.0.0.0:8090"
-  # Keep Admin API bound to container loopback; operate it via `docker compose exec` to prevent unauthenticated Docker-network access.
+  # Keep Admin API bound to container loopback; authenticate with /data/admin.token or DOMIKIA_ADMIN_TOKEN via `docker compose exec`.
   admin_listen: "127.0.0.1:8091"
+  admin_token_file: "/data/admin.token"
+  timezone: "UTC"
   public_base_urls:
     - "https://domikia.example.com"
   # Add exact reverse-proxy IP or CIDR (e.g. "172.18.0.2" or "172.18.0.0/24") when behind Nginx/Caddy.

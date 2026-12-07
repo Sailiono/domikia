@@ -55,9 +55,11 @@ class MockEVSEState:
                 "token_refresh_days": 30.0,
                 "current_month": time.strftime("%Y.%m"),
             }
+            now_ts = int(time.time())
             return {
                 "connected": True,
-                "observedAt": int(time.time()),
+                "observedAt": now_ts,
+                "measuredAt": now_ts,
                 "cycleId": self.plug_cycle_id,
                 "data": state,
             }
@@ -83,7 +85,7 @@ class MockEVSEState:
             return res
 
     def _apply(self, action, params, expected_cycle=""):
-        if action in ("start", "stop", "guest_allow") and expected_cycle and expected_cycle != self.plug_cycle_id:
+        if action in ("start", "stop", "guest_allow", "guest_deny", "set_guest_limit") and expected_cycle and expected_cycle != self.plug_cycle_id:
             return 412, {"ok": False, "uncertain": False, "error": "plug_cycle_changed"}
         if action == "start":
             self.charging = True
@@ -101,8 +103,8 @@ class MockEVSEState:
                 return 400, {"ok": False, "uncertain": False, "error": "invalid soc value"}
             self.target_soc = max(50, min(100, soc_val))
             return 200, {"ok": True, "uncertain": False, "message": f"Target SOC set to {self.target_soc}%"}
-        if action in ("guest_allow", "set_guest_allow"):
-            if action == "guest_allow" and not expected_cycle:
+        if action == "guest_allow":
+            if not expected_cycle:
                 return 412, {"ok": False, "uncertain": False, "error": "missing expectedCycleId"}
             if "kwh" in params:
                 try:
@@ -112,8 +114,17 @@ class MockEVSEState:
                 if kwh_val < 0 or kwh_val > 100:
                     return 400, {"ok": False, "uncertain": False, "error": "kwh out of range"}
                 self.guest_limit_kwh = round(kwh_val, 1)
-            self.guest_allow = True if action == "guest_allow" else bool(params.get("allow", True))
+            self.guest_allow = True
             return 200, {"ok": True, "uncertain": False, "message": "Guest access updated"}
+        if action == "set_guest_limit":
+            try:
+                kwh_val = float(params["kwh"])
+            except (KeyError, TypeError, ValueError):
+                return 400, {"ok": False, "uncertain": False, "error": "invalid kwh value"}
+            if kwh_val < 0 or kwh_val > 100:
+                return 400, {"ok": False, "uncertain": False, "error": "kwh out of range"}
+            self.guest_limit_kwh = round(kwh_val, 1)
+            return 200, {"ok": True, "uncertain": False, "message": f"Guest limit set to {self.guest_limit_kwh} kWh"}
         if action == "guest_deny":
             self.guest_allow = False
             return 200, {"ok": True, "uncertain": False, "message": "Guest access denied"}
@@ -155,7 +166,10 @@ def serve(host, port, token, state):
 
         def _authed(self):
             hdr = (self.headers.get("Authorization") or "").strip()
-            return hdr.lower().startswith("bearer ") and hmac.compare_digest(hdr[7:].strip(), token)
+            return hdr.lower().startswith("bearer ") and hmac.compare_digest(
+                hdr[7:].strip().encode("utf-8"),
+                token.encode("utf-8"),
+            )
 
         def do_GET(self):
             if self.path == "/v1/healthz":

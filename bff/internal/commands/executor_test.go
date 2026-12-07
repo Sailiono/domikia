@@ -28,7 +28,7 @@ import (
 	"github.com/Sailiono/domikia/bff/internal/store"
 )
 
-func intPtr(v int) *int         { return &v }
+func intPtr(v int) *int           { return &v }
 func floatPtr(v float64) *float64 { return &v }
 func boolPtr(v bool) *bool        { return &v }
 
@@ -88,6 +88,7 @@ func dpopHdr(t *testing.T, priv *ecdsa.PrivateKey, method, fullURL, accessTok st
 }
 
 func TestPairingRefreshReuseRevocationAndL1toL3CommandFlow(t *testing.T) {
+	t.Setenv("DOMIKIA_ADMIN_TOKEN", "exec-test-admin-token-0123456789")
 	cfg := config.Config{
 		Server: config.ServerConfig{PublicBaseURLs: []string{"http://app.test"}},
 		Resources: config.ResourcesConfig{
@@ -116,12 +117,13 @@ func TestPairingRefreshReuseRevocationAndL1toL3CommandFlow(t *testing.T) {
 	defer st.Close()
 	eng := projection.NewEngine(cfg, st)
 	eng.OnUpstreamStatus(true)
+	nowISO := time.Now().UTC().Format(time.RFC3339)
 	eng.OnEntitySnapshot(map[string]ha.EntityState{
-		"sensor.ev_limit":           {EntityID: "sensor.ev_limit", State: "92"},
-		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on"},
-		"switch.chg_charging":       {EntityID: "switch.chg_charging", State: "off"},
-		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "充电暂停", Attributes: map[string]any{"status_code": 201, "plug_cycle_id": "cyc1"}},
-		"climate.living_ac":         {EntityID: "climate.living_ac", State: "cool"},
+		"sensor.ev_limit":           {EntityID: "sensor.ev_limit", State: "92", LastUpdated: nowISO},
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
+		"switch.chg_charging":       {EntityID: "switch.chg_charging", State: "off", LastUpdated: nowISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "充电暂停", Attributes: map[string]any{"status_code": 201, "plug_cycle_id": "cyc1"}, LastUpdated: nowISO},
+		"climate.living_ac":         {EntityID: "climate.living_ac", State: "cool", LastUpdated: nowISO},
 	})
 
 	up := &fakeUpstream{}
@@ -142,8 +144,44 @@ func TestPairingRefreshReuseRevocationAndL1toL3CommandFlow(t *testing.T) {
 		t.Fatalf("expected escalation to L3, got %s", got)
 	}
 
-	// 2. Admin mints pairing code; device pairs with P-256 session + action keys
-	resAdmin, err := http.Post(adminTS.URL+"/admin/v1/pairing-codes", "application/json", strings.NewReader(`{"deviceName":"Harmony Phone"}`))
+	// 2. Admin mints pairing code (with explicit allowBiometricV2) and also verify unapproved codes clamp to legacy
+	unapprovedReq, _ := http.NewRequest("POST", adminTS.URL+"/admin/v1/pairing-codes", strings.NewReader(`{"deviceName":"LegacyOnlyPhone"}`))
+	unapprovedReq.Header.Set("Authorization", "Bearer exec-test-admin-token-0123456789")
+	unapprovedReq.Header.Set("Content-Type", "application/json")
+	resUnapproved, err := http.DefaultClient.Do(unapprovedReq)
+	if err != nil || resUnapproved.StatusCode != 200 {
+		t.Fatalf("admin unapproved pairing code failed: %v", err)
+	}
+	var unappResp struct {
+		Code string `json:"code"`
+	}
+	_ = json.NewDecoder(resUnapproved.Body).Decode(&unappResp)
+	_ = resUnapproved.Body.Close()
+
+	uSessPriv, uSessPub, _ := newKeypair(t)
+	_, uActPub, _ := newKeypair(t)
+	uPairBody, _ := json.Marshal(map[string]string{
+		"code": unappResp.Code, "name": "LegacyOnly", "platform": "ios", "sessionPub": uSessPub, "actionPub": uActPub, "actionKeyPolicy": "biometric_v2",
+	})
+	uPairReq, _ := http.NewRequest("POST", appTS.URL+"/v1/pair", bytes.NewReader(uPairBody))
+	uPairReq.Header.Set("DPoP", dpopHdr(t, uSessPriv, "POST", appTS.URL+"/v1/pair", ""))
+	resUPair, err := http.DefaultClient.Do(uPairReq)
+	if err != nil || resUPair.StatusCode != 200 {
+		t.Fatalf("unapproved pair failed: %v", err)
+	}
+	var uPairOut struct {
+		Device store.Device `json:"device"`
+	}
+	_ = json.NewDecoder(resUPair.Body).Decode(&uPairOut)
+	_ = resUPair.Body.Close()
+	if uPairOut.Device.ActionKeyPolicy != "legacy" {
+		t.Fatalf("unapproved biometric_v2 claim must be clamped to legacy, got %q", uPairOut.Device.ActionKeyPolicy)
+	}
+
+	adminCodeReq, _ := http.NewRequest("POST", adminTS.URL+"/admin/v1/pairing-codes", strings.NewReader(`{"deviceName":"Harmony Phone","allowBiometricV2":true}`))
+	adminCodeReq.Header.Set("Authorization", "Bearer exec-test-admin-token-0123456789")
+	adminCodeReq.Header.Set("Content-Type", "application/json")
+	resAdmin, err := http.DefaultClient.Do(adminCodeReq)
 	if err != nil || resAdmin.StatusCode != 200 {
 		t.Fatalf("admin pairing code failed: %v", err)
 	}
@@ -225,8 +263,8 @@ func TestPairingRefreshReuseRevocationAndL1toL3CommandFlow(t *testing.T) {
 		_ = r.Body.Close()
 	}
 	eng.OnEntityDelta(map[string]ha.EntityState{
-		"switch.chg_charging": {EntityID: "switch.chg_charging", State: "on"},
-		"sensor.chg_status":   {EntityID: "sensor.chg_status", State: "充电中", Attributes: map[string]any{"status_code": 104, "plug_cycle_id": "cyc1"}},
+		"switch.chg_charging": {EntityID: "switch.chg_charging", State: "on", LastUpdated: nowISO},
+		"sensor.chg_status":   {EntityID: "sensor.chg_status", State: "充电中", Attributes: map[string]any{"status_code": 104, "plug_cycle_id": "cyc1"}, LastUpdated: nowISO},
 	}, nil, nil)
 	ctrlCharging := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
 	// Stale old rev 412 rejected
@@ -550,8 +588,8 @@ func TestDirectVehicleAndChargerRoutingBypassHA(t *testing.T) {
 	// Seed a fresh parked sleeping EV snapshot with fresh MeasuredAt
 	nowTS := time.Now().Unix()
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
-		Connected: true, Online: false, MoveStatus: intPtr(0), MoveStatusKnown: true,
-		SpeedKmh: floatPtr(0), SpeedKnown: true, Gear: intPtr(15), GearKnown: true,
+		Connected: true, Online: false, Parked: boolPtr(true), MoveStatus: intPtr(0), MoveStatusKnown: true,
+		SpeedKmh: floatPtr(0), SpeedKnown: true,
 		MeasuredAt: &nowTS, ReceivedAt: nowTS,
 	})
 	vehRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
@@ -613,6 +651,7 @@ func signP256(t *testing.T, priv *ecdsa.PrivateKey, msg []byte) string {
 }
 
 func TestVehicleParkingInterlockBoolStrictnessAndActionKeyRotation(t *testing.T) {
+	t.Setenv("DOMIKIA_ADMIN_TOKEN", "interlock-test-admin-tok-0123456789")
 	cfg := config.Config{
 		Server: config.ServerConfig{PublicBaseURLs: []string{"http://app.test"}},
 		Resources: config.ResourcesConfig{
@@ -643,14 +682,14 @@ func TestVehicleParkingInterlockBoolStrictnessAndActionKeyRotation(t *testing.T)
 	t0 := time.Now().Unix()
 	meas0 := t0
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
-		Connected: true, Online: false, MoveStatus: intPtr(0), MoveStatusKnown: true,
-		SpeedKmh: floatPtr(0), SpeedKnown: true, Gear: intPtr(15), GearKnown: true,
+		Connected: true, Online: false, Parked: boolPtr(true), MoveStatus: intPtr(0), MoveStatusKnown: true,
+		SpeedKmh: floatPtr(0), SpeedKnown: true,
 		MeasuredAt: &meas0, ReceivedAt: t0 - 20,
 	})
 	m0 := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"]
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
-		Connected: true, Online: false, MoveStatus: intPtr(0), MoveStatusKnown: true,
-		SpeedKmh: floatPtr(0), SpeedKnown: true, Gear: intPtr(15), GearKnown: true,
+		Connected: true, Online: false, Parked: boolPtr(true), MoveStatus: intPtr(0), MoveStatusKnown: true,
+		SpeedKmh: floatPtr(0), SpeedKnown: true,
 		MeasuredAt: &meas0, ReceivedAt: t0,
 	})
 	m1 := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"]
@@ -665,7 +704,13 @@ func TestVehicleParkingInterlockBoolStrictnessAndActionKeyRotation(t *testing.T)
 	}
 
 	// Pair legacy device
-	resAdmin, _ := http.Post(adminTS.URL+"/admin/v1/pairing-codes", "application/json", strings.NewReader(`{"deviceName":"Demo Phone B"}`))
+	adminReq, _ := http.NewRequest("POST", adminTS.URL+"/admin/v1/pairing-codes", strings.NewReader(`{"deviceName":"Demo Phone B"}`))
+	adminReq.Header.Set("Authorization", "Bearer interlock-test-admin-tok-0123456789")
+	adminReq.Header.Set("Content-Type", "application/json")
+	resAdmin, err := http.DefaultClient.Do(adminReq)
+	if err != nil || resAdmin.StatusCode != 200 {
+		t.Fatalf("admin pairing code failed: %v", err)
+	}
 	var pResp struct {
 		Code string `json:"code"`
 	}
@@ -770,7 +815,7 @@ func TestVehicleParkingInterlockBoolStrictnessAndActionKeyRotation(t *testing.T)
 	}
 
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
-		Connected: true, Online: false, MoveStatus: intPtr(0), MoveStatusKnown: true, SpeedKmh: floatPtr(0), SpeedKnown: true, Gear: intPtr(15), ReceivedAt: t0 - 300,
+		Connected: true, Online: false, Parked: boolPtr(true), MoveStatus: intPtr(0), MoveStatusKnown: true, SpeedKmh: floatPtr(0), SpeedKnown: true, ReceivedAt: t0 - 300,
 	})
 	staleRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
 	rStale := doJSON("POST", "/v1/commands", map[string]any{
@@ -833,10 +878,25 @@ func TestVehicleParkingInterlockBoolStrictnessAndActionKeyRotation(t *testing.T)
 		t.Fatalf("HA-only vehicle write expected 412 vehicle_state_unknown, got %+v", ae)
 	}
 
-	// Restore fresh parked sleeping vehicle
+	// Stationary motion (MoveStatus=0, SpeedKmh=0) with unknown Parked (Parked==nil) MUST fail closed with 412 vehicle_not_parked
 	freshMeas := time.Now().Unix()
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
-		Connected: true, Online: false, MoveStatus: intPtr(0), MoveStatusKnown: true, SpeedKmh: floatPtr(0), SpeedKnown: true, Gear: intPtr(15), GearKnown: true,
+		Connected: true, Online: true, Parked: nil, MoveStatus: intPtr(0), MoveStatusKnown: true, SpeedKmh: floatPtr(0), SpeedKnown: true,
+		MeasuredAt: &freshMeas, ReceivedAt: freshMeas,
+	})
+	unparkedRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
+	rUnparked := doJSON("POST", "/v1/commands", map[string]any{
+		"resourceId": "vehicle.primary", "actionId": "ac_off",
+		"expectedControlRev": unparkedRev, "idempotencyKey": "idem-unparked-nil-1",
+	})
+	_ = rUnparked.Body.Close()
+	if rUnparked.StatusCode != 412 {
+		t.Fatalf("stationary vehicle without affirmative parked flag expected 412, got %d", rUnparked.StatusCode)
+	}
+
+	// Restore fresh parked vehicle
+	eng.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: false, Parked: boolPtr(true), MoveStatus: intPtr(0), MoveStatusKnown: true, SpeedKmh: floatPtr(0), SpeedKnown: true,
 		MeasuredAt: &freshMeas, ReceivedAt: freshMeas,
 	})
 	parkedRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
@@ -941,15 +1001,16 @@ func TestGuestAllowRequiresLimitEntityInHAMode(t *testing.T) {
 	defer st.Close()
 	eng := projection.NewEngine(cfg, st)
 	eng.OnUpstreamStatus(true)
+	nowISO := time.Now().UTC().Format(time.RFC3339)
 	eng.OnEntitySnapshot(map[string]ha.EntityState{
-		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on"},
-		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_no_limit"}},
-		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off"},
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_no_limit"}, LastUpdated: nowISO},
+		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off", LastUpdated: nowISO},
 	})
 	up := &fakeUpstream{}
 	exec := commands.NewExecutor(cfg, st, eng, up)
 
-	code, _, err := st.CreatePairingCode("Demo Phone", time.Minute, time.Now().Unix())
+	code, _, err := st.CreatePairingCodeWithOptions("Demo Phone", time.Minute, true, time.Now().Unix())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1010,7 +1071,7 @@ func TestSetGuestLimitEscalatesWhenGuestStateUnknownOrActive(t *testing.T) {
 	up := &fakeUpstream{}
 	exec := commands.NewExecutor(cfg, st, eng, up)
 
-	code, _, err := st.CreatePairingCode("Demo Phone", time.Minute, time.Now().Unix())
+	code, _, err := st.CreatePairingCodeWithOptions("Demo Phone", time.Minute, true, time.Now().Unix())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1022,11 +1083,13 @@ func TestSetGuestLimitEscalatesWhenGuestStateUnknownOrActive(t *testing.T) {
 	}
 
 	eng.OnUpstreamStatus(true)
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	staleISO := time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339)
 	// 1. Unknown guestAllow ("unavailable") must require L3 challenge (reject unsigned L2)
 	eng.OnEntitySnapshot(map[string]ha.EntityState{
-		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on"},
-		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_1"}},
-		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "unavailable"},
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_1"}, LastUpdated: nowISO},
+		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "unavailable", LastUpdated: nowISO},
 	})
 	revUnknown := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
 	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
@@ -1038,11 +1101,27 @@ func TestSetGuestLimitEscalatesWhenGuestStateUnknownOrActive(t *testing.T) {
 		t.Fatalf("expected 403 for unsigned set_guest_limit while guest_allow unavailable, got %+v", ae)
 	}
 
-	// 2. Explicit "off" allows L2 execution (no challenge needed)
+	// 1b. Explicit "off" with stale LastUpdated must fail closed (412 upstream_stale, never L2 execution)
 	eng.OnEntitySnapshot(map[string]ha.EntityState{
-		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on"},
-		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_1"}},
-		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off"},
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: staleISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_1"}, LastUpdated: staleISO},
+		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off", LastUpdated: staleISO},
+	})
+	revStaleOff := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 20.0},
+		ExpectedControlRev: revStaleOff, IdempotencyKey: "idem-limit-stale-off",
+	}); err == nil {
+		t.Fatal("expected set_guest_limit to fail closed when guest_allow=off measurement is stale")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 412 && ae.HTTPStatus != 403 {
+		t.Fatalf("expected 412 or 403 when stale guest_allow=off, got %+v", ae)
+	}
+
+	// 2. Explicit fresh "off" allows L2 execution (no challenge needed)
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_1"}, LastUpdated: nowISO},
+		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off", LastUpdated: nowISO},
 	})
 	revOff := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
 	if revOff == revUnknown {
@@ -1058,9 +1137,9 @@ func TestSetGuestLimitEscalatesWhenGuestStateUnknownOrActive(t *testing.T) {
 
 	// 3. Explicit "on" escalates back to L3
 	eng.OnEntitySnapshot(map[string]ha.EntityState{
-		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on"},
-		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_1"}},
-		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "on"},
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_1"}, LastUpdated: nowISO},
+		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "on", LastUpdated: nowISO},
 	})
 	revOn := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
 	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
@@ -1100,7 +1179,7 @@ func TestDirectChargerSetGuestLimitRequiresKnownFalse(t *testing.T) {
 	exec := commands.NewExecutor(cfg, st, eng, nil)
 	exec.SetDirectProviders(nil, &noopDirectCharger{})
 
-	code, _, err := st.CreatePairingCode("Demo Phone", time.Minute, time.Now().Unix())
+	code, _, err := st.CreatePairingCodeWithOptions("Demo Phone", time.Minute, true, time.Now().Unix())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1113,10 +1192,11 @@ func TestDirectChargerSetGuestLimitRequiresKnownFalse(t *testing.T) {
 
 	// 0. HA reports guest_allow=off first before direct charger sends any snapshot -> must still require L3
 	eng.OnUpstreamStatus(true)
+	nowISO := time.Now().UTC().Format(time.RFC3339)
 	eng.OnEntitySnapshot(map[string]ha.EntityState{
-		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on"},
-		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_ha"}},
-		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off"},
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_ha"}, LastUpdated: nowISO},
+		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off", LastUpdated: nowISO},
 	})
 	revHA := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
 	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
@@ -1129,7 +1209,8 @@ func TestDirectChargerSetGuestLimitRequiresKnownFalse(t *testing.T) {
 	}
 
 	// 1. Direct charger omits guest_allow (GuestAllow == nil) -> must require L3 (403)
-	eng.OnDirectCharger(charger.Snapshot{Connected: true, ObservedAt: time.Now().Unix(), Plugged: boolPtr(true), StatusCode: 102, PlugCycleID: "cyc_d1"})
+	measNow := time.Now().Unix()
+	eng.OnDirectCharger(charger.Snapshot{Connected: true, ObservedAt: measNow, MeasuredAt: &measNow, Plugged: boolPtr(true), StatusCode: 102, PlugCycleID: "cyc_d1"})
 	revNil := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
 	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
 		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 15.0},
@@ -1140,9 +1221,9 @@ func TestDirectChargerSetGuestLimitRequiresKnownFalse(t *testing.T) {
 		t.Fatalf("expected 403 when guest_allow omitted, got %+v", ae)
 	}
 
-	// 2. Explicit GuestAllow=false -> allows L2 without challenge
+	// 2. Explicit GuestAllow=false with fresh timestamps -> allows L2 without challenge
 	f := false
-	eng.OnDirectCharger(charger.Snapshot{Connected: true, ObservedAt: time.Now().Unix(), Plugged: boolPtr(true), StatusCode: 102, PlugCycleID: "cyc_d1", GuestAllow: &f})
+	eng.OnDirectCharger(charger.Snapshot{Connected: true, ObservedAt: measNow, MeasuredAt: &measNow, Plugged: boolPtr(true), StatusCode: 102, PlugCycleID: "cyc_d1", GuestAllow: &f})
 	revFalse := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
 	if revFalse == revNil {
 		t.Fatalf("expected controlRev increment when provider reports explicit guest_allow=false")
@@ -1157,7 +1238,7 @@ func TestDirectChargerSetGuestLimitRequiresKnownFalse(t *testing.T) {
 
 	// 3. Explicit GuestAllow=true -> escalates back to L3 (403 without challenge)
 	tr := true
-	eng.OnDirectCharger(charger.Snapshot{Connected: true, ObservedAt: time.Now().Unix(), Plugged: boolPtr(true), StatusCode: 102, PlugCycleID: "cyc_d1", GuestAllow: &tr})
+	eng.OnDirectCharger(charger.Snapshot{Connected: true, ObservedAt: measNow, MeasuredAt: &measNow, Plugged: boolPtr(true), StatusCode: 102, PlugCycleID: "cyc_d1", GuestAllow: &tr})
 	revTrue := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
 	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
 		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 20.0},
@@ -1222,7 +1303,7 @@ func TestHardenedSecurityFailClosedMatrix(t *testing.T) {
 	exec.SetDirectProviders(vehCmd, chgCmd)
 
 	now := time.Now().Unix()
-	code, _, _ := st.CreatePairingCode("HardeningPhone", time.Minute, now)
+	code, _, _ := st.CreatePairingCodeWithOptions("HardeningPhone", time.Minute, true, now)
 	_, sessPub, jkt := newKeypair(t)
 	_, actPub, _ := newKeypair(t)
 	dev, _ := st.RedeemPairingCodeWithPolicy(code, "ios", "HardeningPhone", sessPub, actPub, jkt, "biometric_v2", now)
@@ -1259,10 +1340,10 @@ func TestHardenedSecurityFailClosedMatrix(t *testing.T) {
 		t.Fatalf("expected 0 upstream calls when HA admin unknown, got %v", unkAdmin.calls)
 	}
 
-	// 4. Sleeping EV with gear=15 MUST still fail closed without fresh MeasuredAt
+	// 4. Sleeping EV with Parked=true MUST still fail closed without fresh MeasuredAt
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
-		Connected: true, Online: false, MoveStatus: intPtr(0), MoveStatusKnown: true,
-		SpeedKmh: floatPtr(0), SpeedKnown: true, Gear: intPtr(15), GearKnown: true,
+		Connected: true, Online: false, Parked: boolPtr(true), MoveStatus: intPtr(0), MoveStatusKnown: true,
+		SpeedKmh: floatPtr(0), SpeedKnown: true,
 		MeasuredAt: nil, ReceivedAt: now,
 	})
 	vehRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
@@ -1310,7 +1391,7 @@ func TestHardenedSecurityFailClosedMatrix(t *testing.T) {
 	})
 	measNow := time.Now().Unix()
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
-		Connected: true, Online: true, MoveStatus: intPtr(0), MoveStatusKnown: true,
+		Connected: true, Online: true, Parked: boolPtr(true), MoveStatus: intPtr(0), MoveStatusKnown: true,
 		SpeedKmh: floatPtr(0), SpeedKnown: true, MeasuredAt: &measNow, ReceivedAt: measNow,
 	})
 	vehRev = eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev

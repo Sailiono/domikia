@@ -485,6 +485,9 @@ public final class DomikiaStore {
                 throw ApiError(status: 0, code: "offline", message: "暂未探测到 Domikia 服务端，请确认网络或填写隧道地址")
             }
             let baseUrl = endpoints.getBaseUrl()
+            guard let resolvedOrigin = EndpointManager.origin(of: baseUrl), !resolvedOrigin.isEmpty else {
+                throw ApiError(status: 0, code: "insecure_transport", message: "无法解析有效网关来源")
+            }
             let outcome = try await api.pair(baseUrl: baseUrl, code: code, deviceName: deviceName)
             guard !demoMode && modeGen == entryModeGen else {
                 throw ApiError(status: 0, code: "demo_mode_aborted", message: "已切换至演示模式，已取消配对")
@@ -503,7 +506,7 @@ public final class DomikiaStore {
             actionKeyVersion = outcome.actionKeyVersion
             accessToken = outcome.accessToken
             refreshToken = outcome.refreshToken
-            _pairedOrigin = EndpointManager.origin(of: baseUrl) ?? ""
+            _pairedOrigin = resolvedOrigin
             api.setTokens(access: accessToken, refresh: refreshToken)
             syncApiGate()
 
@@ -596,9 +599,9 @@ public final class DomikiaStore {
             accessToken = next.accessToken
             refreshToken = next.refreshToken
             api.setTokens(access: accessToken, refresh: refreshToken)
-            let savedAccess = KeychainSecretStore.write("accessToken", value: accessToken)
             let savedRefresh = KeychainSecretStore.write("refreshToken", value: refreshToken)
-            if !savedAccess || !savedRefresh {
+            let savedAccess = KeychainSecretStore.write("accessToken", value: accessToken)
+            if !savedRefresh || !savedAccess {
                 lastError = "令牌持久化失败，重启后可能需重新配对"
                 toastSeq += 1
                 return false
@@ -1128,7 +1131,9 @@ public final class DomikiaStore {
                 try ensureLiveAllowed()
                 let localHash = canonicalParamsSha256Hex(from: paramsJson)
                 let nowSec = Int(Date().timeIntervalSince1970)
-                guard ch.paramsHash == localHash,
+                guard !ch.challengeId.isEmpty,
+                      !ch.nonce.isEmpty,
+                      ch.paramsHash == localHash,
                       ch.expectedControlRev == expectedRev,
                       ch.plugCycleId == plugCycleId,
                       ch.expiresAt > nowSec,
@@ -1160,6 +1165,7 @@ public final class DomikiaStore {
                 idemKey: idemKey,
                 challengeId: challengeId,
                 actionSignature: actionSig,
+                requireSignature: requireL3,
                 liveFence: fence
             )
         }

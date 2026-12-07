@@ -177,6 +177,7 @@ func (s *Store) migrate() error {
 CREATE TABLE IF NOT EXISTS pairing_codes (
 	code_hash TEXT PRIMARY KEY,
 	device_name TEXT NOT NULL,
+	allow_biometric_v2 INTEGER NOT NULL DEFAULT 0,
 	expires_at INTEGER NOT NULL,
 	used_at INTEGER NOT NULL DEFAULT 0
 );
@@ -304,6 +305,30 @@ CREATE INDEX IF NOT EXISTS idx_automation_runs_ts ON automation_runs(executed_at
 	if err := s.ensureAutomationsVersionColumn(); err != nil {
 		return err
 	}
+	return s.ensurePairingCodePolicyColumn()
+}
+
+func (s *Store) ensurePairingCodePolicyColumn() error {
+	rows, err := s.db.Query(`PRAGMA table_info(pairing_codes)`)
+	if err != nil {
+		return fmt.Errorf("inspect pairing_codes schema: %w", err)
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil {
+			cols[name] = true
+		}
+	}
+	_ = rows.Close()
+	if !cols["allow_biometric_v2"] {
+		if _, err := s.db.Exec(`ALTER TABLE pairing_codes ADD COLUMN allow_biometric_v2 INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add pairing_codes.allow_biometric_v2: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -383,16 +408,25 @@ func sha256Hex(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// CreatePairingCode generates a short-lived one-time pairing secret stored only as SHA-256 hash.
+// CreatePairingCode generates a short-lived one-time pairing secret defaulting to legacy action-key policy.
 func (s *Store) CreatePairingCode(deviceName string, ttl time.Duration, now int64) (string, int64, error) {
+	return s.CreatePairingCodeWithOptions(deviceName, ttl, false, now)
+}
+
+// CreatePairingCodeWithOptions generates a short-lived one-time pairing secret stored only as SHA-256 hash.
+func (s *Store) CreatePairingCodeWithOptions(deviceName string, ttl time.Duration, allowBiometricV2 bool, now int64) (string, int64, error) {
 	if ttl <= 0 {
 		ttl = 5 * time.Minute
 	}
 	rawCode := randomHex(12)
 	exp := now + int64(ttl.Seconds())
+	allowBio := 0
+	if allowBiometricV2 {
+		allowBio = 1
+	}
 	_, err := s.db.Exec(
-		`INSERT INTO pairing_codes (code_hash, device_name, expires_at, used_at) VALUES (?, ?, ?, 0)`,
-		sha256Hex(rawCode), deviceName, exp,
+		`INSERT INTO pairing_codes (code_hash, device_name, allow_biometric_v2, expires_at, used_at) VALUES (?, ?, ?, ?, 0)`,
+		sha256Hex(rawCode), deviceName, allowBio, exp,
 	)
 	if err != nil {
 		return "", 0, err
@@ -405,11 +439,8 @@ func (s *Store) RedeemPairingCode(code, platform, name, sessionPub, actionPub, s
 	return s.RedeemPairingCodeWithPolicy(code, platform, name, sessionPub, actionPub, sessionJKT, "legacy", now)
 }
 
-// RedeemPairingCodeWithPolicy consumes a pairing code and inserts a device with explicit action-key policy.
+// RedeemPairingCodeWithPolicy consumes a pairing code and enforces admin-approved biometric_v2 eligibility.
 func (s *Store) RedeemPairingCodeWithPolicy(code, platform, name, sessionPub, actionPub, sessionJKT, actionKeyPolicy string, now int64) (Device, error) {
-	if actionKeyPolicy != "biometric_v2" {
-		actionKeyPolicy = "legacy"
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return Device{}, err
@@ -418,16 +449,22 @@ func (s *Store) RedeemPairingCodeWithPolicy(code, platform, name, sessionPub, ac
 
 	codeHash := sha256Hex(code)
 	var defName string
+	var allowBio int
 	var exp, used int64
 	err = tx.QueryRow(
-		`SELECT device_name, expires_at, used_at FROM pairing_codes WHERE code_hash = ?`,
+		`SELECT device_name, allow_biometric_v2, expires_at, used_at FROM pairing_codes WHERE code_hash = ?`,
 		codeHash,
-	).Scan(&defName, &exp, &used)
+	).Scan(&defName, &allowBio, &exp, &used)
 	if errors.Is(err, sql.ErrNoRows) || used > 0 || exp < now {
 		return Device{}, ErrPairingInvalid
 	}
 	if err != nil {
 		return Device{}, err
+	}
+	if actionKeyPolicy == "biometric_v2" && allowBio == 1 {
+		actionKeyPolicy = "biometric_v2"
+	} else {
+		actionKeyPolicy = "legacy"
 	}
 
 	res, err := tx.Exec(

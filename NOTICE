@@ -5,9 +5,10 @@ This product includes software developed by the Domikia Contributors
 and licensed under the Apache License, Version 2.0 (see LICENSE).
 
 Third-Party Go Dependencies (bff/go.mod):
-- github.com/coder/websocket — ISC License
-- gopkg.in/yaml.v3 — MIT / Apache License 2.0
-- modernc.org/sqlite — BSD-3-Clause License
+See THIRD_PARTY_LICENSES for the complete verbatim copyright notices,
+permission statements, license texts, and warranty disclaimers for all 13
+statically linked Go modules (including github.com/coder/websocket,
+gopkg.in/yaml.v3, modernc.org/sqlite, and their transitive dependencies).
 
 Binary & 3D Asset Provenance:
 See ASSETS.md for the origin, generation method, and license of all

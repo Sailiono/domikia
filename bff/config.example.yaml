@@ -3,6 +3,8 @@ server:
   app_listen: "127.0.0.1:8090"
   # LAN / Loopback-only Admin API for one-time pairing & device revocation
   admin_listen: "127.0.0.1:8091"
+  admin_token_file: "./data/admin.token"
+  timezone: "UTC"
   public_base_urls:
     - "http://127.0.0.1:8090"
     - "https://domikia.example.com"
@@ -38,7 +40,7 @@ direct_charger:
 resources:
   vehicle:
     id: "vehicle.primary"
-    title: "My Smart EV"
+    title: "My EV"
     online: "binary_sensor.ev_connectivity"
     tracker: "device_tracker.ev"
     soc: "sensor.ev_battery"
@@ -63,7 +65,7 @@ resources:
 
   charger:
     id: "charger.primary"
-    title: "7kW Home Wallbox"
+    title: "7kW Home Charger"
     status: "sensor.wallbox_status"
     plugged: "binary_sensor.wallbox_plugged"
     charging: "switch.wallbox_charging"
