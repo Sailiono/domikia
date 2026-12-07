@@ -580,6 +580,16 @@ func decodeVehicleState(raw []byte, _ int64) (VehicleSnapshot, error) {
 		} else {
 			snap.ReceivedAt = 0
 		}
+		envRev := strings.TrimSpace(env.StateRev)
+		dataRev := strings.TrimSpace(snap.StateRev)
+		if envRev != "" && dataRev != "" && envRev != dataRev {
+			return VehicleSnapshot{}, fmt.Errorf("conflicting state rev: envelope=%q data=%q", envRev, dataRev)
+		}
+		if dataRev != "" {
+			snap.StateRev = dataRev
+		} else {
+			snap.StateRev = envRev
+		}
 		return snap, nil
 	}
 	var rawMap map[string]json.RawMessage
@@ -600,6 +610,7 @@ func decodeVehicleState(raw []byte, _ int64) (VehicleSnapshot, error) {
 	} else {
 		snap.ReceivedAt = 0
 	}
+	snap.StateRev = strings.TrimSpace(snap.StateRev)
 	return snap, nil
 }
 
@@ -618,14 +629,20 @@ func (c *VehicleClient) markDisconnected(errMsg string) {
 func (c *VehicleClient) ExecuteAction(ctx context.Context, action string, params map[string]any) error {
 	cleanParams := make(map[string]any, len(params))
 	idemKey := ""
+	expectedStateRev := ""
 	for k, v := range params {
-		if k == "_idempotencyKey" || k == "idempotencyKey" {
+		switch k {
+		case "_idempotencyKey", "idempotencyKey":
 			if s, ok := v.(string); ok && len(s) >= 8 && len(s) <= 128 {
 				idemKey = s
 			}
-			continue
+		case "_expectedStateRev", "expectedStateRev", "expected_state_rev":
+			if s, ok := v.(string); ok {
+				expectedStateRev = strings.TrimSpace(s)
+			}
+		default:
+			cleanParams[k] = v
 		}
-		cleanParams[k] = v
 	}
 	if idemKey == "" {
 		idemKey = newRandomHex(12)
@@ -633,6 +650,9 @@ func (c *VehicleClient) ExecuteAction(ctx context.Context, action string, params
 	payload := map[string]any{
 		"idempotencyKey": idemKey,
 		"params":         cleanParams,
+	}
+	if expectedStateRev != "" {
+		payload["expectedStateRev"] = expectedStateRev
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {

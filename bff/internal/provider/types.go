@@ -42,6 +42,7 @@ type StateEnvelope struct {
 	ObservedAt int64           `json:"observedAt"`
 	MeasuredAt *int64          `json:"measuredAt,omitempty"`
 	CycleID    string          `json:"cycleId,omitempty"`
+	StateRev   string          `json:"stateRev,omitempty"`
 	Data       json.RawMessage `json:"data"`
 }
 
@@ -84,6 +85,7 @@ type VehicleSnapshot struct {
 	SentryActive           bool                `json:"sentryActive"`
 	MeasuredAt             *int64              `json:"measuredAt"`
 	ReceivedAt             int64               `json:"receivedAt"`
+	StateRev               string              `json:"stateRev,omitempty"`
 	Moving                 bool                `json:"moving"`
 	Parked                 *bool               `json:"parked"`
 	MoveStatus             *int                `json:"moveStatus"`

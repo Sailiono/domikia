@@ -56,6 +56,7 @@
         "observedAt": { "type": "integer" },
         "measuredAt": { "type": ["integer", "null"] },
         "cycleId": { "type": "string" },
+        "stateRev": { "type": "string" },
         "data": { "type": "object" }
       }
     },
@@ -66,6 +67,7 @@
       "properties": {
         "idempotencyKey": { "type": "string", "minLength": 8, "maxLength": 128 },
         "expectedCycleId": { "type": "string" },
+        "expectedStateRev": { "type": "string" },
         "params": { "type": "object" }
       }
     },

@@ -378,3 +378,84 @@ func TestManifestRejectsNullContractFieldsAndUnsupportedParamsSchema(t *testing.
 		t.Fatalf("expected valid strict manifest to pass, err=%v ready=%v m=%+v", err, cli.ManifestReady(), m)
 	}
 }
+
+func TestVehicleStateRevDecodeAndExpectedStateRevForwarding(t *testing.T) {
+	var stateBody any
+	var gotAction map[string]any
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/v1/state":
+			return jsonResp(http.StatusOK, stateBody), nil
+		case "/v1/actions/ac_on":
+			if err := json.NewDecoder(r.Body).Decode(&gotAction); err != nil {
+				t.Fatalf("decode action request: %v", err)
+			}
+			return jsonResp(http.StatusOK, map[string]any{"ok": true, "uncertain": false}), nil
+		default:
+			return jsonResp(http.StatusNotFound, map[string]any{"ok": false}), nil
+		}
+	})
+	sink := &captureVehicleSink{}
+	cli, err := provider.NewVehicleClientWithHTTP("http://provider.local:8093", "tok-123", 10*time.Second, sink, &http.Client{Transport: rt})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nowTS := time.Now().Unix()
+	stateBody = map[string]any{
+		"connected":  true,
+		"observedAt": nowTS,
+		"measuredAt": nowTS - 2,
+		"stateRev":   "vrev-env-1",
+		"data": map[string]any{
+			"online": true,
+			"parked": true,
+		},
+	}
+	snap, err := cli.PollOnce(context.Background())
+	if err != nil || snap.StateRev != "vrev-env-1" || sink.last.StateRev != "vrev-env-1" {
+		t.Fatalf("expected envelope stateRev vrev-env-1, err=%v snap=%q sink=%q", err, snap.StateRev, sink.last.StateRev)
+	}
+
+	stateBody = map[string]any{
+		"connected":  true,
+		"observedAt": nowTS,
+		"measuredAt": nowTS - 2,
+		"data": map[string]any{
+			"online":   true,
+			"parked":   true,
+			"stateRev": "vrev-data-2",
+		},
+	}
+	snap2, err := cli.PollOnce(context.Background())
+	if err != nil || snap2.StateRev != "vrev-data-2" {
+		t.Fatalf("expected data stateRev vrev-data-2, err=%v snap=%q", err, snap2.StateRev)
+	}
+
+	stateBody = map[string]any{
+		"connected":  true,
+		"observedAt": nowTS,
+		"stateRev":   "vrev-env-1",
+		"data": map[string]any{
+			"stateRev": "vrev-data-2",
+		},
+	}
+	if _, err := cli.PollOnce(context.Background()); err == nil {
+		t.Fatal("expected conflicting envelope and data stateRev to fail closed")
+	}
+
+	if err := cli.ExecuteAction(context.Background(), "ac_on", map[string]any{
+		"_idempotencyKey":   "cmd_vrev_1234",
+		"_expectedStateRev": "vrev-data-2",
+		"tempC":             24,
+	}); err != nil {
+		t.Fatalf("ExecuteAction failed: %v", err)
+	}
+	if gotAction["idempotencyKey"] != "cmd_vrev_1234" || gotAction["expectedStateRev"] != "vrev-data-2" {
+		t.Fatalf("unexpected envelope fields: %+v", gotAction)
+	}
+	params, _ := gotAction["params"].(map[string]any)
+	if len(params) != 1 || params["tempC"] != float64(24) {
+		t.Fatalf("expected clean params {tempC:24}, got %+v", params)
+	}
+}

@@ -358,12 +358,20 @@ func (c *Client) IsAdminKnown() (bool, bool) {
 }
 
 // RefreshAdminStatus queries auth/current_user on the active WebSocket connection to get a fresh is_admin flag.
+// Fails closed (returns false, false and invalidates cached admin state) whenever live verification fails.
 func (c *Client) RefreshAdminStatus(ctx context.Context) (bool, bool) {
+	invalidate := func() (bool, bool) {
+		c.mu.Lock()
+		c.userAdminKnown = false
+		c.userIsAdmin = false
+		c.mu.Unlock()
+		return false, false
+	}
 	c.mu.Lock()
 	conn := c.conn
 	c.mu.Unlock()
 	if conn == nil {
-		return c.IsAdminKnown()
+		return invalidate()
 	}
 	reqID := c.nextReqID.Add(1)
 	ch := make(chan haWSResult, 1)
@@ -381,21 +389,21 @@ func (c *Client) RefreshAdminStatus(ctx context.Context) (bool, bool) {
 	defer cancel()
 	if err := c.writeWS(wCtx, conn, map[string]any{"id": reqID, "type": "auth/current_user"}); err != nil {
 		cleanup()
-		return c.IsAdminKnown()
+		return invalidate()
 	}
 
 	select {
 	case res, ok := <-ch:
 		if !ok || !res.Success {
-			return c.IsAdminKnown()
+			return invalidate()
 		}
 		if parsed, isAdm := c.updateAdminFromResult(res.Result); parsed {
 			return true, isAdm
 		}
-		return c.IsAdminKnown()
+		return invalidate()
 	case <-wCtx.Done():
 		cleanup()
-		return c.IsAdminKnown()
+		return invalidate()
 	}
 }
 

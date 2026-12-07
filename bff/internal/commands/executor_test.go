@@ -614,7 +614,7 @@ func TestDirectVehicleAndChargerRoutingBypassHA(t *testing.T) {
 	nowTS := time.Now().Unix()
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
 		Connected: true, Online: false, Parked: boolPtr(true), MoveStatus: intPtr(0), MoveStatusKnown: true,
-		SpeedKmh: floatPtr(0), SpeedKnown: true,
+		SpeedKmh: floatPtr(0), SpeedKnown: true, StateRev: "vrev_1",
 		MeasuredAt: &nowTS, ReceivedAt: nowTS,
 	})
 	vehRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
@@ -708,13 +708,13 @@ func TestVehicleParkingInterlockBoolStrictnessAndActionKeyRotation(t *testing.T)
 	meas0 := t0
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
 		Connected: true, Online: false, Parked: boolPtr(true), MoveStatus: intPtr(0), MoveStatusKnown: true,
-		SpeedKmh: floatPtr(0), SpeedKnown: true,
+		SpeedKmh: floatPtr(0), SpeedKnown: true, StateRev: "vrev_1",
 		MeasuredAt: &meas0, ReceivedAt: t0 - 20,
 	})
 	m0 := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"]
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
 		Connected: true, Online: false, Parked: boolPtr(true), MoveStatus: intPtr(0), MoveStatusKnown: true,
-		SpeedKmh: floatPtr(0), SpeedKnown: true,
+		SpeedKmh: floatPtr(0), SpeedKnown: true, StateRev: "vrev_1",
 		MeasuredAt: &meas0, ReceivedAt: t0,
 	})
 	m1 := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"]
@@ -921,7 +921,7 @@ func TestVehicleParkingInterlockBoolStrictnessAndActionKeyRotation(t *testing.T)
 
 	// Restore fresh parked vehicle
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
-		Connected: true, Online: false, Parked: boolPtr(true), MoveStatus: intPtr(0), MoveStatusKnown: true, SpeedKmh: floatPtr(0), SpeedKnown: true,
+		Connected: true, Online: false, Parked: boolPtr(true), MoveStatus: intPtr(0), MoveStatusKnown: true, SpeedKmh: floatPtr(0), SpeedKnown: true, StateRev: "vrev_1",
 		MeasuredAt: &freshMeas, ReceivedAt: freshMeas,
 	})
 	parkedRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
@@ -1565,7 +1565,7 @@ func TestHardenedSecurityFailClosedMatrix(t *testing.T) {
 	measNow := time.Now().Unix()
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
 		Connected: true, Online: true, Parked: boolPtr(true), MoveStatus: intPtr(0), MoveStatusKnown: true,
-		SpeedKmh: floatPtr(0), SpeedKnown: true, MeasuredAt: &measNow, ReceivedAt: measNow,
+		SpeedKmh: floatPtr(0), SpeedKnown: true, StateRev: "vrev_1", MeasuredAt: &measNow, ReceivedAt: measNow,
 	})
 	vehRev = eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
 	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
@@ -3072,5 +3072,79 @@ func TestSetModeRequiresFreshChargerTelemetry(t *testing.T) {
 	})
 	if err != nil || resHAOK.Status != "confirmed" || len(haUp.calls) != 1 || !strings.HasPrefix(haUp.calls[0], "select.select_option:") {
 		t.Fatalf("expected fresh HA set_mode to succeed, err=%v res=%+v calls=%v", err, resHAOK, haUp.calls)
+	}
+}
+
+func TestDirectVehicleCommandRequiresAndForwardsProviderStateRev(t *testing.T) {
+	cfg := config.Config{
+		DirectVehicle: config.DirectVehicleConfig{Enabled: true},
+		Resources: config.ResourcesConfig{
+			Vehicle: config.VehicleMapping{ID: "vehicle.primary"},
+			Charger: config.ChargerMapping{ID: "charger.primary"},
+		},
+	}
+	_ = cfg.NormalizeAndValidate()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	exec := commands.NewExecutor(cfg, st, eng, nil)
+	vehCmd := &fakeDirectCmd{}
+	exec.SetDirectProviders(vehCmd, nil)
+
+	nowTS := time.Now().Unix()
+	code, _, _ := st.CreatePairingCode("DirectStateRevPhone", time.Minute, nowTS)
+	_, sessPub, jkt := newKeypair(t)
+	_, actPub, _ := newKeypair(t)
+	dev, _ := st.RedeemPairingCode(code, "ios", "DirectStateRevPhone", sessPub, actPub, jkt, nowTS)
+
+	// Parked + fresh MeasuredAt WITHOUT stateRev must fail closed with 412 vehicle_state_rev_missing
+	eng.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: true, Parked: boolPtr(true),
+		MoveStatus: intPtr(0), MoveStatusKnown: true,
+		SpeedKmh: floatPtr(0), SpeedKnown: true,
+		MeasuredAt: &nowTS, ReceivedAt: nowTS,
+	})
+	revMissing := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "vehicle.primary", ActionID: "ac_off",
+		ExpectedControlRev: revMissing, IdempotencyKey: "idem-vrev-missing",
+	}); err == nil {
+		t.Fatal("expected missing provider stateRev to fail closed")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != http.StatusPreconditionFailed || ae.Code != "vehicle_state_rev_missing" {
+		t.Fatalf("expected 412 vehicle_state_rev_missing, got %+v", ae)
+	}
+	if len(vehCmd.calls) != 0 {
+		t.Fatalf("expected 0 direct vehicle calls when stateRev missing, got %v", vehCmd.calls)
+	}
+
+	// Populated stateRev succeeds and forwards _expectedStateRev to provider adapter
+	eng.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: true, Parked: boolPtr(true),
+		MoveStatus: intPtr(0), MoveStatusKnown: true,
+		SpeedKmh: floatPtr(0), SpeedKnown: true,
+		StateRev:   "vrev-direct-42",
+		MeasuredAt: &nowTS, ReceivedAt: nowTS,
+	})
+	revReady := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
+	res, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "vehicle.primary", ActionID: "ac_off",
+		ExpectedControlRev: revReady, IdempotencyKey: "idem-vrev-ok",
+	})
+	if err != nil || res.Status != "confirmed" || len(vehCmd.calls) != 1 {
+		t.Fatalf("expected direct vehicle call with stateRev to succeed, err=%v res=%+v calls=%v", err, res, vehCmd.calls)
+	}
+	if !strings.Contains(vehCmd.calls[0], `"_expectedStateRev":"vrev-direct-42"`) {
+		t.Fatalf("expected forwarded _expectedStateRev vrev-direct-42, got %s", vehCmd.calls[0])
+	}
+
+	// Automation execution also forwards _expectedStateRev
+	if _, err := exec.ExecuteAutomatedOwnedWithSession(context.Background(), "automation:rule_vrev", dev.ID, "", "vehicle.primary", "ac_off", nil, false); err != nil {
+		t.Fatalf("expected automated direct vehicle execution to succeed, err=%v", err)
+	}
+	if len(vehCmd.calls) != 2 || !strings.Contains(vehCmd.calls[1], `"_expectedStateRev":"vrev-direct-42"`) {
+		t.Fatalf("expected automated call to forward _expectedStateRev vrev-direct-42, got %v", vehCmd.calls)
 	}
 }

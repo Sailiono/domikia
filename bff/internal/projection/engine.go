@@ -173,7 +173,7 @@ func (e *Engine) OnUpstreamStatus(connected bool) {
 var vehicleControlKeys = []string{
 	"online", "home", "socPct", "limitSocPct", "chargingState", "prepareActive", "sentryActive",
 	"acActive", "targetTempC", "rapidCool", "rapidHeat", "defrostActive", "moving", "parked", "parkedKnown",
-	"moveStatus", "moveStatusKnown", "speedKmh", "speedKnown", "chargePortOpen", "trunkOpen", "sunshadeOpen", "fridgeActive",
+	"moveStatus", "moveStatusKnown", "speedKmh", "speedKnown", "chargePortOpen", "trunkOpen", "sunshadeOpen", "fridgeActive", "stateRev",
 }
 
 var chargerControlKeys = []string{
@@ -661,6 +661,7 @@ func (e *Engine) projectVehicleLocked() projectedModule {
 				},
 				"prepareActive":          dv.PrepareActive,
 				"sentryActive":           dv.SentryActive,
+				"stateRev":               strings.TrimSpace(dv.StateRev),
 				"moving":                 dv.Moving,
 				"parked":                 derefBoolPtr(dv.Parked),
 				"parkedKnown":            dv.Parked != nil,

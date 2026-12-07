@@ -88,6 +88,7 @@ func feedParkedVehicle(proj *projection.Engine, now int64, home, locked, moving 
 		OutsideTempC:    &outTemp,
 		CabinTempC:      &cabTemp,
 		SOCPct:          &soc,
+		StateRev:        "vrev_1",
 		MeasuredAt:      &now,
 		ReceivedAt:      now,
 	})
@@ -329,6 +330,7 @@ func TestStaleHALocationRejectedUnderFreshProviderAndOwnershipEnforced(t *testin
 	proj2.OnDirectVehicle(provider.VehicleSnapshot{
 		Connected: true, Online: true, Parked: &parked, Locked: &locked,
 		MoveStatus: &mStatus, MoveStatusKnown: true, SpeedKmh: &spd, SpeedKnown: true,
+		StateRev:   "vrev_1",
 		MeasuredAt: &meas, ReceivedAt: meas,
 	})
 	_, err := eng2.ValidateAndSave("dev_owner_a", RuleDTO{

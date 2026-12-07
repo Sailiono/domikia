@@ -1,6 +1,7 @@
 package ha
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 )
@@ -91,5 +92,20 @@ func TestCompressedStateFallsBackToLastChanged(t *testing.T) {
 	}
 	if entBoth.LastReported != "2025-12-06T05:51:40Z" {
 		t.Fatalf("expected lr to populate LastReported, got %q", entBoth.LastReported)
+	}
+}
+
+func TestRefreshAdminStatusFailsClosedWhenDisconnected(t *testing.T) {
+	cli := &Client{
+		userAdminKnown: true,
+		userIsAdmin:    true,
+	}
+	known, isAdm := cli.RefreshAdminStatus(context.Background())
+	if known || isAdm {
+		t.Fatalf("expected disconnected RefreshAdminStatus to fail closed (false, false), got known=%v isAdm=%v", known, isAdm)
+	}
+	cachedKnown, cachedAdmin := cli.IsAdminKnown()
+	if cachedKnown || cachedAdmin {
+		t.Fatalf("expected cached admin status to be invalidated after failed refresh, got known=%v isAdm=%v", cachedKnown, cachedAdmin)
 	}
 }

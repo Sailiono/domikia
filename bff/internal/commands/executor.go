@@ -793,6 +793,12 @@ func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expecte
 		if !parkedKnown || !parked {
 			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_not_parked", Message: "车辆未确认处于驻车(P)挡，已拦截远程控制"}
 		}
+		if e.vehicleCmd != nil || e.cfg.DirectVehicle.Enabled {
+			stateRev, _ := snap.Data["stateRev"].(string)
+			if strings.TrimSpace(stateRev) == "" {
+				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_rev_missing", Message: "车端状态版本号缺失，请等待直连遥测同步后再试"}
+			}
+		}
 	}
 	if resourceID == e.cfg.Resources.Charger.ID {
 		if e.chargerCmd != nil || e.cfg.DirectCharger.Enabled {
@@ -993,6 +999,7 @@ func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteReq
 	}
 
 	curRev := int64(0)
+	vehStateRev := ""
 	if spec.Precondition || spec.Level == "L3" {
 		curRev, err = e.verifyPreconditionLocked(req.ResourceID, req.ActionID, req.ExpectedControlRev, req.PlugCycleID, req.Params)
 		if err != nil {
@@ -1001,6 +1008,19 @@ func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteReq
 		}
 	} else if snap, ok := e.engine.Module(req.ResourceID); ok {
 		curRev = snap.ControlRev
+	}
+	if req.ResourceID == e.cfg.Resources.Vehicle.ID && (e.vehicleCmd != nil || e.cfg.DirectVehicle.Enabled) {
+		snap, ok := e.engine.Module(req.ResourceID)
+		if !ok {
+			e.store.RecordRejectedAudit(dev.ID, req.ResourceID, req.ActionID, spec.Level, "vehicle_state_rev_missing", now)
+			return store.CommandRecord{}, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_rev_missing", Message: "车端状态版本号缺失，请等待直连遥测同步后再试"}
+		}
+		vehStateRev, _ = snap.Data["stateRev"].(string)
+		vehStateRev = strings.TrimSpace(vehStateRev)
+		if vehStateRev == "" {
+			e.store.RecordRejectedAudit(dev.ID, req.ResourceID, req.ActionID, spec.Level, "vehicle_state_rev_missing", now)
+			return store.CommandRecord{}, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_rev_missing", Message: "车端状态版本号缺失，请等待直连遥测同步后再试"}
+		}
 	}
 	if req.ResourceID == "room.entertainment" && req.ActionID == "pc_power_off" {
 		if au, ok := e.upstream.(adminAwareUpstream); ok {
@@ -1108,6 +1128,7 @@ func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteReq
 	case useDirectVehicle:
 		fwdParams := sanitizeDirectVehicleParams(req.ActionID, req.Params)
 		fwdParams["_idempotencyKey"] = saved.CommandID
+		fwdParams["_expectedStateRev"] = vehStateRev
 		callErr = e.vehicleCmd.ExecuteAction(callCtx, req.ActionID, fwdParams)
 	case useDirectCharger:
 		fwdParams := map[string]any{
@@ -1389,6 +1410,7 @@ func (e *Executor) ExecuteAutomatedOwnedWithSession(ctx context.Context, actorID
 	}
 
 	plugCycleID := ""
+	vehStateRev := ""
 	var expectedRev int64
 	if snap, ok := e.engine.Module(resourceID); ok {
 		expectedRev = snap.ControlRev
@@ -1396,6 +1418,8 @@ func (e *Executor) ExecuteAutomatedOwnedWithSession(ctx context.Context, actorID
 			plugCycleID, _ = snap.Data["plugCycleId"].(string)
 		}
 		if resourceID == e.cfg.Resources.Vehicle.ID {
+			vehStateRev, _ = snap.Data["stateRev"].(string)
+			vehStateRev = strings.TrimSpace(vehStateRev)
 			if snap.MeasuredAt == nil || now-*snap.MeasuredAt > 300 || *snap.MeasuredAt-now > 15 {
 				e.store.RecordAudit(actorID, resourceID, actionID, spec.Level, "rejected", "vehicle_measurement_stale", "", now)
 				return "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_stale", Message: "车辆测量帧缺失或已过期，已拦截自动化写入"}
@@ -1429,6 +1453,15 @@ func (e *Executor) ExecuteAutomatedOwnedWithSession(ctx context.Context, actorID
 	timeout := 10 * time.Second
 	useDirectVehicle := resourceID == e.cfg.Resources.Vehicle.ID && e.vehicleCmd != nil
 	useDirectCharger := resourceID == e.cfg.Resources.Charger.ID && e.chargerCmd != nil
+	if useDirectVehicle {
+		snap, ok := e.engine.Module(resourceID)
+		curRevStr, _ := snap.Data["stateRev"].(string)
+		curRevStr = strings.TrimSpace(curRevStr)
+		if !ok || curRevStr == "" || curRevStr != vehStateRev {
+			e.store.RecordAudit(actorID, resourceID, actionID, spec.Level, "rejected", "vehicle_state_rev_missing", "", now)
+			return "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "vehicle_state_rev_missing", Message: "车端状态版本号缺失或已变更，已拦截自动化写入"}
+		}
+	}
 	if useDirectVehicle || useDirectCharger {
 		timeout = 28 * time.Second
 	}
@@ -1440,6 +1473,7 @@ func (e *Executor) ExecuteAutomatedOwnedWithSession(ctx context.Context, actorID
 	case useDirectVehicle:
 		fwdParams := sanitizeDirectVehicleParams(actionID, cleanParams)
 		fwdParams["_idempotencyKey"] = "auto_" + randomHex(10)
+		fwdParams["_expectedStateRev"] = vehStateRev
 		callErr = e.vehicleCmd.ExecuteAction(callCtx, actionID, fwdParams)
 	case useDirectCharger:
 		fwdParams := make(map[string]any, len(cleanParams)+2)
