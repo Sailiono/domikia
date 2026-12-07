@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -171,27 +173,280 @@ func (c *VehicleClient) FetchManifest(ctx context.Context) (*Manifest, error) {
 		c.invalidateManifest()
 		return nil, errors.New("manifest response exceeds 512 KiB limit")
 	}
-	var m Manifest
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&m); err != nil {
-		c.invalidateManifest()
-		return nil, err
-	}
-	var extra any
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		c.invalidateManifest()
-		return nil, errors.New("manifest body contains trailing JSON data")
-	}
-	if err := validateManifest(&m, KindTelemetryMobility); err != nil {
+	m, err := DecodeAndValidateManifest(body, KindTelemetryMobility)
+	if err != nil {
 		c.invalidateManifest()
 		return nil, err
 	}
 	c.mu.Lock()
-	c.manifest = &m
+	c.manifest = m
 	c.manifestReady = true
 	c.manifestFetchedAt = c.nowFn()
 	c.mu.Unlock()
+	return m, nil
+}
+
+func isJSONNull(raw []byte) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func parseStrictJSONInt(raw []byte) (int, bool) {
+	s := string(bytes.TrimSpace(raw))
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '-' && i == 0 && len(s) > 1 {
+			continue
+		}
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.Atoi(s)
+	return v, err == nil
+}
+
+func toSchemaFloat(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, !math.IsNaN(x) && !math.IsInf(x, 0)
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case json.Number:
+		f, err := x.Float64()
+		return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
+	}
+	return 0, false
+}
+
+// ValidateParamsSchema ensures capability paramsSchema stays strictly within the executor's enforced JSON Schema subset.
+func ValidateParamsSchema(schema map[string]any) error {
+	if len(schema) == 0 {
+		return nil
+	}
+	for k := range schema {
+		switch k {
+		case "type", "title", "description", "required", "properties", "additionalProperties":
+		default:
+			return fmt.Errorf("unsupported paramsSchema keyword %q", k)
+		}
+	}
+	if rawType, ok := schema["type"]; ok {
+		s, isStr := rawType.(string)
+		if !isStr || s != "object" {
+			return fmt.Errorf("paramsSchema top-level type must be \"object\"")
+		}
+	}
+	for _, metaKey := range []string{"title", "description"} {
+		if rawMeta, ok := schema[metaKey]; ok {
+			if _, isStr := rawMeta.(string); !isStr {
+				return fmt.Errorf("paramsSchema %s must be string", metaKey)
+			}
+		}
+	}
+	if rawAddl, ok := schema["additionalProperties"]; ok {
+		if _, isBool := rawAddl.(bool); !isBool {
+			return errors.New("paramsSchema additionalProperties must be boolean")
+		}
+	}
+	if rawReq, ok := schema["required"]; ok {
+		switch list := rawReq.(type) {
+		case []any:
+			for _, item := range list {
+				field, isStr := item.(string)
+				if !isStr || strings.TrimSpace(field) == "" {
+					return errors.New("paramsSchema required entries must be non-empty strings")
+				}
+			}
+		case []string:
+			for _, field := range list {
+				if strings.TrimSpace(field) == "" {
+					return errors.New("paramsSchema required entries must be non-empty strings")
+				}
+			}
+		default:
+			return errors.New("paramsSchema required must be array of strings")
+		}
+	}
+	if rawProps, ok := schema["properties"]; ok {
+		props, isMap := rawProps.(map[string]any)
+		if !isMap {
+			return errors.New("paramsSchema properties must be object")
+		}
+		for propName, rawRule := range props {
+			rule, isRuleMap := rawRule.(map[string]any)
+			if !isRuleMap {
+				return fmt.Errorf("paramsSchema property %q must be object", propName)
+			}
+			for rk := range rule {
+				switch rk {
+				case "type", "title", "description", "enum", "minimum", "maximum":
+				default:
+					return fmt.Errorf("paramsSchema property %q uses unsupported keyword %q", propName, rk)
+				}
+			}
+			propType := ""
+			if rawT, hasT := rule["type"]; hasT {
+				s, isStr := rawT.(string)
+				if !isStr {
+					return fmt.Errorf("paramsSchema property %q type must be string", propName)
+				}
+				switch s {
+				case "boolean", "string", "number", "integer":
+					propType = s
+				default:
+					return fmt.Errorf("paramsSchema property %q unsupported type %q", propName, s)
+				}
+			}
+			for _, metaKey := range []string{"title", "description"} {
+				if rawMeta, hasMeta := rule[metaKey]; hasMeta {
+					if _, isStr := rawMeta.(string); !isStr {
+						return fmt.Errorf("paramsSchema property %q %s must be string", propName, metaKey)
+					}
+				}
+			}
+			minVal, hasMin := toSchemaFloat(rule["minimum"])
+			if _, minSet := rule["minimum"]; minSet {
+				if !hasMin || (propType != "number" && propType != "integer") {
+					return fmt.Errorf("paramsSchema property %q minimum requires numeric type", propName)
+				}
+			}
+			maxVal, hasMax := toSchemaFloat(rule["maximum"])
+			if _, maxSet := rule["maximum"]; maxSet {
+				if !hasMax || (propType != "number" && propType != "integer") {
+					return fmt.Errorf("paramsSchema property %q maximum requires numeric type", propName)
+				}
+			}
+			if hasMin && hasMax && minVal > maxVal {
+				return fmt.Errorf("paramsSchema property %q minimum exceeds maximum", propName)
+			}
+			if rawEnum, hasEnum := rule["enum"]; hasEnum {
+				enumList, isList := rawEnum.([]any)
+				if !isList || len(enumList) == 0 {
+					return fmt.Errorf("paramsSchema property %q enum must be non-empty array", propName)
+				}
+				for _, candidate := range enumList {
+					switch candidate.(type) {
+					case string, bool:
+					default:
+						if _, okNum := toSchemaFloat(candidate); !okNum {
+							return fmt.Errorf("paramsSchema property %q enum contains non-scalar item", propName)
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// DecodeAndValidateManifest strictly validates raw manifest JSON against provider.schema.json and executor constraints.
+func DecodeAndValidateManifest(raw []byte, expectedKind ProviderKind) (*Manifest, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, errors.New("manifest root must be a JSON object")
+	}
+	var topMap map[string]json.RawMessage
+	topDec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := topDec.Decode(&topMap); err != nil {
+		return nil, err
+	}
+	var extra any
+	if err := topDec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, errors.New("manifest body contains trailing JSON data")
+	}
+	allowedTop := map[string]bool{
+		"schemaVersion": true, "id": true, "name": true, "version": true, "kind": true,
+		"description": true, "pollIntervalSec": true, "configSchema": true, "capabilities": true,
+	}
+	for k, v := range topMap {
+		if !allowedTop[k] {
+			return nil, fmt.Errorf("manifest contains unknown field %q", k)
+		}
+		if isJSONNull(v) {
+			return nil, fmt.Errorf("manifest field %q must not be null", k)
+		}
+	}
+	for _, reqKey := range []string{"schemaVersion", "id", "name", "version", "kind", "capabilities"} {
+		if _, ok := topMap[reqKey]; !ok {
+			return nil, fmt.Errorf("manifest missing required field %q", reqKey)
+		}
+	}
+	if sv, ok := parseStrictJSONInt(topMap["schemaVersion"]); !ok || sv != 1 {
+		return nil, errors.New("manifest schemaVersion must be integer 1")
+	}
+	if rawPoll, ok := topMap["pollIntervalSec"]; ok {
+		pollSec, okInt := parseStrictJSONInt(rawPoll)
+		if !okInt || pollSec < 1 || pollSec > 3600 {
+			return nil, errors.New("manifest pollIntervalSec must be integer between 1 and 3600")
+		}
+	}
+	if rawCfgSchema, ok := topMap["configSchema"]; ok {
+		if b := bytes.TrimSpace(rawCfgSchema); len(b) == 0 || b[0] != '{' {
+			return nil, errors.New("manifest configSchema must be a JSON object")
+		}
+	}
+	capsRaw := bytes.TrimSpace(topMap["capabilities"])
+	if len(capsRaw) == 0 || capsRaw[0] != '[' {
+		return nil, errors.New("manifest capabilities must be a JSON array")
+	}
+	var capItems []json.RawMessage
+	if err := json.Unmarshal(capsRaw, &capItems); err != nil {
+		return nil, err
+	}
+	allowedCap := map[string]bool{
+		"actionId": true, "label": true, "level": true, "confirm": true,
+		"requiresPrecondition": true, "paramsSchema": true, "reason": true,
+	}
+	for idx, rawItem := range capItems {
+		itemTrim := bytes.TrimSpace(rawItem)
+		if len(itemTrim) == 0 || itemTrim[0] != '{' {
+			return nil, fmt.Errorf("manifest capability[%d] must be a JSON object", idx)
+		}
+		var capMap map[string]json.RawMessage
+		if err := json.Unmarshal(itemTrim, &capMap); err != nil {
+			return nil, fmt.Errorf("manifest capability[%d] decode error: %w", idx, err)
+		}
+		for ck, cv := range capMap {
+			if !allowedCap[ck] {
+				return nil, fmt.Errorf("manifest capability[%d] unknown field %q", idx, ck)
+			}
+			if isJSONNull(cv) {
+				return nil, fmt.Errorf("manifest capability[%d] field %q must not be null", idx, ck)
+			}
+		}
+		for _, reqKey := range []string{"actionId", "label", "level", "confirm"} {
+			if _, ok := capMap[reqKey]; !ok {
+				return nil, fmt.Errorf("manifest capability[%d] missing required field %q", idx, reqKey)
+			}
+		}
+		if rawPre, ok := capMap["requiresPrecondition"]; ok {
+			b := bytes.TrimSpace(rawPre)
+			if !bytes.Equal(b, []byte("true")) && !bytes.Equal(b, []byte("false")) {
+				return nil, fmt.Errorf("manifest capability[%d] requiresPrecondition must be boolean", idx)
+			}
+		}
+		if rawPS, ok := capMap["paramsSchema"]; ok {
+			if b := bytes.TrimSpace(rawPS); len(b) == 0 || b[0] != '{' {
+				return nil, fmt.Errorf("manifest capability[%d] paramsSchema must be a JSON object", idx)
+			}
+		}
+	}
+
+	var m Manifest
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&m); err != nil {
+		return nil, err
+	}
+	if err := validateManifest(&m, expectedKind); err != nil {
+		return nil, err
+	}
 	return &m, nil
 }
 
@@ -239,6 +494,9 @@ func validateManifest(m *Manifest, expectedKind ProviderKind) error {
 		case "none", "slide", "longPress", "page":
 		default:
 			return fmt.Errorf("manifest capability %q invalid confirm %q", cap.ActionID, cap.Confirm)
+		}
+		if err := ValidateParamsSchema(cap.ParamsSchema); err != nil {
+			return fmt.Errorf("manifest capability %q invalid paramsSchema: %w", cap.ActionID, err)
 		}
 	}
 	return nil

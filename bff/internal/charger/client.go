@@ -158,28 +158,17 @@ func (c *Client) FetchManifest(ctx context.Context) (*provider.Manifest, error) 
 		c.invalidateManifest()
 		return nil, errors.New("charger manifest response exceeds 512 KiB limit")
 	}
-	var m provider.Manifest
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&m); err != nil {
-		c.invalidateManifest()
-		return nil, err
-	}
-	var extra any
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		c.invalidateManifest()
-		return nil, errors.New("charger manifest contains trailing JSON data")
-	}
-	if err := provider.ValidateManifest(&m, provider.KindEnergyEVSE); err != nil {
+	m, err := provider.DecodeAndValidateManifest(body, provider.KindEnergyEVSE)
+	if err != nil {
 		c.invalidateManifest()
 		return nil, err
 	}
 	c.mu.Lock()
-	c.manifest = &m
+	c.manifest = m
 	c.manifestReady = true
 	c.manifestFetchedAt = c.nowFn()
 	c.mu.Unlock()
-	return &m, nil
+	return m, nil
 }
 
 func (c *Client) ManifestReady() bool {

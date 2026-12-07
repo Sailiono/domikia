@@ -257,8 +257,11 @@ func validateParamsAgainstSchema(params map[string]any, schema map[string]any) e
 		}
 	}
 	props, hasProps := schema["properties"].(map[string]any)
-	if addl, hasAddl := schema["additionalProperties"].(bool); hasAddl && !addl && hasProps {
+	if addl, hasAddl := schema["additionalProperties"].(bool); hasAddl && !addl {
 		for k := range params {
+			if !hasProps {
+				return ErrInvalidParams
+			}
 			if _, allowed := props[k]; !allowed {
 				return ErrInvalidParams
 			}
@@ -313,7 +316,7 @@ func validateSchemaValue(v any, rule map[string]any) error {
 	if enumList, ok := rule["enum"].([]any); ok {
 		matched := false
 		for _, candidate := range enumList {
-			if fmt.Sprint(candidate) == fmt.Sprint(v) {
+			if jsonScalarEqual(candidate, v) {
 				matched = true
 				break
 			}
@@ -325,6 +328,22 @@ func validateSchemaValue(v any, rule map[string]any) error {
 	return nil
 }
 
+func jsonScalarEqual(a, b any) bool {
+	if fa, okA := toFiniteFloat(a); okA {
+		fb, okB := toFiniteFloat(b)
+		return okB && fa == fb
+	}
+	if ba, okA := a.(bool); okA {
+		bb, okB := b.(bool)
+		return okB && ba == bb
+	}
+	if sa, okA := a.(string); okA {
+		sb, okB := b.(string)
+		return okB && sa == sb
+	}
+	return false
+}
+
 func (e *Executor) applyProviderPolicy(resourceID, actionID string, params map[string]any, spec *ActionSpec) error {
 	polFn, hasPol := e.providerPols[resourceID]
 	if !hasPol {
@@ -332,6 +351,10 @@ func (e *Executor) applyProviderPolicy(resourceID, actionID string, params map[s
 	}
 	cap, ok := polFn(actionID)
 	if !ok {
+		spec.Level = "L4"
+		return nil
+	}
+	if err := provider.ValidateParamsSchema(cap.ParamsSchema); err != nil {
 		spec.Level = "L4"
 		return nil
 	}
@@ -457,22 +480,7 @@ func (e *Executor) resolveChargerAction(actionID string, params map[string]any) 
 		if !ok || val < 0 || val > 100 {
 			return ActionSpec{}, haCall{}, ErrInvalidParams
 		}
-		lvl := "L2"
-		confirm := "slide"
-		snap, hasSnap := e.engine.Module(e.cfg.Resources.Charger.ID)
-		allow, _ := snap.Data["guestAllow"].(bool)
-		allowKnown, hasAllowKnown := snap.Data["guestAllowKnown"].(bool)
-		useDirectCharger := e.cfg.DirectCharger.Enabled || e.chargerCmd != nil
-		source, _ := snap.Data["source"].(string)
-		sourceMatches := (useDirectCharger && source == "provider") || (!useDirectCharger && source == "ha")
-		now := e.nowFn()
-		freshObs := hasSnap && !snap.Stale && snap.ObservedAt > 0 && now-snap.ObservedAt <= 120 && snap.ObservedAt-now <= 5
-		freshMeas := snap.MeasuredAt != nil && now-*snap.MeasuredAt <= 180 && *snap.MeasuredAt-now <= 15
-		if !freshObs || !freshMeas || !sourceMatches || !hasAllowKnown || !allowKnown || allow {
-			lvl = "L3"
-			confirm = "page"
-		}
-		return ActionSpec{Level: lvl, Precondition: true, ConfirmStyle: confirm, RateBucket: "charger_cfg", RateLimit: 10, RateWindow: time.Minute},
+		return ActionSpec{Level: "L3", Precondition: true, ConfirmStyle: "page", RateBucket: "charger_cfg", RateLimit: 10, RateWindow: time.Minute},
 			haCall{"number", "set_value", map[string]any{"entity_id": ch.GuestLimit, "value": math.Round(val*10) / 10}}, nil
 	case "refresh":
 		return ActionSpec{Level: "L1", RateBucket: "charger_refresh", RateLimit: 12, RateWindow: time.Minute},
@@ -823,11 +831,11 @@ func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expecte
 				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "plug_cycle_changed", Message: "当前插枪会话无效或已变更，操作已拦截"}
 			}
 		}
-		if actionID == "guest_allow" && e.chargerCmd == nil && !e.cfg.DirectCharger.Enabled {
+		if (actionID == "guest_allow" || actionID == "set_guest_limit") && e.chargerCmd == nil && !e.cfg.DirectCharger.Enabled {
 			if strings.TrimSpace(e.cfg.Resources.Charger.GuestLimit) == "" {
-				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "guest_limit_missing", Message: "未配置访客限额实体 guest_limit，拒绝开启访客授权"}
+				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "guest_limit_missing", Message: "未配置访客限额实体 guest_limit，拒绝开启或修改访客限额"}
 			}
-			if !isValidHAScriptEntity(e.cfg.Resources.Charger.GuestAllowScript) {
+			if actionID == "guest_allow" && !isValidHAScriptEntity(e.cfg.Resources.Charger.GuestAllowScript) {
 				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "guest_allow_script_required", Message: "HA 通道执行访客放行必须配置原子核验插枪会话的 guest_allow_script（script.<name>），或改用直连充电桩适配器"}
 			}
 		}

@@ -331,3 +331,50 @@ func TestVehicleProviderOmittedMotionFlagsAndMissingOK(t *testing.T) {
 		t.Fatalf("expected IndeterminateError on incomplete 200 JSON, got %v", err)
 	}
 }
+
+func TestManifestRejectsNullContractFieldsAndUnsupportedParamsSchema(t *testing.T) {
+	baseCaps := func(capsRaw string) string {
+		return `{"schemaVersion":1,"id":"ev-adapter","name":"EV Adapter","version":"1.0.0","kind":"telemetry.mobility","capabilities":` + capsRaw + `}`
+	}
+	badBodies := []struct {
+		name string
+		body string
+	}{
+		{"null_requiresPrecondition", baseCaps(`[{"actionId":"ac_on","label":"AC","level":"L2","confirm":"slide","requiresPrecondition":null}]`)},
+		{"null_paramsSchema", baseCaps(`[{"actionId":"ac_on","label":"AC","level":"L2","confirm":"slide","paramsSchema":null}]`)},
+		{"null_reason", baseCaps(`[{"actionId":"ac_on","label":"AC","level":"L2","confirm":"slide","reason":null}]`)},
+		{"null_capability_entry", baseCaps(`[null]`)},
+		{"null_description", `{"schemaVersion":1,"id":"ev-adapter","name":"EV Adapter","version":"1.0.0","kind":"telemetry.mobility","description":null,"capabilities":[]}`},
+		{"null_pollInterval", `{"schemaVersion":1,"id":"ev-adapter","name":"EV Adapter","version":"1.0.0","kind":"telemetry.mobility","pollIntervalSec":null,"capabilities":[]}`},
+		{"float_pollInterval", `{"schemaVersion":1,"id":"ev-adapter","name":"EV Adapter","version":"1.0.0","kind":"telemetry.mobility","pollIntervalSec":1.5,"capabilities":[]}`},
+		{"unsupported_exclusiveMinimum", baseCaps(`[{"actionId":"ac_on","label":"AC","level":"L2","confirm":"slide","paramsSchema":{"type":"object","properties":{"tempC":{"type":"number","exclusiveMinimum":15}}}}]`)},
+		{"unsupported_pattern", baseCaps(`[{"actionId":"ac_on","label":"AC","level":"L2","confirm":"slide","paramsSchema":{"type":"object","properties":{"mode":{"type":"string","pattern":"^[a-z]+$"}}}}]`)},
+		{"unsupported_top_oneOf", baseCaps(`[{"actionId":"ac_on","label":"AC","level":"L2","confirm":"slide","paramsSchema":{"type":"object","oneOf":[{"required":["tempC"]}]}}]`)},
+	}
+
+	var curBody string
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(curBody)),
+		}, nil
+	})
+	cli, err := provider.NewVehicleClientWithHTTP("http://provider.local:8093", "tok-123", 10*time.Second, nil, &http.Client{Transport: rt})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range badBodies {
+		curBody = tc.body
+		if _, err := cli.FetchManifest(context.Background()); err == nil || cli.ManifestReady() {
+			t.Fatalf("%s: expected contract-invalid manifest to be rejected with ManifestReady()=false, got err=%v ready=%v", tc.name, err, cli.ManifestReady())
+		}
+	}
+
+	curBody = baseCaps(`[{"actionId":"ac_on","label":"AC","level":"L2","confirm":"slide","requiresPrecondition":true,"paramsSchema":{"type":"object","additionalProperties":false,"required":["tempC"],"properties":{"tempC":{"type":"number","minimum":16,"maximum":31},"mode":{"type":"string","enum":["cool","heat"]}}}}]`)
+	m, err := cli.FetchManifest(context.Background())
+	if err != nil || !cli.ManifestReady() || m == nil || len(m.Capabilities) != 1 {
+		t.Fatalf("expected valid strict manifest to pass, err=%v ready=%v m=%+v", err, cli.ManifestReady(), m)
+	}
+}

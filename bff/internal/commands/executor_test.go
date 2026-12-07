@@ -1155,7 +1155,7 @@ func TestGuestAllowRequiresLimitAndAtomicScriptInHAMode(t *testing.T) {
 	}
 }
 
-func TestSetGuestLimitEscalatesWhenGuestStateUnknownOrActive(t *testing.T) {
+func TestSetGuestLimitAlwaysEnforcesL3InHAMode(t *testing.T) {
 	cfg := config.Config{
 		Resources: config.ResourcesConfig{
 			Charger: config.ChargerMapping{
@@ -1182,7 +1182,7 @@ func TestSetGuestLimitEscalatesWhenGuestStateUnknownOrActive(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, sessPub, jkt := newKeypair(t)
-	_, actPub, _ := newKeypair(t)
+	actPriv, actPub, _ := newKeypair(t)
 	dev, err := st.RedeemPairingCodeWithPolicy(code, "harmony", "Demo Phone", sessPub, actPub, jkt, "biometric_v2", time.Now().Unix())
 	if err != nil {
 		t.Fatal(err)
@@ -1191,7 +1191,8 @@ func TestSetGuestLimitEscalatesWhenGuestStateUnknownOrActive(t *testing.T) {
 	eng.OnUpstreamStatus(true)
 	nowISO := time.Now().UTC().Format(time.RFC3339)
 	staleISO := time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339)
-	// 1. Unknown guestAllow ("unavailable") must require L3 challenge (reject unsigned L2)
+
+	// 1. Unknown guestAllow ("unavailable") rejects unsigned Execute with 403 L3
 	eng.OnEntitySnapshot(map[string]ha.EntityState{
 		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
 		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_1"}, LastUpdated: nowISO},
@@ -1207,41 +1208,54 @@ func TestSetGuestLimitEscalatesWhenGuestStateUnknownOrActive(t *testing.T) {
 		t.Fatalf("expected 403 for unsigned set_guest_limit while guest_allow unavailable, got %+v", ae)
 	}
 
-	// 1b. Explicit "off" with stale LastUpdated must fail closed (412 upstream_stale, never L2 execution)
+	// 1b. Stale LastUpdated fails closed with 412 upstream_stale on CreateChallenge & Execute
 	eng.OnEntitySnapshot(map[string]ha.EntityState{
 		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: staleISO},
 		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_1"}, LastUpdated: staleISO},
 		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off", LastUpdated: staleISO},
 	})
 	revStaleOff := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
-	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+	if _, err := exec.CreateChallenge(dev, commands.ChallengeRequest{
 		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 20.0},
 		ExpectedControlRev: revStaleOff, IdempotencyKey: "idem-limit-stale-off",
 	}); err == nil {
-		t.Fatal("expected set_guest_limit to fail closed when guest_allow=off measurement is stale")
-	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 412 && ae.HTTPStatus != 403 {
-		t.Fatalf("expected 412 or 403 when stale guest_allow=off, got %+v", ae)
+		t.Fatal("expected set_guest_limit CreateChallenge to fail closed when stale")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 412 {
+		t.Fatalf("expected 412 when stale guest_allow=off, got %+v", ae)
 	}
 
-	// 2. Explicit fresh "off" allows L2 execution (no challenge needed)
+	// 2. Explicit fresh "off" STILL requires L3 challenge (no unsigned L2 race); signed L3 succeeds
 	eng.OnEntitySnapshot(map[string]ha.EntityState{
 		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
 		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_1"}, LastUpdated: nowISO},
 		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off", LastUpdated: nowISO},
 	})
 	revOff := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
-	if revOff == revUnknown {
-		t.Fatalf("expected controlRev increment when guestAllowKnown transitions from false to true")
-	}
-	resL2, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
 		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 20.0},
-		ExpectedControlRev: revOff, IdempotencyKey: "idem-limit-off",
+		ExpectedControlRev: revOff, IdempotencyKey: "idem-limit-off-unsigned",
+	}); err == nil {
+		t.Fatal("expected L3 challenge required even when HA guest_allow is off")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 {
+		t.Fatalf("expected 403 for unsigned set_guest_limit when HA guest_allow is off, got %+v", ae)
+	}
+	chOff, err := exec.CreateChallenge(dev, commands.ChallengeRequest{
+		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 20.0},
+		ExpectedControlRev: revOff, IdempotencyKey: "idem-limit-off-l3",
 	})
-	if err != nil || resL2.Status != "confirmed" {
-		t.Fatalf("expected L2 set_guest_limit confirmed when guest_allow is explicitly off, res=%+v err=%v", resL2, err)
+	if err != nil {
+		t.Fatalf("CreateChallenge set_guest_limit failed: %v", err)
+	}
+	sigOff := signP256(t, actPriv, auth.CanonicalChallengeBytes(chOff.ID, dev.ID, "charger.primary", "set_guest_limit", chOff.ParamsHash, chOff.ExpectedControlRev, chOff.PlugCycleID, "idem-limit-off-l3", chOff.Nonce))
+	resL3, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 20.0},
+		ExpectedControlRev: revOff, IdempotencyKey: "idem-limit-off-l3", ChallengeID: chOff.ID, Signature: sigOff,
+	})
+	if err != nil || resL3.Status != "confirmed" {
+		t.Fatalf("expected signed L3 set_guest_limit confirmed, res=%+v err=%v", resL3, err)
 	}
 
-	// 3. Explicit "on" escalates back to L3
+	// 3. Explicit "on" also enforces L3
 	eng.OnEntitySnapshot(map[string]ha.EntityState{
 		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
 		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_1"}, LastUpdated: nowISO},
@@ -1256,6 +1270,33 @@ func TestSetGuestLimitEscalatesWhenGuestStateUnknownOrActive(t *testing.T) {
 	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 {
 		t.Fatalf("expected 403 when guest_allow is active, got %+v", ae)
 	}
+
+	// 4. HA mode without guest_limit configured fails closed with 412 guest_limit_missing
+	cfgNoLim := config.Config{
+		Resources: config.ResourcesConfig{
+			Charger: config.ChargerMapping{
+				ID: "charger.primary", Status: "sensor.chg_status", Plugged: "binary_sensor.chg_plugged", GuestAllow: "switch.chg_guest_allow",
+			},
+		},
+	}
+	_ = cfgNoLim.NormalizeAndValidate()
+	engNoLim := projection.NewEngine(cfgNoLim, st)
+	engNoLim.OnUpstreamStatus(true)
+	engNoLim.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_1"}, LastUpdated: nowISO},
+		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off", LastUpdated: nowISO},
+	})
+	execNoLim := commands.NewExecutor(cfgNoLim, st, engNoLim, up)
+	revNoLim := engNoLim.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+	if _, err := execNoLim.CreateChallenge(dev, commands.ChallengeRequest{
+		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 10.0},
+		ExpectedControlRev: revNoLim, IdempotencyKey: "idem-limit-no-entity",
+	}); err == nil {
+		t.Fatal("expected CreateChallenge without guest_limit mapping to fail closed")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 412 || ae.Code != "guest_limit_missing" {
+		t.Fatalf("expected 412 guest_limit_missing, got %+v", ae)
+	}
 }
 
 type noopDirectCharger struct{}
@@ -1264,7 +1305,7 @@ func (n *noopDirectCharger) ExecuteAction(_ context.Context, _ string, _ map[str
 	return nil
 }
 
-func TestDirectChargerSetGuestLimitRequiresKnownFalse(t *testing.T) {
+func TestDirectChargerSetGuestLimitEnforcesL3AndProviderTelemetry(t *testing.T) {
 	cfg := config.Config{
 		DirectCharger: config.DirectChargerConfig{Enabled: true, BaseURL: "http://127.0.0.1:8092"},
 		Resources: config.ResourcesConfig{
@@ -1290,7 +1331,7 @@ func TestDirectChargerSetGuestLimitRequiresKnownFalse(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, sessPub, jkt := newKeypair(t)
-	_, actPub, _ := newKeypair(t)
+	actPriv, actPub, _ := newKeypair(t)
 	dev, err := st.RedeemPairingCodeWithPolicy(code, "ios", "Demo Phone", sessPub, actPub, jkt, "biometric_v2", time.Now().Unix())
 	if err != nil {
 		t.Fatal(err)
@@ -1305,7 +1346,7 @@ func TestDirectChargerSetGuestLimitRequiresKnownFalse(t *testing.T) {
 		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off", LastUpdated: nowISO},
 	})
 	revHA := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
-	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+	if _, err := exec.CreateChallenge(dev, commands.ChallengeRequest{
 		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 12.0},
 		ExpectedControlRev: revHA, IdempotencyKey: "idem-dc-ha-first",
 	}); err == nil {
@@ -1314,7 +1355,7 @@ func TestDirectChargerSetGuestLimitRequiresKnownFalse(t *testing.T) {
 		t.Fatalf("expected 412 upstream_stale when only HA snapshot exists under DirectCharger, got %+v", ae)
 	}
 
-	// 1. Direct charger omits guest_allow (GuestAllow == nil) -> must require L3 (403)
+	// 1. Direct charger omits guest_allow (GuestAllow == nil) -> requires L3 (403)
 	measNow := time.Now().Unix()
 	eng.OnDirectCharger(charger.Snapshot{Connected: true, ObservedAt: measNow, MeasuredAt: &measNow, Plugged: boolPtr(true), StatusCode: 102, PlugCycleID: "cyc_d1"})
 	revNil := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
@@ -1327,22 +1368,35 @@ func TestDirectChargerSetGuestLimitRequiresKnownFalse(t *testing.T) {
 		t.Fatalf("expected 403 when guest_allow omitted, got %+v", ae)
 	}
 
-	// 2. Explicit GuestAllow=false with fresh timestamps -> allows L2 without challenge
+	// 2. Explicit GuestAllow=false STILL requires L3; signed L3 succeeds with confirmed
 	f := false
 	eng.OnDirectCharger(charger.Snapshot{Connected: true, ObservedAt: measNow, MeasuredAt: &measNow, Plugged: boolPtr(true), StatusCode: 102, PlugCycleID: "cyc_d1", GuestAllow: &f})
 	revFalse := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
-	if revFalse == revNil {
-		t.Fatalf("expected controlRev increment when provider reports explicit guest_allow=false")
-	}
-	resL2, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
 		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 15.0},
-		ExpectedControlRev: revFalse, IdempotencyKey: "idem-dc-false",
+		ExpectedControlRev: revFalse, IdempotencyKey: "idem-dc-false-unsigned",
+	}); err == nil {
+		t.Fatal("expected L3 challenge required even when provider reports guest_allow=false")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 {
+		t.Fatalf("expected 403 for unsigned set_guest_limit when provider reports guest_allow=false, got %+v", ae)
+	}
+	chDC, err := exec.CreateChallenge(dev, commands.ChallengeRequest{
+		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 15.0},
+		ExpectedControlRev: revFalse, IdempotencyKey: "idem-dc-false-l3",
 	})
-	if err != nil || resL2.Status != "confirmed" {
-		t.Fatalf("expected L2 confirmed for explicit guest_allow=false, res=%+v err=%v", resL2, err)
+	if err != nil {
+		t.Fatalf("DirectCharger CreateChallenge set_guest_limit failed: %v", err)
+	}
+	sigDC := signP256(t, actPriv, auth.CanonicalChallengeBytes(chDC.ID, dev.ID, "charger.primary", "set_guest_limit", chDC.ParamsHash, chDC.ExpectedControlRev, chDC.PlugCycleID, "idem-dc-false-l3", chDC.Nonce))
+	resL3, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 15.0},
+		ExpectedControlRev: revFalse, IdempotencyKey: "idem-dc-false-l3", ChallengeID: chDC.ID, Signature: sigDC,
+	})
+	if err != nil || resL3.Status != "confirmed" {
+		t.Fatalf("expected signed L3 confirmed for DirectCharger set_guest_limit, res=%+v err=%v", resL3, err)
 	}
 
-	// 3. Explicit GuestAllow=true -> escalates back to L3 (403 without challenge)
+	// 3. Explicit GuestAllow=true -> requires L3 (403 without challenge)
 	tr := true
 	eng.OnDirectCharger(charger.Snapshot{Connected: true, ObservedAt: measNow, MeasuredAt: &measNow, Plugged: boolPtr(true), StatusCode: 102, PlugCycleID: "cyc_d1", GuestAllow: &tr})
 	revTrue := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
@@ -1514,6 +1568,59 @@ func TestHardenedSecurityFailClosedMatrix(t *testing.T) {
 		t.Fatal("expected undeclared provider action to fail closed as L4")
 	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 || ae.Code != "l4_forbidden" {
 		t.Fatalf("expected 403 l4_forbidden for undeclared action, got %+v", ae)
+	}
+
+	// 6b. Unsupported paramsSchema constraint forces L4, empty additionalProperties=false rejects params, enum type-safe
+	exec.SetProviderPolicy("vehicle.primary", func(actionID string) (provider.Capability, bool) {
+		switch actionID {
+		case "ac_on":
+			return provider.Capability{
+				ActionID: "ac_on", Label: "AC", Level: "L2", Confirm: "slide", RequiresPrecondition: true,
+				ParamsSchema: map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"tempC": map[string]any{"type": "number", "exclusiveMinimum": 15}},
+				},
+			}, true
+		case "refresh":
+			return provider.Capability{
+				ActionID: "refresh", Label: "Refresh", Level: "L1", Confirm: "none",
+				ParamsSchema: map[string]any{"type": "object", "additionalProperties": false},
+			}, true
+		case "ac_off":
+			return provider.Capability{
+				ActionID: "ac_off", Label: "AC Off", Level: "L2", Confirm: "slide",
+				ParamsSchema: map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"tempC": map[string]any{"enum": []any{"22"}}},
+				},
+			}, true
+		default:
+			return provider.Capability{}, false
+		}
+	})
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "vehicle.primary", ActionID: "ac_on", Params: map[string]any{"tempC": 22.0},
+		ExpectedControlRev: vehRev, IdempotencyKey: "idem-schema-unsupported-l4",
+	}); err == nil {
+		t.Fatal("expected capability with unsupported paramsSchema keyword to fail closed as L4")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 || ae.Code != "l4_forbidden" {
+		t.Fatalf("expected 403 l4_forbidden for unsupported paramsSchema, got %+v", ae)
+	}
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "vehicle.primary", ActionID: "refresh", Params: map[string]any{"extra": true},
+		ExpectedControlRev: vehRev, IdempotencyKey: "idem-schema-addl-no-props",
+	}); err == nil {
+		t.Fatal("expected additionalProperties=false without properties to reject extra params")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 400 {
+		t.Fatalf("expected 400 invalid params for additionalProperties=false without properties, got %+v", ae)
+	}
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "vehicle.primary", ActionID: "ac_off", Params: map[string]any{"tempC": 22},
+		ExpectedControlRev: vehRev, IdempotencyKey: "idem-schema-enum-type",
+	}); err == nil {
+		t.Fatal("expected enum type mismatch (22 vs \"22\") to reject param")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 400 {
+		t.Fatalf("expected 400 for enum type mismatch, got %+v", ae)
 	}
 	// Negative speed must be rejected as vehicle_moving (412)
 	eng.OnDirectVehicle(provider.VehicleSnapshot{
