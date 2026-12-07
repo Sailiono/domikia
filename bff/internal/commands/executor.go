@@ -437,7 +437,7 @@ func (e *Executor) resolveChargerAction(actionID string, params map[string]any) 
 		mode, _ := params["mode"].(string)
 		switch mode {
 		case "谷电定时(22:00)", "踩点充满(08:00)", "插枪立即充", "仅手动":
-			return ActionSpec{Level: "L1", RateBucket: "charger_cfg", RateLimit: 15, RateWindow: time.Minute},
+			return ActionSpec{Level: "L1", Precondition: true, RateBucket: "charger_cfg", RateLimit: 15, RateWindow: time.Minute},
 				haCall{"select", "select_option", map[string]any{"entity_id": ch.Mode, "option": mode}}, nil
 		default:
 			return ActionSpec{}, haCall{}, ErrInvalidParams
@@ -1004,11 +1004,11 @@ func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteReq
 	}
 	if req.ResourceID == "room.entertainment" && req.ActionID == "pc_power_off" {
 		if au, ok := e.upstream.(adminAwareUpstream); ok {
-			known, isAdmin := au.IsAdminKnown()
-			if !known || !isAdmin {
-				if ref, okRef := e.upstream.(adminRefresherUpstream); okRef {
-					known, isAdmin = ref.RefreshAdminStatus(ctx)
-				}
+			var known, isAdmin bool
+			if ref, okRef := e.upstream.(adminRefresherUpstream); okRef {
+				known, isAdmin = ref.RefreshAdminStatus(ctx)
+			} else {
+				known, isAdmin = au.IsAdminKnown()
 			}
 			if !known || !isAdmin {
 				reason := "ha_admin_required"

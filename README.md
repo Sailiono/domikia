@@ -70,7 +70,7 @@ cd bff
 go run ./cmd/domikia-bff --config ./config.example.yaml --demo
 ```
 
-Open `http://127.0.0.1:8091/` in your browser for the embedded Admin Console and paste the Admin Bearer Token printed/created at `bff/data/.domikia-demo/demo-admin.token` (or set via `DOMIKIA_ADMIN_TOKEN`). New pairing codes default to `legacy` action-key policy unless `Allow L3 biometric_v2 enrollment` (`allowBiometricV2: true`) is explicitly approved when minting the code. In `--demo` mode, `domikia-bff` automatically isolates state under `bff/data/.domikia-demo/` (`demo.db`, `demo-jwt.secret`, `demo-admin.token`, `models/`) so demo pairings and uploads never mix with live data.
+Open `http://127.0.0.1:8091/` in your browser for the embedded Admin Console and paste the Admin Bearer Token printed/created at `bff/data/.domikia-demo/demo-admin.token` (or set via `DOMIKIA_DEMO_ADMIN_TOKEN`). New pairing codes default to `legacy` action-key policy unless `Allow L3 biometric_v2 enrollment` (`allowBiometricV2: true`) is explicitly approved when minting the code. In `--demo` mode, `domikia-bff` automatically isolates state under `bff/data/.domikia-demo/` (`demo.db`, `demo-jwt.secret`, `demo-admin.token`, `models/`) so demo pairings and uploads never mix with live data.
 
 ## Live Home Assistant & Production Deployment
 

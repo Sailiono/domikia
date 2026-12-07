@@ -150,7 +150,7 @@ MANIFEST = {
     "capabilities": [
         {"actionId": "start", "label": "Start Charging", "level": "L2", "confirm": "slide", "requiresPrecondition": True},
         {"actionId": "stop", "label": "Stop Charging", "level": "L2", "confirm": "slide", "requiresPrecondition": True},
-        {"actionId": "set_mode", "label": "Set Charge Mode", "level": "L1", "confirm": "none", "requiresPrecondition": False},
+        {"actionId": "set_mode", "label": "Set Charge Mode", "level": "L1", "confirm": "none", "requiresPrecondition": True},
         {"actionId": "set_target_soc", "label": "Set Target SOC", "level": "L1", "confirm": "none", "requiresPrecondition": True},
         {"actionId": "guest_allow", "label": "Allow Guest", "level": "L3", "confirm": "page", "requiresPrecondition": True},
         {"actionId": "guest_deny", "label": "Deny Guest", "level": "L2", "confirm": "slide", "requiresPrecondition": True},

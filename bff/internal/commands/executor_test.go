@@ -2906,4 +2906,171 @@ func TestSetTargetSOCRequiresFreshAuthoritativeVehicleLimit(t *testing.T) {
 	if err != nil || resHAOK.Status != "confirmed" || len(haUp.calls) != 1 || !strings.HasPrefix(haUp.calls[0], "number.set_value:") {
 		t.Fatalf("expected HA set_target_soc=80 to succeed, err=%v res=%+v calls=%v", err, resHAOK, haUp.calls)
 	}
+
+	// Fractional HA ev_limit="80.6" must floor to 80 (never round up to 81)
+	haBase["sensor.ev_limit"] = ha.EntityState{EntityID: "sensor.ev_limit", State: "80.6", LastUpdated: nowISO}
+	haEng.OnEntitySnapshot(haBase)
+	modHAFrac := haEng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+	if eff, _ := modHAFrac.Data["effectiveMaxSocPct"].(int); eff != 80 {
+		t.Fatalf("expected floored effectiveMaxSocPct=80 for 80.6, got %v", modHAFrac.Data["effectiveMaxSocPct"])
+	}
+	if _, err := haExec.Execute(context.Background(), haDev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_target_soc", Params: map[string]any{"soc": 81.0},
+		ExpectedControlRev: modHAFrac.ControlRev, IdempotencyKey: "idem-ha-frac-above",
+	}); err == nil {
+		t.Fatal("expected 409 above_vehicle_limit for 81 > floor(80.6)")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != http.StatusConflict || ae.Code != "above_vehicle_limit" {
+		t.Fatalf("expected 409 above_vehicle_limit for 80.6 ceiling, got %+v", ae)
+	}
+}
+
+func TestSetModeRequiresFreshChargerTelemetry(t *testing.T) {
+	now := time.Now()
+	nowUnix := now.Unix()
+	nowISO := now.UTC().Format(time.RFC3339)
+
+	// 1. DirectCharger mode
+	dcCfg := config.Config{
+		DirectCharger: config.DirectChargerConfig{Enabled: true, BaseURL: "http://127.0.0.1:8092"},
+		Resources: config.ResourcesConfig{
+			Charger: config.ChargerMapping{
+				ID: "charger.primary", Mode: "select.chg_mode",
+				Status: "sensor.chg_status", Plugged: "binary_sensor.chg_plugged", Charging: "switch.chg_charging",
+			},
+		},
+	}
+	_ = dcCfg.NormalizeAndValidate()
+	dcStore, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dcStore.Close()
+	dcEng := projection.NewEngine(dcCfg, dcStore)
+	dcEng.OnUpstreamStatus(true)
+	dcExec := commands.NewExecutor(dcCfg, dcStore, dcEng, nil)
+	dcRec := &recordingDirectCharger{}
+	dcExec.SetDirectProviders(nil, dcRec)
+
+	dcCode, _, _ := dcStore.CreatePairingCodeWithOptions("DCModePhone", time.Minute, true, nowUnix)
+	_, dcSessPub, dcJkt := newKeypair(t)
+	_, dcActPub, _ := newKeypair(t)
+	dcDev, _ := dcStore.RedeemPairingCodeWithPolicy(dcCode, "ios", "DCModePhone", dcSessPub, dcActPub, dcJkt, "legacy", nowUnix)
+
+	dcEng.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
+		"switch.chg_charging":       {EntityID: "switch.chg_charging", State: "off", LastUpdated: nowISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102}, LastUpdated: nowISO},
+	})
+
+	staleTs := nowUnix - 300
+	dcBadCases := []struct {
+		name string
+		snap *charger.Snapshot
+	}{
+		{name: "no_direct_charger_snapshot", snap: nil},
+		{name: "disconnected_direct_charger", snap: &charger.Snapshot{Connected: false, ObservedAt: nowUnix, MeasuredAt: &nowUnix, Plugged: boolPtr(true), StatusCode: 102}},
+		{name: "stale_observed_direct_charger", snap: &charger.Snapshot{Connected: true, ObservedAt: staleTs, MeasuredAt: &nowUnix, Plugged: boolPtr(true), StatusCode: 102}},
+		{name: "stale_measured_direct_charger", snap: &charger.Snapshot{Connected: true, ObservedAt: nowUnix, MeasuredAt: &staleTs, Plugged: boolPtr(true), StatusCode: 102}},
+	}
+	for _, tc := range dcBadCases {
+		if tc.snap != nil {
+			dcEng.OnDirectCharger(*tc.snap)
+		}
+		mod := dcEng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+		_, err := dcExec.Execute(context.Background(), dcDev, commands.ExecuteRequest{
+			ResourceID: "charger.primary", ActionID: "set_mode", Params: map[string]any{"mode": "插枪立即充"},
+			ExpectedControlRev: mod.ControlRev, IdempotencyKey: "idem-dc-mode-" + tc.name,
+		})
+		ae, ok := err.(*commands.ActionError)
+		if !ok || ae.HTTPStatus != http.StatusPreconditionFailed || ae.Code != "upstream_stale" {
+			t.Fatalf("%s: expected 412 upstream_stale, got %v", tc.name, err)
+		}
+		if _, err := dcExec.ExecuteAutomated(context.Background(), dcDev.ID, "charger.primary", "set_mode", map[string]any{"mode": "插枪立即充"}, false); err == nil {
+			t.Fatalf("%s: expected ExecuteAutomated set_mode to fail closed", tc.name)
+		}
+		if len(dcRec.calls) != 0 {
+			t.Fatalf("%s: expected 0 charger calls, got %v", tc.name, dcRec.calls)
+		}
+	}
+
+	// Fresh DirectCharger snapshot: wrong rev rejected, valid rev succeeds
+	dcEng.OnDirectCharger(charger.Snapshot{
+		Connected: true, ObservedAt: nowUnix, MeasuredAt: &nowUnix, Plugged: boolPtr(true), StatusCode: 102, PlugCycleID: "cyc_m1",
+	})
+	modDCOK := dcEng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+	if _, err := dcExec.Execute(context.Background(), dcDev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_mode", Params: map[string]any{"mode": "插枪立即充"},
+		ExpectedControlRev: modDCOK.ControlRev - 1, IdempotencyKey: "idem-dc-mode-badrev",
+	}); err == nil {
+		t.Fatal("expected stale_control_rev on set_mode with wrong rev")
+	} else if ae := err.(*commands.ActionError); ae.Code != "stale_control_rev" {
+		t.Fatalf("expected stale_control_rev, got %+v", ae)
+	}
+	resDCOK, err := dcExec.Execute(context.Background(), dcDev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_mode", Params: map[string]any{"mode": "插枪立即充"},
+		ExpectedControlRev: modDCOK.ControlRev, IdempotencyKey: "idem-dc-mode-ok",
+	})
+	if err != nil || resDCOK.Status != "confirmed" || len(dcRec.calls) != 1 || dcRec.calls[0] != "set_mode" {
+		t.Fatalf("expected DirectCharger set_mode to succeed when fresh, err=%v res=%+v calls=%v", err, resDCOK, dcRec.calls)
+	}
+
+	// 2. HA mode
+	haCfg := config.Config{
+		Resources: config.ResourcesConfig{
+			Charger: config.ChargerMapping{
+				ID: "charger.primary", Mode: "select.chg_mode",
+				Status: "sensor.chg_status", Plugged: "binary_sensor.chg_plugged", Charging: "switch.chg_charging", GuestAllow: "switch.chg_guest_allow",
+			},
+		},
+	}
+	_ = haCfg.NormalizeAndValidate()
+	haStore, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer haStore.Close()
+	haEng := projection.NewEngine(haCfg, haStore)
+	haEng.OnUpstreamStatus(true)
+	haUp := &fakeUpstream{}
+	haExec := commands.NewExecutor(haCfg, haStore, haEng, haUp)
+
+	haCode, _, _ := haStore.CreatePairingCodeWithOptions("HAModePhone", time.Minute, true, nowUnix)
+	_, haSessPub, haJkt := newKeypair(t)
+	_, haActPub, _ := newKeypair(t)
+	haDev, _ := haStore.RedeemPairingCodeWithPolicy(haCode, "ios", "HAModePhone", haSessPub, haActPub, haJkt, "legacy", nowUnix)
+
+	staleISO := now.Add(-10 * time.Minute).UTC().Format(time.RFC3339)
+	haEng.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: staleISO},
+		"switch.chg_charging":       {EntityID: "switch.chg_charging", State: "off", LastUpdated: staleISO},
+		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off", LastUpdated: staleISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102}, LastUpdated: staleISO},
+	})
+	modHAStale := haEng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+	if _, err := haExec.Execute(context.Background(), haDev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_mode", Params: map[string]any{"mode": "插枪立即充"},
+		ExpectedControlRev: modHAStale.ControlRev, IdempotencyKey: "idem-ha-mode-stale",
+	}); err == nil {
+		t.Fatal("expected stale HA charger telemetry to fail closed on set_mode")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != http.StatusPreconditionFailed || ae.Code != "upstream_stale" {
+		t.Fatalf("expected 412 upstream_stale on stale HA set_mode, got %+v", ae)
+	}
+	if len(haUp.calls) != 0 {
+		t.Fatalf("expected 0 HA calls when telemetry stale, got %v", haUp.calls)
+	}
+
+	haEng.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
+		"switch.chg_charging":       {EntityID: "switch.chg_charging", State: "off", LastUpdated: nowISO},
+		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off", LastUpdated: nowISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102}, LastUpdated: nowISO},
+	})
+	modHAOK := haEng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+	resHAOK, err := haExec.Execute(context.Background(), haDev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_mode", Params: map[string]any{"mode": "谷电定时(22:00)"},
+		ExpectedControlRev: modHAOK.ControlRev, IdempotencyKey: "idem-ha-mode-ok",
+	})
+	if err != nil || resHAOK.Status != "confirmed" || len(haUp.calls) != 1 || !strings.HasPrefix(haUp.calls[0], "select.select_option:") {
+		t.Fatalf("expected fresh HA set_mode to succeed, err=%v res=%+v calls=%v", err, resHAOK, haUp.calls)
+	}
 }

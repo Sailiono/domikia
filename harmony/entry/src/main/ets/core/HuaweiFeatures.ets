@@ -41,6 +41,7 @@ export class HuaweiFeatures {
   private liveViewQueue: Promise<void> = Promise.resolve();
   private sequence: number = 1;
   private liveViewStopPending: boolean = false;
+  private liveViewReconciledForIsolation: boolean = false;
   private liveViewStopRetryTimerId: number = -1;
   private liveViewStopRetryAttempts: number = 0;
   private pendingStopSnap: SnapshotData | undefined = undefined;
@@ -501,6 +502,7 @@ export class HuaweiFeatures {
     if (stopped) {
       this.liveViewActive = false;
       this.liveViewStopPending = false;
+      this.liveViewReconciledForIsolation = true;
       this.liveViewStopRetryAttempts = 0;
       this.pendingStopSnap = undefined;
       this.clearStopRetryTimer();
@@ -530,6 +532,18 @@ export class HuaweiFeatures {
     }).catch(() => {});
   }
 
+  reconcileIsolationIfNeeded(shouldClear: boolean): void {
+    if (shouldClear) {
+      if (this.liveViewStopPending || this.liveViewActive || !this.liveViewReconciledForIsolation) {
+        this.stopAllLiveViews(new SnapshotData()).catch(() => {});
+      }
+      return;
+    }
+    if (this.liveViewStopPending) {
+      this.retryPendingLiveViewStop();
+    }
+  }
+
   async syncChargingLiveView(snap: SnapshotData): Promise<void> {
     if (this.liveViewBlockedByEntitlement) {
       return;
@@ -552,6 +566,7 @@ export class HuaweiFeatures {
             await liveViewManager.startLiveView(lv);
           }
           this.liveViewActive = true;
+          this.liveViewReconciledForIsolation = false;
           if (gen !== this.liveViewGen) {
             const stopped = await this.performStopLiveView(new SnapshotData());
             if (stopped) {
@@ -593,6 +608,7 @@ export class HuaweiFeatures {
   async stopAllLiveViews(snap: SnapshotData): Promise<void> {
     const gen = ++this.liveViewGen;
     this.liveViewStopPending = true;
+    this.liveViewReconciledForIsolation = false;
     this.pendingStopSnap = snap;
     this.liveViewStopRetryAttempts = 0;
     this.clearStopRetryTimer();
@@ -628,6 +644,7 @@ export class HuaweiFeatures {
           await liveViewManager.startLiveView(lv);
         }
         this.liveViewActive = true;
+        this.liveViewReconciledForIsolation = false;
         if (gen !== this.liveViewGen) {
           const stopped = await this.performStopLiveView(new SnapshotData());
           if (stopped) {

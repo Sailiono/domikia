@@ -70,7 +70,7 @@ cd bff
 go run ./cmd/domikia-bff --config ./config.example.yaml --demo
 ```
 
-启动后在浏览器打开 `http://127.0.0.1:8091/` 进入本地管理后台，并填入 `bff/data/.domikia-demo/demo-admin.token`（或 `DOMIKIA_ADMIN_TOKEN`）中的管理 Bearer Token；生成配对码默认签发 `legacy` 策略，仅当管理端显式勾选/传入 `allowBiometricV2: true` 时才允许直接注册 `biometric_v2`：
+启动后在浏览器打开 `http://127.0.0.1:8091/` 进入本地管理后台，并填入 `bff/data/.domikia-demo/demo-admin.token`（或 `DOMIKIA_DEMO_ADMIN_TOKEN`）中的管理 Bearer Token；生成配对码默认签发 `legacy` 策略，仅当管理端显式勾选/传入 `allowBiometricV2: true` 时才允许直接注册 `biometric_v2`：
 
 - **数据完全隔离**：在 `--demo` 模式下，`domikia-bff` 会自动把数据库、JWT 密钥、管理 Token 与上传的模型隔离在配置数据库同级目录下的 `.domikia-demo/`（默认 `bff/data/.domikia-demo/`，包含 `demo.db`、`demo-jwt.secret`、`demo-admin.token`、`models/`），不会混入生产库。
 

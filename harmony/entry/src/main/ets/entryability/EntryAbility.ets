@@ -55,6 +55,7 @@ export default class EntryAbility extends UIAbility {
     });
     hf.init(this.context);
     hf.syncSystemColorMode(this.context.config.colorMode);
+    hf.reconcileIsolationIfNeeded(DomikiaStore.getInstance().isDemoMode() || !DomikiaStore.getInstance().isPaired());
     this.handleWantRouting(want);
     this.logMaterialCapability();
     logBiometricCapabilities();
@@ -122,7 +123,7 @@ export default class EntryAbility extends UIAbility {
     this.syncWindowTheme();
     this.syncWindowMetrics();
     DomikiaStore.getInstance().retryPendingWidgetSanitize();
-    HuaweiFeatures.getInstance().retryPendingLiveViewStop();
+    HuaweiFeatures.getInstance().reconcileIsolationIfNeeded(DomikiaStore.getInstance().isDemoMode() || !DomikiaStore.getInstance().isPaired());
     DomikiaStore.getInstance().bootstrap().catch(() => {});
     HuaweiFeatures.getInstance().startMotionAwareness();
   }

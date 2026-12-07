@@ -781,7 +781,7 @@ func (e *Engine) effectiveVehicleLimitLocked() (any, bool, string, any, any) {
 				if meas == nil {
 					meas = parseTimestamp(e.raw[v.LimitSOC].LastChanged)
 				}
-				return int(math.Round(*rawLimit)), true, "ha", obs, derefInt64OrNil(meas)
+				return int(math.Floor(*rawLimit)), true, "ha", obs, derefInt64OrNil(meas)
 			}
 		}
 	}

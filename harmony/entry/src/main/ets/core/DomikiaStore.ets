@@ -122,6 +122,7 @@ export class DomikiaStore implements StreamListener {
   private widgetRetryTimerId: number = -1;
   private widgetRetryAttempts: number = 0;
   private widgetSanitizePending: boolean = false;
+  private widgetReconciledForIsolation: boolean = false;
 
   private wsConnected: boolean = false;
   private loading: boolean = false;
@@ -214,6 +215,11 @@ export class DomikiaStore implements StreamListener {
     AppStorage.setOrCreate('domikiaDemoMode', this.demoMode);
     AppStorage.setOrCreate('domikiaAllowInsecureLanHttp', this.allowInsecureLanHttp);
     this.bump();
+    if (this.demoMode || !this.isPaired()) {
+      this.widgetSanitizePending = true;
+      this.widgetReconciledForIsolation = false;
+      this.pushWidgetUpdate(true);
+    }
   }
 
   initForFormExtension(context: common.Context): void {
@@ -416,6 +422,7 @@ export class DomikiaStore implements StreamListener {
       this.demoSnapshot = buildDemoSnapshot();
       this.statusBanner = '已开启演示模式（已拦截真实控制）';
       this.widgetSanitizePending = true;
+      this.widgetReconciledForIsolation = false;
       this.widgetRetryAttempts = 0;
       this.pushWidgetUpdate(true);
       HuaweiFeatures.getInstance().stopAllLiveViews(new SnapshotData()).catch(() => {});
@@ -653,7 +660,7 @@ export class DomikiaStore implements StreamListener {
   }
 
   retryPendingWidgetSanitize(): void {
-    if (!this.widgetSanitizePending || (!this.demoMode && this.isPaired())) {
+    if ((!this.demoMode && this.isPaired()) || (!this.widgetSanitizePending && this.widgetReconciledForIsolation)) {
       return;
     }
     this.widgetRetryAttempts = 0;
@@ -734,9 +741,11 @@ export class DomikiaStore implements StreamListener {
       if (ids.length === 0) {
         if (!anyFailed && (this.demoMode || !this.isPaired())) {
           this.widgetSanitizePending = false;
+          this.widgetReconciledForIsolation = true;
           this.widgetRetryAttempts = 0;
         } else if (anyFailed && (this.demoMode || !this.isPaired())) {
           this.widgetSanitizePending = true;
+          this.widgetReconciledForIsolation = false;
           this.scheduleWidgetSanitizeRetry(gen);
         }
         return;
@@ -758,9 +767,11 @@ export class DomikiaStore implements StreamListener {
         this.widgetRetryAttempts = 0;
         if (this.demoMode || !this.isPaired()) {
           this.widgetSanitizePending = false;
+          this.widgetReconciledForIsolation = true;
         }
       } else if (this.demoMode || !this.isPaired()) {
         this.widgetSanitizePending = true;
+        this.widgetReconciledForIsolation = false;
         this.scheduleWidgetSanitizeRetry(gen);
       }
     }).catch(() => {});
@@ -984,6 +995,7 @@ export class DomikiaStore implements StreamListener {
       }
     }
     this.widgetSanitizePending = true;
+    this.widgetReconciledForIsolation = false;
     this.widgetRetryAttempts = 0;
     this.pushWidgetUpdate(true);
     HuaweiFeatures.getInstance().stopAllLiveViews(new SnapshotData()).catch(() => {});
