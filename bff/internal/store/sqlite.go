@@ -642,11 +642,11 @@ func (s *Store) IssueRefreshToken(deviceID, familyID string, ttl time.Duration, 
 	return raw, familyID, exp, nil
 }
 
-// RotateRefreshToken enforces single-use token rotation, verifies DPoP key ownership BEFORE rotating, and returns deviceID on reuse.
-func (s *Store) RotateRefreshToken(rawToken string, ttl time.Duration, now int64, verifyDPoP func(dev Device) error) (Device, string, error) {
+// RotateRefreshToken enforces single-use token rotation, verifies DPoP key ownership BEFORE rotating, and returns device, next token, and family ID.
+func (s *Store) RotateRefreshToken(rawToken string, ttl time.Duration, now int64, verifyDPoP func(dev Device) error) (Device, string, string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return Device{}, "", err
+		return Device{}, "", "", err
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -658,10 +658,10 @@ func (s *Store) RotateRefreshToken(rawToken string, ttl time.Duration, now int64
 		h,
 	).Scan(&famID, &devID, &exp, &consumed, &revoked)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Device{}, "", ErrTokenInvalid
+		return Device{}, "", "", ErrTokenInvalid
 	}
 	if err != nil {
-		return Device{}, "", err
+		return Device{}, "", "", err
 	}
 	var dev Device
 	var bioApproved int
@@ -669,39 +669,42 @@ func (s *Store) RotateRefreshToken(rawToken string, ttl time.Duration, now int64
 		`SELECT id, name, platform, session_pub, action_pub, action_key_version, action_key_policy, bio_approved, session_jkt, created_at, last_seen_at, revoked_at FROM devices WHERE id = ?`,
 		devID,
 	).Scan(&dev.ID, &dev.Name, &dev.Platform, &dev.SessionPubB64, &dev.ActionPubB64, &dev.ActionKeyVersion, &dev.ActionKeyPolicy, &bioApproved, &dev.SessionJKT, &dev.CreatedAt, &dev.LastSeenAt, &dev.RevokedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Device{}, "", "", ErrTokenInvalid
+	}
 	if err != nil {
-		return Device{}, "", ErrTokenInvalid
+		return Device{}, "", "", err
 	}
 	dev.BiometricApproved = bioApproved == 1
 	if dev.RevokedAt > 0 {
-		return dev, "", ErrDeviceRevoked
+		return dev, "", famID, ErrDeviceRevoked
 	}
 	if verifyDPoP != nil {
 		if dpopErr := verifyDPoP(dev); dpopErr != nil {
-			return Device{}, "", ErrTokenInvalid
+			return Device{}, "", "", ErrTokenInvalid
 		}
 	}
 	if consumed > 0 {
 		if _, rErr := tx.Exec(`UPDATE refresh_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at = 0`, now, famID); rErr != nil {
-			return dev, "", rErr
+			return dev, "", famID, rErr
 		}
 		if cErr := tx.Commit(); cErr != nil {
-			return dev, "", cErr
+			return dev, "", famID, cErr
 		}
-		return dev, "", ErrTokenReuse
+		return dev, "", famID, ErrTokenReuse
 	}
 	if revoked > 0 || exp < now {
-		return dev, "", ErrTokenInvalid
+		return dev, "", famID, ErrTokenInvalid
 	}
 
 	res, err := tx.Exec(`UPDATE refresh_tokens SET consumed_at = ? WHERE token_hash = ? AND consumed_at = 0 AND revoked_at = 0`, now, h)
 	if err != nil {
-		return dev, "", err
+		return dev, "", famID, err
 	}
 	if rows, _ := res.RowsAffected(); rows != 1 {
 		_, _ = tx.Exec(`UPDATE refresh_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at = 0`, now, famID)
 		_ = tx.Commit()
-		return dev, "", ErrTokenReuse
+		return dev, "", famID, ErrTokenReuse
 	}
 
 	nextRaw := "rt_" + randomHex(24)
@@ -713,15 +716,43 @@ func (s *Store) RotateRefreshToken(rawToken string, ttl time.Duration, now int64
 		sha256Hex(nextRaw), famID, dev.ID, now+int64(ttl.Seconds()),
 	)
 	if err != nil {
-		return dev, "", err
+		return dev, "", famID, err
 	}
 	if _, err := tx.Exec(`UPDATE devices SET last_seen_at = ? WHERE id = ?`, now, dev.ID); err != nil {
-		return dev, "", err
+		return dev, "", famID, err
 	}
 	if err := tx.Commit(); err != nil {
-		return dev, "", err
+		return dev, "", famID, err
 	}
-	return dev, nextRaw, nil
+	return dev, nextRaw, famID, nil
+}
+
+// IsSessionFamilyActive verifies that the device is active and its refresh-token family has not been revoked or expired.
+func (s *Store) IsSessionFamilyActive(deviceID, familyID string, now int64) (bool, error) {
+	if deviceID == "" || familyID == "" {
+		return false, nil
+	}
+	var devRevoked int64
+	err := s.db.QueryRow(`SELECT revoked_at FROM devices WHERE id = ?`, deviceID).Scan(&devRevoked)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && devRevoked > 0) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var revokedCount, activeCount int
+	err = s.db.QueryRow(
+		`SELECT
+			COALESCE(SUM(CASE WHEN revoked_at > 0 THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN revoked_at = 0 AND consumed_at = 0 AND expires_at >= ? THEN 1 ELSE 0 END), 0)
+		FROM refresh_tokens
+		WHERE device_id = ? AND family_id = ?`,
+		now, deviceID, familyID,
+	).Scan(&revokedCount, &activeCount)
+	if err != nil {
+		return false, err
+	}
+	return revokedCount == 0 && activeCount > 0, nil
 }
 
 // CreateChallenge persists a single-use L3 signing challenge bound to payload & precondition.

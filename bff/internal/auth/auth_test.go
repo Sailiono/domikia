@@ -3,6 +3,7 @@ package auth_test
 import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -78,16 +79,29 @@ func TestJWTDPoPReplyAndChallengeSignature(t *testing.T) {
 	jkt := auth.JWKThumbprint(pub)
 	now := int64(1764900000)
 
-	jwtTok, exp, err := auth.IssueJWT(secret, "dev_1", jkt, now)
+	if _, _, err := auth.IssueJWT(secret, "dev_1", jkt, "", now); err == nil {
+		t.Fatal("empty sessionID must fail IssueJWT")
+	}
+	jwtTok, exp, err := auth.IssueJWT(secret, "dev_1", jkt, "fam_test1", now)
 	if err != nil || exp != now+auth.AccessTokenTTLSeconds {
 		t.Fatalf("issue jwt failed: %v", err)
 	}
 	claims, err := auth.VerifyJWT(secret, jwtTok, now+60)
-	if err != nil || claims.Sub != "dev_1" || claims.JKT != jkt {
+	if err != nil || claims.Sub != "dev_1" || claims.Sid != "fam_test1" || claims.JKT != jkt {
 		t.Fatalf("verify jwt failed: %v", err)
 	}
 	if _, err := auth.VerifyJWT(secret, jwtTok, exp+1); err == nil {
 		t.Fatal("expired jwt must fail")
+	}
+	// Signed JWT omitting sid must be rejected
+	noSidHdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	noSidPld := base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"domikia-bff","aud":"domikia-app","sub":"dev_1","jkt":"` + jkt + `","iat":1764900000,"exp":1764900300}`))
+	noSidIn := noSidHdr + "." + noSidPld
+	mac := hmac.New(sha256.New, secret)
+	_, _ = mac.Write([]byte(noSidIn))
+	noSidTok := noSidIn + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	if _, err := auth.VerifyJWT(secret, noSidTok, now+60); err == nil {
+		t.Fatal("signed jwt omitting sid must fail")
 	}
 
 	guard := auth.NewJTIReplayGuard()

@@ -90,6 +90,7 @@ type Engine struct {
 	directVehicle       *provider.VehicleSnapshot
 	directCharger       *charger.Snapshot
 	raw                 map[string]ha.EntityState
+	rawObservedAt       map[string]int64
 	modules             map[string]ModuleSnapshot
 	history             map[string][]PatchRecord
 	subs                map[string]*Subscriber
@@ -130,18 +131,19 @@ func NewEngine(cfg config.Config, st *store.Store) *Engine {
 		}
 	}
 	e := &Engine{
-		cfg:        cfg,
-		epoch:      "ep_" + hex.EncodeToString(buf),
-		allowSet:   allow,
-		energyIDs:  eIDs,
-		chargerIDs: cIDs,
-		store:      st,
-		nowFn:      func() int64 { return time.Now().Unix() },
-		raw:        make(map[string]ha.EntityState),
-		modules:    make(map[string]ModuleSnapshot),
-		history:    make(map[string][]PatchRecord),
-		subs:       make(map[string]*Subscriber),
-		pending:    make(map[string]PatchRecord),
+		cfg:           cfg,
+		epoch:         "ep_" + hex.EncodeToString(buf),
+		allowSet:      allow,
+		energyIDs:     eIDs,
+		chargerIDs:    cIDs,
+		store:         st,
+		nowFn:         func() int64 { return time.Now().Unix() },
+		raw:           make(map[string]ha.EntityState),
+		rawObservedAt: make(map[string]int64),
+		modules:       make(map[string]ModuleSnapshot),
+		history:       make(map[string][]PatchRecord),
+		subs:          make(map[string]*Subscriber),
+		pending:       make(map[string]PatchRecord),
 	}
 	e.reprojectAllLocked(e.nowFn(), false, true)
 	return e
@@ -225,6 +227,7 @@ func (e *Engine) OnEntitySnapshot(states map[string]ha.EntityState) {
 	defer e.mu.Unlock()
 	now := e.nowFn()
 	nextRaw := make(map[string]ha.EntityState, len(states))
+	nextObs := make(map[string]int64, len(states))
 	hasCharger := false
 	hasTracker := false
 	trackerID := e.cfg.Resources.Vehicle.Tracker
@@ -233,6 +236,7 @@ func (e *Engine) OnEntitySnapshot(states map[string]ha.EntityState) {
 			continue
 		}
 		nextRaw[eid] = st
+		nextObs[eid] = now
 		if _, isC := e.chargerIDs[eid]; isC {
 			hasCharger = true
 		}
@@ -251,6 +255,7 @@ func (e *Engine) OnEntitySnapshot(states map[string]ha.EntityState) {
 		e.haTrackerObservedAt = 0
 	}
 	e.raw = nextRaw
+	e.rawObservedAt = nextObs
 	e.reprojectAllLocked(now, true, true)
 }
 
@@ -281,7 +286,17 @@ func (e *Engine) OnEntityDelta(changed map[string]ha.EntityState, removedAttrs m
 		if merged.State == "" && prev.State != "" {
 			merged.State = prev.State
 		}
+		if merged.LastChanged == "" {
+			merged.LastChanged = prev.LastChanged
+		}
+		if merged.LastUpdated == "" {
+			merged.LastUpdated = prev.LastUpdated
+		}
+		if merged.LastReported == "" {
+			merged.LastReported = prev.LastReported
+		}
 		e.raw[eid] = merged
+		e.rawObservedAt[eid] = now
 		touched = true
 		if _, isE := e.energyIDs[eid]; isE {
 			touchedEnergy = true
@@ -323,6 +338,7 @@ func (e *Engine) OnEntityDelta(changed map[string]ha.EntityState, removedAttrs m
 			continue
 		}
 		delete(e.raw, eid)
+		delete(e.rawObservedAt, eid)
 		touched = true
 		if _, isE := e.energyIDs[eid]; isE {
 			touchedEnergy = true
@@ -522,8 +538,8 @@ func (e *Engine) reprojectAllLocked(now int64, recomputeEnergy, forceAll bool) {
 		if room.ID == "entertainment" {
 			continue
 		}
-		rm := e.projectGenericRoomLocked(room)
-		e.applyModuleUpdateLocked("room."+room.ID, now, rm.data, nil, !e.upstreamConnected, []string{"cards"})
+		rm, rmObs := e.projectGenericRoomLocked(room, now)
+		e.applyModuleUpdateLocked("room."+room.ID, rmObs, rm.data, rm.measuredAt, !e.upstreamConnected, []string{"cards"})
 	}
 }
 
@@ -1005,27 +1021,75 @@ func (e *Engine) projectEntertainmentLocked() projectedModule {
 	}
 }
 
-func (e *Engine) projectGenericRoomLocked(room config.RoomConfig) projectedModule {
+func (e *Engine) entityFreshnessLocked(eid string, now int64) (*int64, int64) {
+	st, ok := e.raw[eid]
+	if !ok {
+		return nil, 0
+	}
+	obs := e.rawObservedAt[eid]
+	var latest int64
+	hasTS := false
+	for _, rawTS := range []string{st.LastReported, st.LastUpdated, st.LastChanged} {
+		if strings.TrimSpace(rawTS) == "" {
+			continue
+		}
+		ts := parseTimestamp(rawTS)
+		if ts == nil || *ts-now > 15 {
+			return nil, obs
+		}
+		if !hasTS || *ts > latest {
+			latest = *ts
+			hasTS = true
+		}
+	}
+	if !hasTS {
+		return nil, obs
+	}
+	if obs > 0 && obs < latest {
+		latest = obs
+	}
+	return &latest, obs
+}
+
+func (e *Engine) projectGenericRoomLocked(room config.RoomConfig, now int64) (projectedModule, int64) {
 	cards := make(map[string]any, len(room.Cards))
+	var roomObs int64
+	var roomMeas *int64
 	for _, card := range room.Cards {
 		st, ok := e.raw[card.Entity]
 		if !ok {
 			cards[card.ID] = map[string]any{"state": "unknown"}
 			continue
 		}
-		cards[card.ID] = map[string]any{
+		measPtr, obsAt := e.entityFreshnessLocked(card.Entity, now)
+		if obsAt > roomObs {
+			roomObs = obsAt
+		}
+		if measPtr != nil && (roomMeas == nil || *measPtr > *roomMeas) {
+			m := *measPtr
+			roomMeas = &m
+		}
+		cEntry := map[string]any{
 			"state":       st.State,
 			"temperature": st.Attributes["temperature"],
 			"hvacMode":    st.Attributes["hvac_mode"],
 			"brightness":  brightnessPct(st.Attributes["brightness"]),
 		}
+		if measPtr != nil {
+			cEntry["measuredAt"] = *measPtr
+		}
+		if obsAt > 0 {
+			cEntry["observedAt"] = obsAt
+		}
+		cards[card.ID] = cEntry
 	}
 	return projectedModule{
 		data: map[string]any{
 			"name":  room.Name,
 			"cards": cards,
 		},
-	}
+		measuredAt: roomMeas,
+	}, roomObs
 }
 
 func (e *Engine) applyModuleUpdateLocked(modID string, now int64, nextData map[string]any, measuredAt *int64, stale bool, controlKeys []string) {

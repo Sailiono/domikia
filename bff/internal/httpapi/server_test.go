@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -16,6 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
+	"github.com/Sailiono/domikia/bff/internal/auth"
 	"github.com/Sailiono/domikia/bff/internal/commands"
 	"github.com/Sailiono/domikia/bff/internal/config"
 	"github.com/Sailiono/domikia/bff/internal/httpapi"
@@ -400,5 +404,158 @@ func TestSecurityPoliciesKeySeparationCIDRProxyAndAdminToken(t *testing.T) {
 	srv.AppHandler().ServeHTTP(spoofRec, spoofReq)
 	if spoofRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 when non-loopback request uses spoofed Host DPoP htu, got %d", spoofRec.Code)
+	}
+}
+
+func TestRevokedRefreshFamilyBlocksReconnectAndStreamExpiresOnJWTExp(t *testing.T) {
+	t.Setenv("DOMIKIA_ADMIN_TOKEN", "stream-family-test-admin-secret-0123")
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	ts := httptest.NewServer(http.NotFoundHandler())
+	defer ts.Close()
+
+	cfg := config.Config{
+		Server: config.ServerConfig{
+			AppListen:      "127.0.0.1:8090",
+			AdminListen:    "127.0.0.1:8091",
+			PublicBaseURLs: []string{ts.URL},
+			SQLitePath:     ":memory:",
+			ModelsDir:      t.TempDir(),
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	exec := commands.NewExecutor(cfg, st, eng, nil)
+	srv := httpapi.NewServer(cfg, st, eng, exec, secret)
+	ts.Config.Handler = srv.AppHandler()
+
+	// 1. Pair device 1
+	code1, _, err := st.CreatePairingCodeWithOptions("Phone1", time.Minute, false, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv1, jwk1, sessPub1 := makeP256KeyAndJWK(t)
+	_, _, actPub1 := makeP256KeyAndJWK(t)
+	pairBody1, _ := json.Marshal(map[string]string{
+		"code": code1, "name": "Phone1", "platform": "ios", "sessionPub": sessPub1, "actionPub": actPub1,
+	})
+	pairReq1 := httptest.NewRequest(http.MethodPost, ts.URL+"/v1/pair", bytes.NewReader(pairBody1))
+	pairReq1.Header.Set("DPoP", makeDPoPProof(t, priv1, jwk1, http.MethodPost, ts.URL+"/v1/pair", ""))
+	pairRec1 := httptest.NewRecorder()
+	srv.AppHandler().ServeHTTP(pairRec1, pairReq1)
+	if pairRec1.Code != http.StatusOK {
+		t.Fatalf("pair1 failed: %d %s", pairRec1.Code, pairRec1.Body.String())
+	}
+	var pair1 struct {
+		AccessToken  string `json:"accessToken"`
+		RefreshToken string `json:"refreshToken"`
+	}
+	_ = json.Unmarshal(pairRec1.Body.Bytes(), &pair1)
+
+	// 2. Rotate rt1 -> rt2 / accessTok2
+	refBody1, _ := json.Marshal(map[string]string{"refreshToken": pair1.RefreshToken})
+	refReq1 := httptest.NewRequest(http.MethodPost, ts.URL+"/v1/session/refresh", bytes.NewReader(refBody1))
+	refReq1.Header.Set("DPoP", makeDPoPProof(t, priv1, jwk1, http.MethodPost, ts.URL+"/v1/session/refresh", ""))
+	refRec1 := httptest.NewRecorder()
+	srv.AppHandler().ServeHTTP(refRec1, refReq1)
+	if refRec1.Code != http.StatusOK {
+		t.Fatalf("refresh1 failed: %d %s", refRec1.Code, refRec1.Body.String())
+	}
+	var ref1 struct {
+		AccessToken  string `json:"accessToken"`
+		RefreshToken string `json:"refreshToken"`
+	}
+	_ = json.Unmarshal(refRec1.Body.Bytes(), &ref1)
+
+	// 3. Replay stale rt1 -> family revoked (401 token_reuse_revoked)
+	replayReq := httptest.NewRequest(http.MethodPost, ts.URL+"/v1/session/refresh", bytes.NewReader(refBody1))
+	replayReq.Header.Set("DPoP", makeDPoPProof(t, priv1, jwk1, http.MethodPost, ts.URL+"/v1/session/refresh", ""))
+	replayRec := httptest.NewRecorder()
+	srv.AppHandler().ServeHTTP(replayRec, replayReq)
+	if replayRec.Code != http.StatusUnauthorized || !strings.Contains(replayRec.Body.String(), "token_reuse_revoked") {
+		t.Fatalf("expected 401 token_reuse_revoked, got %d %s", replayRec.Code, replayRec.Body.String())
+	}
+
+	// 4. Unexpired accessTok2 from revoked family must be rejected on REST and WS reconnect
+	snapReq := httptest.NewRequest(http.MethodGet, ts.URL+"/v1/snapshot", nil)
+	snapReq.Header.Set("Authorization", "DPoP "+ref1.AccessToken)
+	snapReq.Header.Set("DPoP", makeDPoPProof(t, priv1, jwk1, http.MethodGet, ts.URL+"/v1/snapshot", ref1.AccessToken))
+	snapRec := httptest.NewRecorder()
+	srv.AppHandler().ServeHTTP(snapRec, snapReq)
+	if snapRec.Code != http.StatusUnauthorized || !strings.Contains(snapRec.Body.String(), "session_revoked") {
+		t.Fatalf("expected 401 session_revoked for revoked family access token, got %d %s", snapRec.Code, snapRec.Body.String())
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/stream"
+	hdr := http.Header{}
+	hdr.Set("Authorization", "DPoP "+ref1.AccessToken)
+	hdr.Set("DPoP", makeDPoPProof(t, priv1, jwk1, http.MethodGet, ts.URL+"/v1/stream", ref1.AccessToken))
+	_, wsResp, wsErr := websocket.Dial(context.Background(), wsURL, &websocket.DialOptions{HTTPHeader: hdr})
+	if wsErr == nil || wsResp == nil || wsResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected WS reconnect rejection with 401 for revoked family, err=%v resp=%v", wsErr, wsResp)
+	}
+
+	// 5. Pair device 2 cleanly and verify an active WS stream closes when its JWT expires
+	code2, _, err := st.CreatePairingCodeWithOptions("Phone2", time.Minute, false, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv2, jwk2, sessPub2 := makeP256KeyAndJWK(t)
+	_, _, actPub2 := makeP256KeyAndJWK(t)
+	pairBody2, _ := json.Marshal(map[string]string{
+		"code": code2, "name": "Phone2", "platform": "ios", "sessionPub": sessPub2, "actionPub": actPub2,
+	})
+	pairReq2 := httptest.NewRequest(http.MethodPost, ts.URL+"/v1/pair", bytes.NewReader(pairBody2))
+	pairReq2.Header.Set("DPoP", makeDPoPProof(t, priv2, jwk2, http.MethodPost, ts.URL+"/v1/pair", ""))
+	pairRec2 := httptest.NewRecorder()
+	srv.AppHandler().ServeHTTP(pairRec2, pairReq2)
+	if pairRec2.Code != http.StatusOK {
+		t.Fatalf("pair2 failed: %d %s", pairRec2.Code, pairRec2.Body.String())
+	}
+	var pair2 struct {
+		Device      store.Device `json:"device"`
+		AccessToken string       `json:"accessToken"`
+	}
+	_ = json.Unmarshal(pairRec2.Body.Bytes(), &pair2)
+
+	jwtParts := strings.Split(pair2.AccessToken, ".")
+	if len(jwtParts) != 3 {
+		t.Fatalf("malformed access token")
+	}
+	pldBytes, err := base64.RawURLEncoding.DecodeString(jwtParts[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claims auth.AccessClaims
+	if err := json.Unmarshal(pldBytes, &claims); err != nil {
+		t.Fatal(err)
+	}
+	shortJWT, _, err := auth.IssueJWT(secret, pair2.Device.ID, pair2.Device.SessionJKT, claims.Sid, time.Now().Unix()-auth.AccessTokenTTLSeconds+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hdr2 := http.Header{}
+	hdr2.Set("Authorization", "DPoP "+shortJWT)
+	hdr2.Set("DPoP", makeDPoPProof(t, priv2, jwk2, http.MethodGet, ts.URL+"/v1/stream", shortJWT))
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: hdr2})
+	if err != nil {
+		t.Fatalf("short-lived WS dial failed: %v", err)
+	}
+	defer conn.CloseNow()
+	if _, _, err := conn.Read(ctx); err != nil {
+		t.Fatalf("expected initial hello frame, got %v", err)
+	}
+	_, _, err = conn.Read(ctx)
+	if status := websocket.CloseStatus(err); status != websocket.StatusPolicyViolation {
+		t.Fatalf("expected WS server close with StatusPolicyViolation on JWT expiry, got status=%v err=%v", status, err)
 	}
 }

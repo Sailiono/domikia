@@ -249,14 +249,14 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "pairing_failed", "配对码无效或已过期")
 		return
 	}
-	accessTok, exp, err := auth.IssueJWT(s.jwtSecret, dev.ID, dev.SessionJKT, now)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "token_issue_failed", "签发令牌失败")
-		return
-	}
-	refreshTok, _, refreshExp, err := s.store.IssueRefreshToken(dev.ID, "", auth.RefreshTokenTTLSeconds*time.Second, now)
+	refreshTok, famID, refreshExp, err := s.store.IssueRefreshToken(dev.ID, "", auth.RefreshTokenTTLSeconds*time.Second, now)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "refresh_issue_failed", "签发刷新令牌失败")
+		return
+	}
+	accessTok, exp, err := auth.IssueJWT(s.jwtSecret, dev.ID, dev.SessionJKT, famID, now)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "token_issue_failed", "签发令牌失败")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -290,27 +290,33 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	now := s.nowFn()
 	cands := s.candidateURIs(r)
-	dev, nextRT, err := s.store.RotateRefreshToken(body.RefreshToken, auth.RefreshTokenTTLSeconds*time.Second, now, func(dev store.Device) error {
+	dev, nextRT, famID, err := s.store.RotateRefreshToken(body.RefreshToken, auth.RefreshTokenTTLSeconds*time.Second, now, func(dev store.Device) error {
 		_, err := auth.VerifyDPoP(proof, r.Method, cands, dev.SessionJKT, "", now, s.jtiGuard)
 		return err
 	})
 	if err != nil {
-		code := "refresh_failed"
 		if errors.Is(err, store.ErrTokenReuse) {
-			code = "token_reuse_revoked"
 			if dev.ID != "" {
 				s.engine.EvictDevice(dev.ID)
 			}
-		} else if errors.Is(err, store.ErrDeviceRevoked) {
-			code = "device_revoked"
-			if dev.ID != "" {
-				s.engine.EvictDevice(dev.ID)
-			}
+			writeErr(w, http.StatusUnauthorized, "token_reuse_revoked", "刷新会话失败，请重新配对")
+			return
 		}
-		writeErr(w, http.StatusUnauthorized, code, "刷新会话失败，请重新配对")
+		if errors.Is(err, store.ErrDeviceRevoked) {
+			if dev.ID != "" {
+				s.engine.EvictDevice(dev.ID)
+			}
+			writeErr(w, http.StatusUnauthorized, "device_revoked", "刷新会话失败，请重新配对")
+			return
+		}
+		if errors.Is(err, store.ErrTokenInvalid) {
+			writeErr(w, http.StatusUnauthorized, "refresh_failed", "刷新会话失败，请重新配对")
+			return
+		}
+		writeErr(w, http.StatusServiceUnavailable, "store_unavailable", "会话存储暂时不可用，请稍后重试")
 		return
 	}
-	accessTok, exp, err := auth.IssueJWT(s.jwtSecret, dev.ID, dev.SessionJKT, now)
+	accessTok, exp, err := auth.IssueJWT(s.jwtSecret, dev.ID, dev.SessionJKT, famID, now)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "token_issue_failed", "签发令牌失败")
 		return
@@ -320,6 +326,18 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		"expiresAt":    exp,
 		"refreshToken": nextRT,
 	})
+}
+
+type authSessionCtxKey struct{}
+
+type authSession struct {
+	FamilyID  string
+	ExpiresAt int64
+}
+
+func authSessionFromContext(ctx context.Context) (authSession, bool) {
+	sess, ok := ctx.Value(authSessionCtxKey{}).(authSession)
+	return sess, ok
 }
 
 type authedHandler func(w http.ResponseWriter, r *http.Request, dev store.Device)
@@ -353,7 +371,20 @@ func (s *Server) withAuth(next authedHandler) http.HandlerFunc {
 			writeErr(w, http.StatusUnauthorized, "device_revoked", "设备未授权或已被撤销")
 			return
 		}
-		next(w, r, dev)
+		active, err := s.store.IsSessionFamilyActive(dev.ID, claims.Sid, now)
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, "store_unavailable", "会话状态校验暂时不可用")
+			return
+		}
+		if !active {
+			writeErr(w, http.StatusUnauthorized, "session_revoked", "会话已失效或已被撤销，请重新配对")
+			return
+		}
+		ctx := context.WithValue(r.Context(), authSessionCtxKey{}, authSession{
+			FamilyID:  claims.Sid,
+			ExpiresAt: claims.Exp,
+		})
+		next(w, r.WithContext(ctx), dev)
 	}
 }
 
@@ -406,6 +437,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, dev store.
 		writeErr(w, http.StatusForbidden, "forbidden_origin", "拒绝非允许来源的连接")
 		return
 	}
+	sess, ok := authSessionFromContext(r.Context())
+	if !ok || sess.FamilyID == "" || sess.ExpiresAt <= s.nowFn() {
+		writeErr(w, http.StatusUnauthorized, "invalid_token", "访问令牌无效或已过期")
+		return
+	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 	if err != nil {
 		return
@@ -425,15 +461,31 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, dev store.
 	sub, catchup := s.engine.Subscribe(subID, dev.ID, mods, cursors)
 	defer s.engine.Unsubscribe(subID)
 
-	// Re-check device active status right after registering subscription to prevent revocation race.
+	// Re-check device and session family status right after registering subscription to prevent revocation race.
+	now := s.nowFn()
 	if _, err := s.store.GetActiveDevice(dev.ID); err != nil {
 		_ = conn.Close(websocket.StatusPolicyViolation, "device revoked")
 		return
 	}
+	if active, err := s.store.IsSessionFamilyActive(dev.ID, sess.FamilyID, now); err != nil || !active {
+		_ = conn.Close(websocket.StatusPolicyViolation, "session revoked")
+		return
+	}
+	remaining := sess.ExpiresAt - now
+	if remaining <= 0 {
+		_ = conn.Close(websocket.StatusPolicyViolation, "token expired")
+		return
+	}
+	expTimer := time.NewTimer(time.Duration(remaining) * time.Second)
+	defer expTimer.Stop()
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	for _, frame := range catchup {
+		if s.nowFn() >= sess.ExpiresAt {
+			_ = conn.Close(websocket.StatusPolicyViolation, "token expired")
+			return
+		}
 		wCtx, wCancel := context.WithTimeout(ctx, 5*time.Second)
 		err := wsjson.Write(wCtx, conn, frame)
 		wCancel()
@@ -459,9 +511,16 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, dev store.
 		select {
 		case <-ctx.Done():
 			return
+		case <-expTimer.C:
+			_ = conn.Close(websocket.StatusPolicyViolation, "token expired")
+			return
 		case frame, ok := <-sub.Ch:
 			if !ok {
 				_ = conn.CloseNow()
+				return
+			}
+			if s.nowFn() >= sess.ExpiresAt {
+				_ = conn.Close(websocket.StatusPolicyViolation, "token expired")
 				return
 			}
 			wCtx, wCancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1061,7 +1120,9 @@ func (s *Server) buildCatalog() map[string]any {
 				stricter := commands.EscalateLevel(baseCap.Level, provCap.Level)
 				if stricter != baseCap.Level {
 					baseCap.Level = stricter
-					if stricter == "L3" && baseCap.Confirm == "none" {
+					if stricter == "L3" {
+						baseCap.Confirm = "page"
+					} else if stricter == "L2" && baseCap.Confirm == "none" {
 						baseCap.Confirm = "slide"
 					}
 				}

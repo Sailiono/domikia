@@ -288,6 +288,7 @@ type compressedState struct {
 	A  map[string]any `json:"a"`
 	LC float64        `json:"lc"`
 	LU float64        `json:"lu"`
+	LR float64        `json:"lr"`
 }
 
 func (cs compressedState) toEntityState(eid string, base EntityState) EntityState {
@@ -306,6 +307,9 @@ func (cs compressedState) toEntityState(eid string, base EntityState) EntityStat
 		out.LastUpdated = time.Unix(int64(cs.LU), 0).UTC().Format(time.RFC3339)
 	} else if out.LastChanged != "" {
 		out.LastUpdated = out.LastChanged
+	}
+	if cs.LR > 0 {
+		out.LastReported = time.Unix(int64(cs.LR), 0).UTC().Format(time.RFC3339)
 	}
 	return out
 }

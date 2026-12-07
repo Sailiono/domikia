@@ -20,9 +20,13 @@ func TestCompressedStateFallsBackToLastChanged(t *testing.T) {
 		S:  &s,
 		LC: 1765000100,
 		LU: 1765000200,
+		LR: 1765000300,
 	}
 	entBoth := both.toEntityState("device_tracker.ev", EntityState{})
 	if entBoth.LastUpdated == entBoth.LastChanged {
 		t.Fatalf("expected explicit lu to take precedence over lc")
+	}
+	if entBoth.LastReported != "2025-12-06T05:51:40Z" {
+		t.Fatalf("expected lr to populate LastReported, got %q", entBoth.LastReported)
 	}
 }

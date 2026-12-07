@@ -340,24 +340,39 @@ func (e *Executor) applyProviderPolicy(resourceID, actionID string, params map[s
 	return validateParamsAgainstSchema(params, cap.ParamsSchema)
 }
 
+func enforceLevelInvariants(spec *ActionSpec) {
+	switch spec.Level {
+	case "L3":
+		spec.Precondition = true
+		spec.ConfirmStyle = "page"
+	case "L2":
+		spec.Precondition = true
+		if spec.ConfirmStyle == "" || spec.ConfirmStyle == "none" {
+			spec.ConfirmStyle = "longPress"
+		}
+	}
+}
+
 func (e *Executor) resolveAction(resourceID, actionID string, params map[string]any) (ActionSpec, haCall, error) {
 	if params == nil {
 		params = map[string]any{}
 	}
+	var spec ActionSpec
+	var call haCall
+	var err error
 	switch resourceID {
 	case e.cfg.Resources.Charger.ID:
-		spec, call, err := e.resolveChargerAction(actionID, params)
+		spec, call, err = e.resolveChargerAction(actionID, params)
 		if err != nil {
-			return spec, call, err
+			return ActionSpec{}, haCall{}, err
 		}
 		if err := e.applyProviderPolicy(resourceID, actionID, params, &spec); err != nil {
 			return ActionSpec{}, haCall{}, err
 		}
-		return spec, call, nil
 	case e.cfg.Resources.Vehicle.ID:
-		spec, call, err := e.resolveVehicleAction(actionID, params)
+		spec, call, err = e.resolveVehicleAction(actionID, params)
 		if err != nil {
-			return spec, call, err
+			return ActionSpec{}, haCall{}, err
 		}
 		if e.vehicleLevelFn != nil {
 			spec.Level = EscalateLevel(spec.Level, e.vehicleLevelFn(actionID))
@@ -365,15 +380,23 @@ func (e *Executor) resolveAction(resourceID, actionID string, params map[string]
 		if err := e.applyProviderPolicy(resourceID, actionID, params, &spec); err != nil {
 			return ActionSpec{}, haCall{}, err
 		}
-		return spec, call, nil
 	case "room.entertainment":
-		return e.resolveEntertainmentAction(actionID, params)
+		spec, call, err = e.resolveEntertainmentAction(actionID, params)
+		if err != nil {
+			return ActionSpec{}, haCall{}, err
+		}
 	default:
 		if strings.HasPrefix(resourceID, "room.") {
-			return e.resolveGenericRoomAction(strings.TrimPrefix(resourceID, "room."), actionID, params)
+			spec, call, err = e.resolveGenericRoomAction(strings.TrimPrefix(resourceID, "room."), actionID, params)
+			if err != nil {
+				return ActionSpec{}, haCall{}, err
+			}
+		} else {
+			return ActionSpec{}, haCall{}, ErrUnknownAction
 		}
-		return ActionSpec{}, haCall{}, ErrUnknownAction
 	}
+	enforceLevelInvariants(&spec)
+	return spec, call, nil
 }
 
 func (e *Executor) resolveChargerAction(actionID string, params map[string]any) (ActionSpec, haCall, error) {
@@ -674,14 +697,24 @@ func (e *Executor) resolveGenericRoomAction(roomID, actionID string, params map[
 	// Apply monotonic upward-only security escalation from matching card rules (fail closed if state unknown/stale).
 	snap, ok := e.engine.Module("room." + room.ID)
 	curState := ""
+	var cardMeas, cardObs float64
+	var hasCardMeas, hasCardObs bool
 	if ok {
 		if cardsMap, okC := snap.Data["cards"].(map[string]any); okC {
 			if cData, okD := cardsMap[card.ID].(map[string]any); okD {
 				curState, _ = cData["state"].(string)
+				cardMeas, hasCardMeas = toFiniteFloat(cData["measuredAt"])
+				cardObs, hasCardObs = toFiniteFloat(cData["observedAt"])
 			}
 		}
 	}
-	stateUnknown := !ok || snap.Stale || curState == "" || curState == "unknown" || curState == "unavailable"
+	now := e.nowFn()
+	obsTS := int64(cardObs)
+	measTS := int64(cardMeas)
+	entityFresh := hasCardMeas && hasCardObs &&
+		obsTS > 0 && now-obsTS <= 120 && obsTS-now <= 5 &&
+		measTS > 0 && now-measTS <= 180 && measTS-now <= 15
+	stateUnknown := !ok || snap.Stale || curState == "" || curState == "unknown" || curState == "unavailable" || !entityFresh
 	for _, rule := range card.Rules {
 		if rule.When.State == "" || rule.When.State == curState || stateUnknown {
 			if rule.Then.EscalateTo != "" {
@@ -809,6 +842,10 @@ func (e *Executor) CreateChallenge(dev store.Device, req ChallengeRequest) (stor
 	if len(req.IdempotencyKey) < 8 || len(req.IdempotencyKey) > 128 {
 		return store.ChallengeRecord{}, &ActionError{HTTPStatus: http.StatusBadRequest, Code: "bad_idempotency_key", Message: "无效幂等键"}
 	}
+	lk := e.resourceLock(req.ResourceID)
+	lk.Lock()
+	defer lk.Unlock()
+
 	spec, _, err := e.resolveAction(req.ResourceID, req.ActionID, req.Params)
 	if err != nil {
 		var actErr *ActionError
@@ -832,6 +869,11 @@ func (e *Executor) CreateChallenge(dev store.Device, req ChallengeRequest) (stor
 	}
 	if !activeDev.BiometricApproved {
 		return store.ChallengeRecord{}, &ActionError{HTTPStatus: http.StatusForbidden, Code: "biometric_not_approved", Message: "管理员尚未授权该设备执行生物识别高危操作"}
+	}
+	if spec.Precondition || spec.Level == "L3" {
+		if _, err := e.verifyPreconditionLocked(req.ResourceID, req.ActionID, req.ExpectedControlRev, req.PlugCycleID); err != nil {
+			return store.ChallengeRecord{}, err
+		}
 	}
 	paramsHash, _ := canonicalParamsHash(req.Params)
 	ch, err := e.store.CreateChallenge(activeDev.ID, req.ResourceID, req.ActionID, paramsHash, req.ExpectedControlRev, req.PlugCycleID, req.IdempotencyKey, e.nowFn())
@@ -896,7 +938,7 @@ func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteReq
 	}
 
 	curRev := int64(0)
-	if spec.Precondition {
+	if spec.Precondition || spec.Level == "L3" {
 		curRev, err = e.verifyPreconditionLocked(req.ResourceID, req.ActionID, req.ExpectedControlRev, req.PlugCycleID)
 		if err != nil {
 			e.store.RecordRejectedAudit(dev.ID, req.ResourceID, req.ActionID, spec.Level, err.Error(), now)

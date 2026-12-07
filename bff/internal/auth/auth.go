@@ -44,6 +44,7 @@ type AccessClaims struct {
 	Iss string `json:"iss"`
 	Aud string `json:"aud"`
 	Sub string `json:"sub"`
+	Sid string `json:"sid"`
 	JKT string `json:"jkt"`
 	Iat int64  `json:"iat"`
 	Exp int64  `json:"exp"`
@@ -222,12 +223,16 @@ func VerifyP256Signature(pub *ecdsa.PublicKey, payload []byte, sigB64 string) er
 	return ErrInvalidSignature
 }
 
-func IssueJWT(secret []byte, deviceID, jkt string, now int64) (string, int64, error) {
+func IssueJWT(secret []byte, deviceID, jkt, sessionID string, now int64) (string, int64, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return "", 0, ErrInvalidToken
+	}
 	exp := now + AccessTokenTTLSeconds
 	claims := AccessClaims{
 		Iss: "domikia-bff",
 		Aud: "domikia-app",
 		Sub: deviceID,
+		Sid: sessionID,
 		JKT: jkt,
 		Iat: now,
 		Exp: exp,
@@ -274,7 +279,7 @@ func VerifyJWT(secret []byte, token string, now int64) (AccessClaims, error) {
 	if err := json.Unmarshal(pldRaw, &claims); err != nil {
 		return AccessClaims{}, ErrInvalidToken
 	}
-	if claims.Iss != "domikia-bff" || claims.Aud != "domikia-app" || claims.Sub == "" || claims.JKT == "" {
+	if claims.Iss != "domikia-bff" || claims.Aud != "domikia-app" || claims.Sub == "" || claims.Sid == "" || claims.JKT == "" {
 		return AccessClaims{}, ErrInvalidToken
 	}
 	if claims.Exp <= now || claims.Iat > now+30 {

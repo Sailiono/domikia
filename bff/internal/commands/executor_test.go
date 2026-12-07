@@ -1526,3 +1526,236 @@ func TestHardenedSecurityFailClosedMatrix(t *testing.T) {
 		t.Fatalf("expected ErrBiometricNotApproved on migrated unapproved device, got %v", err)
 	}
 }
+
+func TestProviderL3EscalationEnforcesPreconditionOnChallengeAndExecute(t *testing.T) {
+	cfg := config.Config{
+		DirectCharger: config.DirectChargerConfig{Enabled: true, BaseURL: "http://127.0.0.1:8092"},
+		Resources: config.ResourcesConfig{
+			Charger: config.ChargerMapping{ID: "charger.primary"},
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	now := time.Now().Unix()
+	eng.OnDirectCharger(charger.Snapshot{
+		Connected:   true,
+		ObservedAt:  now,
+		MeasuredAt:  &now,
+		Plugged:     boolPtr(true),
+		Charging:    boolPtr(false),
+		PlugCycleID: "cyc_l3_prov",
+		Mode:        "仅手动",
+	})
+	rev1 := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+
+	exec := commands.NewExecutor(cfg, st, eng, nil)
+	chgCmd := &fakeDirectCmd{}
+	exec.SetDirectProviders(nil, chgCmd)
+	exec.SetProviderPolicy("charger.primary", func(actionID string) (provider.Capability, bool) {
+		if actionID == "set_mode" {
+			return provider.Capability{
+				ActionID:             "set_mode",
+				Level:                "L3",
+				Confirm:              "slide",
+				RequiresPrecondition: false,
+			}, true
+		}
+		return provider.Capability{}, false
+	})
+
+	code, _, err := st.CreatePairingCodeWithOptions("PhoneL3", time.Minute, true, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sessPub, jkt := newKeypair(t)
+	actPriv, actPub, _ := newKeypair(t)
+	dev, err := st.RedeemPairingCodeWithPolicy(code, "ios", "PhoneL3", sessPub, actPub, jkt, "biometric_v2", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	params := map[string]any{"mode": "插枪立即充"}
+	// 1. Missing or stale ExpectedControlRev must fail closed during CreateChallenge even though provider omitted RequiresPrecondition
+	if _, err := exec.CreateChallenge(dev, commands.ChallengeRequest{
+		ResourceID: "charger.primary", ActionID: "set_mode", Params: params,
+		ExpectedControlRev: 0, IdempotencyKey: "idem-l3-zero-rev",
+	}); err == nil {
+		t.Fatal("expected CreateChallenge with zero rev to fail closed on L3")
+	} else if ae := err.(*commands.ActionError); ae.Code != "missing_control_rev" {
+		t.Fatalf("expected missing_control_rev, got %+v", ae)
+	}
+	if _, err := exec.CreateChallenge(dev, commands.ChallengeRequest{
+		ResourceID: "charger.primary", ActionID: "set_mode", Params: params,
+		ExpectedControlRev: rev1 + 99, IdempotencyKey: "idem-l3-stale-rev",
+	}); err == nil {
+		t.Fatal("expected CreateChallenge with stale rev to fail closed on L3")
+	} else if ae := err.(*commands.ActionError); ae.Code != "stale_control_rev" {
+		t.Fatalf("expected stale_control_rev, got %+v", ae)
+	}
+
+	// 2. Mint challenge on rev1, then bump telemetry so rev1 becomes stale before Execute
+	ch, err := exec.CreateChallenge(dev, commands.ChallengeRequest{
+		ResourceID: "charger.primary", ActionID: "set_mode", Params: params,
+		ExpectedControlRev: rev1, IdempotencyKey: "idem-l3-race-rev",
+	})
+	if err != nil {
+		t.Fatalf("CreateChallenge on current rev failed: %v", err)
+	}
+	eng.OnDirectCharger(charger.Snapshot{
+		Connected:   true,
+		ObservedAt:  now + 1,
+		MeasuredAt:  &now,
+		Plugged:     boolPtr(true),
+		Charging:    boolPtr(true),
+		PlugCycleID: "cyc_l3_prov",
+		Mode:        "仅手动",
+	})
+	sigStale := signP256(t, actPriv, auth.CanonicalChallengeBytes(ch.ID, dev.ID, "charger.primary", "set_mode", ch.ParamsHash, ch.ExpectedControlRev, ch.PlugCycleID, "idem-l3-race-rev", ch.Nonce))
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_mode", Params: params,
+		ExpectedControlRev: rev1, IdempotencyKey: "idem-l3-race-rev",
+		ChallengeID: ch.ID, Signature: sigStale,
+	}); err == nil {
+		t.Fatal("expected Execute with stale controlRev to fail closed on provider-escalated L3")
+	} else if ae := err.(*commands.ActionError); ae.Code != "stale_control_rev" {
+		t.Fatalf("expected stale_control_rev on Execute, got %+v", ae)
+	}
+	if len(chgCmd.calls) != 0 {
+		t.Fatalf("expected 0 provider calls after stale rev rejection, got %d", len(chgCmd.calls))
+	}
+
+	// 3. Matching current ControlRev succeeds cleanly
+	rev2 := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+	ch2, err := exec.CreateChallenge(dev, commands.ChallengeRequest{
+		ResourceID: "charger.primary", ActionID: "set_mode", Params: params,
+		ExpectedControlRev: rev2, IdempotencyKey: "idem-l3-ok-rev",
+	})
+	if err != nil {
+		t.Fatalf("CreateChallenge on rev2 failed: %v", err)
+	}
+	sig2 := signP256(t, actPriv, auth.CanonicalChallengeBytes(ch2.ID, dev.ID, "charger.primary", "set_mode", ch2.ParamsHash, ch2.ExpectedControlRev, ch2.PlugCycleID, "idem-l3-ok-rev", ch2.Nonce))
+	res, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_mode", Params: params,
+		ExpectedControlRev: rev2, IdempotencyKey: "idem-l3-ok-rev",
+		ChallengeID: ch2.ID, Signature: sig2,
+	})
+	if err != nil || res.Status != "confirmed" || res.SecurityLevel != "L3" {
+		t.Fatalf("expected confirmed L3 execution, err=%v res=%+v", err, res)
+	}
+}
+
+func TestGenericRoomStaleEntityEscalatesWhileHAConnected(t *testing.T) {
+	cfg := config.Config{
+		Rooms: []config.RoomConfig{
+			{
+				ID: "living_room", Name: "Living Room",
+				Cards: []config.CardConfig{
+					{
+						ID: "front_door_cover", Type: "control.cover", Entity: "cover.front_door",
+						Rules: []config.RuleConfig{
+							{When: config.RuleWhen{State: "open"}, Then: config.RuleThen{EscalateTo: "L3"}},
+						},
+					},
+					{
+						ID: "garage_door", Type: "control.cover", Entity: "cover.garage_door",
+						Rules: []config.RuleConfig{
+							{When: config.RuleWhen{State: "open"}, Then: config.RuleThen{EscalateTo: "L4"}},
+						},
+					},
+				},
+			},
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	up := &fakeUpstream{}
+	exec := commands.NewExecutor(cfg, st, eng, up)
+
+	now := time.Now().Unix()
+	code, _, err := st.CreatePairingCodeWithOptions("PhoneRoom", time.Minute, true, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sessPub, jkt := newKeypair(t)
+	_, actPub, _ := newKeypair(t)
+	dev, err := st.RedeemPairingCodeWithPolicy(code, "ios", "PhoneRoom", sessPub, actPub, jkt, "biometric_v2", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng.OnUpstreamStatus(true)
+
+	// 1. Stale permissive entity while HA connected -> escalates to L3 / L4
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"cover.front_door":  {EntityID: "cover.front_door", State: "closed", LastUpdated: time.Unix(now-600, 0).UTC().Format(time.RFC3339)},
+		"cover.garage_door": {EntityID: "cover.garage_door", State: "closed", LastUpdated: time.Unix(now-600, 0).UTC().Format(time.RFC3339)},
+	})
+	rev := eng.Snapshot([]string{"room.living_room"}).Modules["room.living_room"].ControlRev
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "room.living_room", ActionID: "cover_open",
+		Params: map[string]any{"cardId": "front_door_cover"}, ExpectedControlRev: rev, IdempotencyKey: "idem-room-stale-front",
+	}); err == nil {
+		t.Fatal("expected stale front_door_cover without L3 signature to fail closed")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 || ae.Code != "challenge_invalid" {
+		t.Fatalf("expected 403 challenge_invalid L3 challenge rejection on stale front_door_cover, got %+v", ae)
+	}
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "room.living_room", ActionID: "cover_open",
+		Params: map[string]any{"cardId": "garage_door"}, ExpectedControlRev: rev, IdempotencyKey: "idem-room-stale-garage",
+	}); err == nil {
+		t.Fatal("expected stale garage_door to escalate to L4 and fail closed")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 || ae.Code != "l4_forbidden" {
+		t.Fatalf("expected 403 l4_forbidden on stale garage_door, got %+v", ae)
+	}
+
+	// 2. Missing timestamp -> escalates to L3
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"cover.front_door": {EntityID: "cover.front_door", State: "closed"},
+	})
+	rev = eng.Snapshot([]string{"room.living_room"}).Modules["room.living_room"].ControlRev
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "room.living_room", ActionID: "cover_open",
+		Params: map[string]any{"cardId": "front_door_cover"}, ExpectedControlRev: rev, IdempotencyKey: "idem-room-missing-ts",
+	}); err == nil {
+		t.Fatal("expected missing timestamp on front_door_cover to escalate to L3")
+	}
+
+	// 3. Future timestamp -> escalates to L3
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"cover.front_door": {EntityID: "cover.front_door", State: "closed", LastUpdated: time.Unix(now+3600, 0).UTC().Format(time.RFC3339)},
+	})
+	rev = eng.Snapshot([]string{"room.living_room"}).Modules["room.living_room"].ControlRev
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "room.living_room", ActionID: "cover_open",
+		Params: map[string]any{"cardId": "front_door_cover"}, ExpectedControlRev: rev, IdempotencyKey: "idem-room-future-ts",
+	}); err == nil {
+		t.Fatal("expected future timestamp on front_door_cover to escalate to L3")
+	}
+
+	// 4. Fresh permissive entity -> executes at base L1 cleanly
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"cover.front_door": {EntityID: "cover.front_door", State: "closed", LastUpdated: time.Unix(now-5, 0).UTC().Format(time.RFC3339)},
+	})
+	rev = eng.Snapshot([]string{"room.living_room"}).Modules["room.living_room"].ControlRev
+	res, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "room.living_room", ActionID: "cover_open",
+		Params: map[string]any{"cardId": "front_door_cover"}, ExpectedControlRev: rev, IdempotencyKey: "idem-room-fresh-ok",
+	})
+	if err != nil || res.Status != "confirmed" || res.SecurityLevel != "L1" {
+		t.Fatalf("expected fresh front_door_cover cover_open to succeed at L1, err=%v res=%+v", err, res)
+	}
+}
