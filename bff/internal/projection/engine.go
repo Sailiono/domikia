@@ -807,7 +807,7 @@ func (e *Engine) projectChargerLocked() projectedModule {
 			sessionWh = int64(math.Round(*dc.SessionKwh * 1000))
 		}
 		var cycleID any = nil
-		if dc.PlugCycleID != "" {
+		if pluggedKnown && plugged && dc.PlugCycleID != "" {
 			cycleID = dc.PlugCycleID
 		}
 		guestAllowVal := dc.GuestAllow != nil && *dc.GuestAllow
@@ -911,15 +911,17 @@ func (e *Engine) projectChargerLocked() projectedModule {
 	stCycle := strings.TrimSpace(stCycleRaw)
 	plugCycle := strings.TrimSpace(plugCycleRaw)
 	var cycleID any
-	switch {
-	case stCycle != "" && plugCycle != "":
-		if stCycle == plugCycle {
+	if pluggedKnown && plugged {
+		switch {
+		case stCycle != "" && plugCycle != "":
+			if stCycle == plugCycle {
+				cycleID = stCycle
+			}
+		case stCycle != "":
 			cycleID = stCycle
+		case plugCycle != "":
+			cycleID = plugCycle
 		}
-	case stCycle != "":
-		cycleID = stCycle
-	case plugCycle != "":
-		cycleID = plugCycle
 	}
 
 	vehicleTag := st.Attributes["vehicle"]

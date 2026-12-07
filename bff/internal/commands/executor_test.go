@@ -2321,3 +2321,210 @@ func TestHASessionChargerActionsRequireAtomicScripts(t *testing.T) {
 		}
 	}
 }
+
+type recordingDirectCharger struct {
+	calls []string
+}
+
+func (r *recordingDirectCharger) ExecuteAction(_ context.Context, action string, _ map[string]any) error {
+	r.calls = append(r.calls, action)
+	return nil
+}
+
+func TestGuestAllowRequiresConfirmedPluggedConnection(t *testing.T) {
+	now := time.Now()
+	nowUnix := now.Unix()
+	nowISO := now.UTC().Format(time.RFC3339)
+
+	// 1. DirectCharger mode
+	dcCfg := config.Config{
+		DirectCharger: config.DirectChargerConfig{Enabled: true, BaseURL: "http://127.0.0.1:8092"},
+		Resources: config.ResourcesConfig{
+			Charger: config.ChargerMapping{
+				ID:         "charger.primary",
+				GuestAllow: "switch.chg_guest_allow",
+				GuestLimit: "number.chg_guest_limit",
+			},
+		},
+	}
+	_ = dcCfg.NormalizeAndValidate()
+	dcStore, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dcStore.Close()
+	dcEng := projection.NewEngine(dcCfg, dcStore)
+	dcExec := commands.NewExecutor(dcCfg, dcStore, dcEng, nil)
+	dcRec := &recordingDirectCharger{}
+	dcExec.SetDirectProviders(nil, dcRec)
+
+	dcCode, _, _ := dcStore.CreatePairingCodeWithOptions("DCPhone", time.Minute, true, nowUnix)
+	_, dcSessPub, dcJkt := newKeypair(t)
+	dcActPriv, dcActPub, _ := newKeypair(t)
+	dcDev, _ := dcStore.RedeemPairingCodeWithPolicy(dcCode, "ios", "DCPhone", dcSessPub, dcActPub, dcJkt, "biometric_v2", nowUnix)
+
+	dcCases := []struct {
+		name     string
+		snap     charger.Snapshot
+		wantCode string
+	}{
+		{
+			name:     "missing_plugged",
+			snap:     charger.Snapshot{Connected: true, ObservedAt: nowUnix, MeasuredAt: &nowUnix, Plugged: nil, StatusCode: 0, PlugCycleID: "cyc_stale"},
+			wantCode: "charger_state_unknown",
+		},
+		{
+			name:     "conflicting_plugged_and_status_code",
+			snap:     charger.Snapshot{Connected: true, ObservedAt: nowUnix, MeasuredAt: &nowUnix, Plugged: boolPtr(true), StatusCode: 101, PlugCycleID: "cyc_stale"},
+			wantCode: "charger_state_unknown",
+		},
+		{
+			name:     "confirmed_unplugged",
+			snap:     charger.Snapshot{Connected: true, ObservedAt: nowUnix, MeasuredAt: &nowUnix, Plugged: boolPtr(false), StatusCode: 101, PlugCycleID: "cyc_stale"},
+			wantCode: "invalid_charger_state",
+		},
+	}
+	for _, tc := range dcCases {
+		dcEng.OnDirectCharger(tc.snap)
+		mod := dcEng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+		if mod.Data["plugCycleId"] != nil {
+			t.Fatalf("%s: expected nil plugCycleId when not confirmed plugged, got %v", tc.name, mod.Data["plugCycleId"])
+		}
+		if _, err := dcExec.CreateChallenge(dcDev, commands.ChallengeRequest{
+			ResourceID: "charger.primary", ActionID: "guest_allow",
+			ExpectedControlRev: mod.ControlRev, PlugCycleID: "cyc_stale", IdempotencyKey: "idem-dc-ch-" + tc.name,
+		}); err == nil {
+			t.Fatalf("%s: expected CreateChallenge to fail closed with %s", tc.name, tc.wantCode)
+		} else if ae, ok := err.(*commands.ActionError); !ok || ae.HTTPStatus != http.StatusPreconditionFailed || ae.Code != tc.wantCode {
+			t.Fatalf("%s: CreateChallenge expected 412 %s, got %v", tc.name, tc.wantCode, err)
+		}
+		_, err := dcExec.Execute(context.Background(), dcDev, commands.ExecuteRequest{
+			ResourceID: "charger.primary", ActionID: "guest_allow",
+			ExpectedControlRev: mod.ControlRev, PlugCycleID: "cyc_stale", IdempotencyKey: "idem-dc-" + tc.name,
+		})
+		ae, ok := err.(*commands.ActionError)
+		if !ok || ae.HTTPStatus != http.StatusPreconditionFailed || ae.Code != tc.wantCode {
+			t.Fatalf("%s: expected 412 %s, got %v", tc.name, tc.wantCode, err)
+		}
+		if len(dcRec.calls) != 0 {
+			t.Fatalf("%s: expected 0 direct charger calls, got %v", tc.name, dcRec.calls)
+		}
+	}
+
+	dcEng.OnDirectCharger(charger.Snapshot{Connected: true, ObservedAt: nowUnix, MeasuredAt: &nowUnix, Plugged: boolPtr(true), StatusCode: 102, PlugCycleID: "cyc_dc_ok"})
+	modDCOK := dcEng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+	if modDCOK.Data["plugCycleId"] != "cyc_dc_ok" {
+		t.Fatalf("expected plugCycleId=cyc_dc_ok when confirmed plugged, got %v", modDCOK.Data["plugCycleId"])
+	}
+	chDC, err := dcExec.CreateChallenge(dcDev, commands.ChallengeRequest{
+		ResourceID: "charger.primary", ActionID: "guest_allow",
+		ExpectedControlRev: modDCOK.ControlRev, PlugCycleID: "cyc_dc_ok", IdempotencyKey: "idem-dc-ok",
+	})
+	if err != nil {
+		t.Fatalf("DirectCharger CreateChallenge guest_allow failed: %v", err)
+	}
+	sigDC := signP256(t, dcActPriv, auth.CanonicalChallengeBytes(chDC.ID, dcDev.ID, "charger.primary", "guest_allow", chDC.ParamsHash, chDC.ExpectedControlRev, chDC.PlugCycleID, "idem-dc-ok", chDC.Nonce))
+	resDCOK, err := dcExec.Execute(context.Background(), dcDev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "guest_allow",
+		ExpectedControlRev: modDCOK.ControlRev, PlugCycleID: "cyc_dc_ok", IdempotencyKey: "idem-dc-ok", ChallengeID: chDC.ID, Signature: sigDC,
+	})
+	if err != nil || resDCOK.Status != "confirmed" || len(dcRec.calls) != 1 || dcRec.calls[0] != "guest_allow" {
+		t.Fatalf("expected DirectCharger guest_allow to succeed when plugged, err=%v res=%+v calls=%v", err, resDCOK, dcRec.calls)
+	}
+
+	// 2. HA mode
+	haCfg := config.Config{
+		Resources: config.ResourcesConfig{
+			Charger: config.ChargerMapping{
+				ID:               "charger.primary",
+				Status:           "sensor.chg_status",
+				Plugged:          "binary_sensor.chg_plugged",
+				Charging:         "switch.chg_charging",
+				GuestAllow:       "switch.chg_guest_allow",
+				GuestLimit:       "number.chg_guest_limit",
+				GuestAllowScript: "script.chg_guest_allow",
+			},
+		},
+	}
+	_ = haCfg.NormalizeAndValidate()
+	haStore, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer haStore.Close()
+	haEng := projection.NewEngine(haCfg, haStore)
+	haEng.OnUpstreamStatus(true)
+	haUp := &fakeUpstream{}
+	haExec := commands.NewExecutor(haCfg, haStore, haEng, haUp)
+	haCode, _, _ := haStore.CreatePairingCodeWithOptions("HAPhone", time.Minute, true, nowUnix)
+	_, haSessPub, haJkt := newKeypair(t)
+	haActPriv, haActPub, _ := newKeypair(t)
+	haDev, _ := haStore.RedeemPairingCodeWithPolicy(haCode, "ios", "HAPhone", haSessPub, haActPub, haJkt, "biometric_v2", nowUnix)
+
+	haCases := []struct {
+		name     string
+		plugged  string
+		status   int
+		wantCode string
+	}{
+		{name: "ha_unplugged", plugged: "off", status: 101, wantCode: "invalid_charger_state"},
+		{name: "ha_conflicting_plugged", plugged: "on", status: 101, wantCode: "charger_state_unknown"},
+	}
+	for _, tc := range haCases {
+		haEng.OnEntitySnapshot(map[string]ha.EntityState{
+			"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: tc.plugged, Attributes: map[string]any{"plug_cycle_id": "cyc_stale"}, LastUpdated: nowISO},
+			"switch.chg_charging":       {EntityID: "switch.chg_charging", State: "off", LastUpdated: nowISO},
+			"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off", LastUpdated: nowISO},
+			"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "空闲", Attributes: map[string]any{"status_code": tc.status, "plug_cycle_id": "cyc_stale"}, LastUpdated: nowISO},
+		})
+		mod := haEng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+		if mod.Data["plugCycleId"] != nil {
+			t.Fatalf("%s: expected nil plugCycleId, got %v", tc.name, mod.Data["plugCycleId"])
+		}
+		if _, err := haExec.CreateChallenge(haDev, commands.ChallengeRequest{
+			ResourceID: "charger.primary", ActionID: "guest_allow",
+			ExpectedControlRev: mod.ControlRev, PlugCycleID: "cyc_stale", IdempotencyKey: "idem-ch-" + tc.name,
+		}); err == nil {
+			t.Fatalf("%s: expected CreateChallenge to fail closed with %s", tc.name, tc.wantCode)
+		} else if ae, ok := err.(*commands.ActionError); !ok || ae.HTTPStatus != http.StatusPreconditionFailed || ae.Code != tc.wantCode {
+			t.Fatalf("%s: CreateChallenge expected 412 %s, got %v", tc.name, tc.wantCode, err)
+		}
+		_, err := haExec.Execute(context.Background(), haDev, commands.ExecuteRequest{
+			ResourceID: "charger.primary", ActionID: "guest_allow",
+			ExpectedControlRev: mod.ControlRev, PlugCycleID: "cyc_stale", IdempotencyKey: "idem-" + tc.name,
+		})
+		ae, ok := err.(*commands.ActionError)
+		if !ok || ae.HTTPStatus != http.StatusPreconditionFailed || ae.Code != tc.wantCode {
+			t.Fatalf("%s: expected 412 %s, got %v", tc.name, tc.wantCode, err)
+		}
+		if len(haUp.calls) != 0 {
+			t.Fatalf("%s: expected 0 HA calls, got %v", tc.name, haUp.calls)
+		}
+	}
+
+	haEng.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", Attributes: map[string]any{"plug_cycle_id": "cyc_ha_ok"}, LastUpdated: nowISO},
+		"switch.chg_charging":       {EntityID: "switch.chg_charging", State: "off", LastUpdated: nowISO},
+		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off", LastUpdated: nowISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_ha_ok"}, LastUpdated: nowISO},
+	})
+	modHAOK := haEng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+	if modHAOK.Data["plugCycleId"] != "cyc_ha_ok" {
+		t.Fatalf("expected plugCycleId=cyc_ha_ok, got %v", modHAOK.Data["plugCycleId"])
+	}
+	chHA, err := haExec.CreateChallenge(haDev, commands.ChallengeRequest{
+		ResourceID: "charger.primary", ActionID: "guest_allow",
+		ExpectedControlRev: modHAOK.ControlRev, PlugCycleID: "cyc_ha_ok", IdempotencyKey: "idem-ha-ok",
+	})
+	if err != nil {
+		t.Fatalf("HA CreateChallenge guest_allow failed: %v", err)
+	}
+	sigHA := signP256(t, haActPriv, auth.CanonicalChallengeBytes(chHA.ID, haDev.ID, "charger.primary", "guest_allow", chHA.ParamsHash, chHA.ExpectedControlRev, chHA.PlugCycleID, "idem-ha-ok", chHA.Nonce))
+	resHAOK, err := haExec.Execute(context.Background(), haDev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "guest_allow",
+		ExpectedControlRev: modHAOK.ControlRev, PlugCycleID: "cyc_ha_ok", IdempotencyKey: "idem-ha-ok", ChallengeID: chHA.ID, Signature: sigHA,
+	})
+	if err != nil || resHAOK.Status != "confirmed" || len(haUp.calls) != 1 || !strings.HasPrefix(haUp.calls[0], "script.chg_guest_allow:") {
+		t.Fatalf("expected HA guest_allow to dispatch script when plugged, err=%v res=%+v calls=%v", err, resHAOK, haUp.calls)
+	}
+}

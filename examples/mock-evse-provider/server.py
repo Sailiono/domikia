@@ -85,12 +85,20 @@ class MockEVSEState:
             return res
 
     def _apply(self, action, params, expected_cycle=""):
+        if action in ("start", "stop", "guest_allow", "guest_deny") and not expected_cycle:
+            return 412, {"ok": False, "uncertain": False, "error": "missing expectedCycleId"}
+        if action in ("start", "guest_allow") and not self.plugged:
+            return 412, {"ok": False, "uncertain": False, "error": "invalid_charger_state"}
         if action in ("start", "stop", "guest_allow", "guest_deny", "set_guest_limit") and expected_cycle and expected_cycle != self.plug_cycle_id:
             return 412, {"ok": False, "uncertain": False, "error": "plug_cycle_changed"}
         if action == "start":
+            if self.charging:
+                return 412, {"ok": False, "uncertain": False, "error": "invalid_charger_state"}
             self.charging = True
             return 200, {"ok": True, "uncertain": False, "message": "Charging started"}
         if action == "stop":
+            if not self.plugged or not self.charging:
+                return 412, {"ok": False, "uncertain": False, "error": "invalid_charger_state"}
             self.charging = False
             return 200, {"ok": True, "uncertain": False, "message": "Charging stopped"}
         if action == "set_mode":
@@ -104,8 +112,6 @@ class MockEVSEState:
             self.target_soc = max(50, min(100, soc_val))
             return 200, {"ok": True, "uncertain": False, "message": f"Target SOC set to {self.target_soc}%"}
         if action == "guest_allow":
-            if not expected_cycle:
-                return 412, {"ok": False, "uncertain": False, "error": "missing expectedCycleId"}
             if "kwh" in params:
                 try:
                     kwh_val = float(params["kwh"])

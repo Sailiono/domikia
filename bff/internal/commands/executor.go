@@ -826,12 +826,7 @@ func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expecte
 		charging, _ := snap.Data["charging"].(bool)
 		chargingKnown, _ := snap.Data["chargingKnown"].(bool)
 		curCycle, _ := snap.Data["plugCycleId"].(string)
-		if actionID == "start" || actionID == "stop" || actionID == "guest_allow" || actionID == "guest_deny" {
-			if curCycle == "" || plugCycleID != curCycle {
-				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "plug_cycle_changed", Message: "当前插枪会话无效或已变更，操作已拦截"}
-			}
-		}
-		if (actionID == "start" || actionID == "stop") && (!pluggedKnown || !chargingKnown) {
+		if ((actionID == "start" || actionID == "stop") && (!pluggedKnown || !chargingKnown)) || (actionID == "guest_allow" && !pluggedKnown) {
 			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "charger_state_unknown", Message: "充电桩实时状态未知，已拒绝控制写入"}
 		}
 		if actionID == "start" && (!plugged || charging) {
@@ -839,6 +834,14 @@ func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expecte
 		}
 		if actionID == "stop" && (!plugged || !charging) {
 			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "invalid_charger_state", Message: "当前未在充电中，无需停止"}
+		}
+		if actionID == "guest_allow" && !plugged {
+			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "invalid_charger_state", Message: "当前未插枪，无法开启访客充电放行"}
+		}
+		if actionID == "start" || actionID == "stop" || actionID == "guest_allow" || actionID == "guest_deny" {
+			if curCycle == "" || plugCycleID != curCycle {
+				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "plug_cycle_changed", Message: "当前插枪会话无效或已变更，操作已拦截"}
+			}
 		}
 		if e.chargerCmd == nil && !e.cfg.DirectCharger.Enabled {
 			if (actionID == "guest_allow" || actionID == "set_guest_limit") && strings.TrimSpace(e.cfg.Resources.Charger.GuestLimit) == "" {
