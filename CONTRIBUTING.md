@@ -16,6 +16,9 @@ To keep this project legally clean, vendor-neutral, and safe for everyone:
 3. **Keep Personal Data Out**
    - Never commit personal domains, Apple Developer Team IDs, Home Assistant tokens, or LAN IP addresses.
 
+4. **Demo Mode Complete Privacy & Redaction (iOS / HarmonyOS / Android)**
+   - All client platforms (and new UI views, widgets, notifications, or 3D features) must follow the [Demo Mode Privacy Specification](AGENTS.md#1-demo-mode-complete-privacy--redaction-specification-all-clients) so `demoMode == true` hides all locations, plates, third-party brands, and live gateways and blocks live control at the transport layer.
+
 ## Running Local Checks
 
 ```bash
