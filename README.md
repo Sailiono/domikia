@@ -7,6 +7,12 @@
 > [!NOTE]
 > **Platform, Not a Car-Only App**: Although showcase videos highlight vehicle and charging controls for visual demonstration, Domikia is an open, multi-device platform across **cars, EV chargers/meters, and smart-home rooms/appliances**. For vehicles, Domikia supports **any vehicle you can import and connect yourself** via bring-your-own `.glb`/`.usdz` 3D Model Packs and open standards (Home Assistant or Provider Protocol v1). Domikia provides the platform, contracts, and native clients — it does **not** bundle proprietary OEM vehicle-control connectors.
 
+## Showcase (iOS 26 & HarmonyOS 6)
+
+https://github.com/user-attachments/assets/9ad7380e-8549-44e6-a4ad-59b2b41bd5ac
+
+<sub>Recorded on physical iPhone Air and HarmonyOS 6 devices in **offline Demo Mode** (simulated state & demo plate `沪A·888888`, zero live control or OEM affiliation). First half shows shared cross-platform UX (3D stage, cabin climate, Liquid Glass scroll-collapse dock, energy reconciliation, automation, landscape dual-pane); finale shows side-by-side platform-native features (**iOS 26 Liquid Glass** vs **HarmonyOS 6 Immersive Light & real-time Smart Grip Posture**).</sub>
+
 ## Key Highlights
 
 - **L0–L3 Risk-Tiered Control**: High-risk actions (`L3`) enforce precondition checks (`controlRev`, `plugCycleId`, parking/safety interlocks) and hardware-backed P-256 challenge signatures (Secure Enclave / HUKS), explicitly distinguishing `confirmed` vs `uncertain` outcomes instead of blindly retrying.
