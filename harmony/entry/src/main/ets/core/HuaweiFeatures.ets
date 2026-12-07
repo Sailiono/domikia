@@ -40,6 +40,10 @@ export class HuaweiFeatures {
   private liveViewGen: number = 0;
   private liveViewQueue: Promise<void> = Promise.resolve();
   private sequence: number = 1;
+  private liveViewStopPending: boolean = false;
+  private liveViewStopRetryTimerId: number = -1;
+  private liveViewStopRetryAttempts: number = 0;
+  private pendingStopSnap: SnapshotData | undefined = undefined;
 
   private readonly operatingCb: Callback<motion.OperatingHandStatus> = (status: motion.OperatingHandStatus) => {
     this.detectedOperating = status;
@@ -324,17 +328,17 @@ export class HuaweiFeatures {
     }
   }
 
-  private buildChargingLiveView(snap: SnapshotData, clickAction: WantAgent | undefined, previewOnly: boolean): liveViewManager.LiveView {
-    const soc = Math.max(0, Math.min(100, Math.round(snap.vehicle.socPct)));
+  private buildChargingLiveView(snap: SnapshotData, clickAction: WantAgent | undefined, previewOnly: boolean, forStop: boolean = false): liveViewManager.LiveView {
+    const soc = forStop ? 0 : Math.max(0, Math.min(100, Math.round(snap.vehicle.socPct)));
     const kw = snap.charger.hasPower ? (snap.charger.powerW / 1000).toFixed(1) : '0.0';
     const target = snap.charger.effectiveMaxSocPct;
     const vehName = snap.vehicle.name.length > 0 ? snap.vehicle.name : '我的座驾';
-    const titleText = previewOnly && !snap.charger.charging ? `${vehName} · 实况预览` : `${vehName} 充电中`;
-    const subText = snap.charger.charging
-      ? `${soc}% → ${target}% · ${kw} kW`
-      : `${soc}% · ${snap.charger.statusDesc}`;
-    const bgColor = snap.charger.charging ? '#FF0F2B23' : '#FF151C2B';
-    const accentColor = snap.charger.charging ? '#FF28C794' : '#FF5B7CFA';
+    const titleText = forStop ? '我的座驾' : (previewOnly && !snap.charger.charging ? `${vehName} · 实况预览` : `${vehName} 充电中`);
+    const subText = forStop
+      ? '已结束'
+      : (snap.charger.charging ? `${soc}% → ${target}% · ${kw} kW` : `${soc}% · ${snap.charger.statusDesc}`);
+    const bgColor = forStop ? '#FF151C2B' : (snap.charger.charging ? '#FF0F2B23' : '#FF151C2B');
+    const accentColor = forStop ? '#FF5B7CFA' : (snap.charger.charging ? '#FF28C794' : '#FF5B7CFA');
 
     const richLine: liveViewManager.RichText = {
       text: subText,
@@ -353,7 +357,7 @@ export class HuaweiFeatures {
     const primary: liveViewManager.PrimaryData = {
       title: titleText,
       content: [richLine],
-      keepTime: previewOnly ? 1 : 15,
+      keepTime: forStop ? 0 : (previewOnly ? 1 : 15),
       clickAction: clickAction,
       layoutData: layout
     };
@@ -391,6 +395,141 @@ export class HuaweiFeatures {
     return next;
   }
 
+  private isLiveViewAlreadyGone(code: number): boolean {
+    return code === 1003500004 || code === 1003500005 || code === 1003500009 || code === 1003500010;
+  }
+
+  private async syncSequenceFromActiveLiveView(): Promise<boolean> {
+    try {
+      const active = await liveViewManager.getActiveLiveView(LIVE_VIEW_ID);
+      if (active.sequence !== undefined && active.sequence >= 0 && active.sequence < 2147483647 && active.sequence >= this.sequence) {
+        this.sequence = active.sequence;
+      }
+      return false;
+    } catch (e) {
+      const code = this.extractErrCode(e as Object);
+      if (code === 1003500005) {
+        this.liveViewBlockedByEntitlement = true;
+      }
+      if (this.isLiveViewAlreadyGone(code)) {
+        return true;
+      }
+      this.logErr('getActiveLiveView', e as Object);
+      return false;
+    }
+  }
+
+  private async performStopLiveView(snap: SnapshotData): Promise<boolean> {
+    const wa = await this.buildClickWantAgent();
+    const lv = this.buildChargingLiveView(snap, wa, false, true);
+    try {
+      await liveViewManager.stopLiveView(lv);
+      return true;
+    } catch (e) {
+      const code = this.extractErrCode(e as Object);
+      if (code === 1003500005) {
+        this.liveViewBlockedByEntitlement = true;
+      }
+      if (this.isLiveViewAlreadyGone(code)) {
+        return true;
+      }
+      if (code === 1003500011) {
+        const gone = await this.syncSequenceFromActiveLiveView();
+        if (gone) {
+          return true;
+        }
+        const lvRetry = this.buildChargingLiveView(snap, wa, false, true);
+        try {
+          await liveViewManager.stopLiveView(lvRetry);
+          return true;
+        } catch (retryErr) {
+          const retryCode = this.extractErrCode(retryErr as Object);
+          if (retryCode === 1003500005) {
+            this.liveViewBlockedByEntitlement = true;
+          }
+          if (this.isLiveViewAlreadyGone(retryCode)) {
+            return true;
+          }
+          this.logErr('stopLiveView.retry', retryErr as Object);
+          return false;
+        }
+      }
+      this.logErr('stopLiveView', e as Object);
+      return false;
+    }
+  }
+
+  private clearStopRetryTimer(): void {
+    if (this.liveViewStopRetryTimerId >= 0) {
+      clearTimeout(this.liveViewStopRetryTimerId);
+      this.liveViewStopRetryTimerId = -1;
+    }
+  }
+
+  cleanupLiveViewTimers(): void {
+    this.clearStopRetryTimer();
+  }
+
+  private scheduleStopRetry(gen: number): void {
+    const delays = [1500, 3000, 6000, 12000, 20000];
+    if (this.liveViewStopRetryAttempts >= delays.length) {
+      return;
+    }
+    const waitMs = delays[this.liveViewStopRetryAttempts];
+    this.liveViewStopRetryAttempts++;
+    this.clearStopRetryTimer();
+    this.liveViewStopRetryTimerId = setTimeout(() => {
+      this.liveViewStopRetryTimerId = -1;
+      if (gen !== this.liveViewGen || !this.liveViewStopPending) {
+        return;
+      }
+      const snap = this.pendingStopSnap !== undefined ? this.pendingStopSnap : new SnapshotData();
+      this.enqueueLiveViewOp(async () => {
+        await this.executePendingStopLocked(gen, snap);
+      }).catch(() => {});
+    }, waitMs);
+  }
+
+  private async executePendingStopLocked(gen: number, snap: SnapshotData): Promise<void> {
+    if (gen !== this.liveViewGen) {
+      return;
+    }
+    const stopped = await this.performStopLiveView(snap);
+    if (gen !== this.liveViewGen) {
+      return;
+    }
+    if (stopped) {
+      this.liveViewActive = false;
+      this.liveViewStopPending = false;
+      this.liveViewStopRetryAttempts = 0;
+      this.pendingStopSnap = undefined;
+      this.clearStopRetryTimer();
+      if (!this.liveViewBlockedByEntitlement) {
+        this.liveViewStatusText = '系统已开启（充电时激活）';
+        AppStorage.setOrCreate('liveViewStatusText', this.liveViewStatusText);
+      }
+      return;
+    }
+    this.liveViewActive = true;
+    this.liveViewStopPending = true;
+    this.liveViewStatusText = '实况窗关闭待重试';
+    AppStorage.setOrCreate('liveViewStatusText', this.liveViewStatusText);
+    this.scheduleStopRetry(gen);
+  }
+
+  retryPendingLiveViewStop(): void {
+    if (!this.liveViewStopPending) {
+      return;
+    }
+    const gen = this.liveViewGen;
+    const snap = this.pendingStopSnap !== undefined ? this.pendingStopSnap : new SnapshotData();
+    this.liveViewStopRetryAttempts = 0;
+    this.clearStopRetryTimer();
+    this.enqueueLiveViewOp(async () => {
+      await this.executePendingStopLocked(gen, snap);
+    }).catch(() => {});
+  }
+
   async syncChargingLiveView(snap: SnapshotData): Promise<void> {
     if (this.liveViewBlockedByEntitlement) {
       return;
@@ -405,21 +544,33 @@ export class HuaweiFeatures {
         if (gen !== this.liveViewGen) {
           return;
         }
-        const lv = this.buildChargingLiveView(snap, wa, false);
+        const lv = this.buildChargingLiveView(snap, wa, false, false);
         try {
           if (this.liveViewActive) {
             await liveViewManager.updateLiveView(lv);
           } else {
             await liveViewManager.startLiveView(lv);
           }
+          this.liveViewActive = true;
           if (gen !== this.liveViewGen) {
-            try {
-              await liveViewManager.stopLiveView(lv);
-            } catch (_stopErr) {
+            const stopped = await this.performStopLiveView(new SnapshotData());
+            if (stopped) {
+              this.liveViewActive = false;
+              this.liveViewStopPending = false;
+              this.liveViewStopRetryAttempts = 0;
+              this.pendingStopSnap = undefined;
+              this.clearStopRetryTimer();
+            } else {
+              this.liveViewStopPending = true;
+              this.pendingStopSnap = new SnapshotData();
+              this.scheduleStopRetry(this.liveViewGen);
             }
             return;
           }
-          this.liveViewActive = true;
+          this.liveViewStopPending = false;
+          this.liveViewStopRetryAttempts = 0;
+          this.pendingStopSnap = undefined;
+          this.clearStopRetryTimer();
           this.liveViewStatusText = '实况窗运行中';
           AppStorage.setOrCreate('liveViewStatusText', this.liveViewStatusText);
         } catch (e) {
@@ -431,35 +582,22 @@ export class HuaweiFeatures {
         return;
       }
 
-      if (this.liveViewActive) {
-        const wa = await this.buildClickWantAgent();
-        if (gen !== this.liveViewGen) {
-          return;
-        }
-        const lv = this.buildChargingLiveView(snap, wa, false);
-        try {
-          await liveViewManager.stopLiveView(lv);
-        } catch (_e) {
-        }
-        this.liveViewActive = false;
-        this.liveViewStatusText = '系统已开启（充电时激活）';
-        AppStorage.setOrCreate('liveViewStatusText', this.liveViewStatusText);
+      if (this.liveViewActive || this.liveViewStopPending) {
+        this.liveViewStopPending = true;
+        this.pendingStopSnap = snap;
+        await this.executePendingStopLocked(gen, snap);
       }
     });
   }
 
   async stopAllLiveViews(snap: SnapshotData): Promise<void> {
-    this.liveViewGen++;
+    const gen = ++this.liveViewGen;
+    this.liveViewStopPending = true;
+    this.pendingStopSnap = snap;
+    this.liveViewStopRetryAttempts = 0;
+    this.clearStopRetryTimer();
     await this.enqueueLiveViewOp(async () => {
-      const wa = await this.buildClickWantAgent();
-      const lv = this.buildChargingLiveView(snap, wa, false);
-      try {
-        await liveViewManager.stopLiveView(lv);
-      } catch (_e) {
-      }
-      this.liveViewActive = false;
-      this.liveViewStatusText = '系统已开启（充电时激活）';
-      AppStorage.setOrCreate('liveViewStatusText', this.liveViewStatusText);
+      await this.executePendingStopLocked(gen, snap);
     });
   }
 
@@ -483,20 +621,32 @@ export class HuaweiFeatures {
         if (gen !== this.liveViewGen) {
           return '已取消实况窗预览';
         }
-        const lv = this.buildChargingLiveView(snap, wa, true);
+        const lv = this.buildChargingLiveView(snap, wa, true, false);
         if (this.liveViewActive) {
           await liveViewManager.updateLiveView(lv);
         } else {
           await liveViewManager.startLiveView(lv);
         }
+        this.liveViewActive = true;
         if (gen !== this.liveViewGen) {
-          try {
-            await liveViewManager.stopLiveView(lv);
-          } catch (_stopErr) {
+          const stopped = await this.performStopLiveView(new SnapshotData());
+          if (stopped) {
+            this.liveViewActive = false;
+            this.liveViewStopPending = false;
+            this.liveViewStopRetryAttempts = 0;
+            this.pendingStopSnap = undefined;
+            this.clearStopRetryTimer();
+          } else {
+            this.liveViewStopPending = true;
+            this.pendingStopSnap = new SnapshotData();
+            this.scheduleStopRetry(this.liveViewGen);
           }
           return '已取消实况窗预览';
         }
-        this.liveViewActive = true;
+        this.liveViewStopPending = false;
+        this.liveViewStopRetryAttempts = 0;
+        this.pendingStopSnap = undefined;
+        this.clearStopRetryTimer();
         this.liveViewBlockedByEntitlement = false;
         this.liveViewStatusText = '预览已发送至实况窗';
         AppStorage.setOrCreate('liveViewStatusText', this.liveViewStatusText);

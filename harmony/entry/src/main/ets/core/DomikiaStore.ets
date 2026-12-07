@@ -116,8 +116,12 @@ export class DomikiaStore implements StreamListener {
   private wsTaskPromise: Promise<void> | undefined = undefined;
   private refreshPromise: Promise<boolean> | undefined = undefined;
   private bootstrapPromise: Promise<void> | undefined = undefined;
+  private mainInitialized: boolean = false;
   private widgetGen: number = 0;
   private widgetChain: Promise<void> = Promise.resolve();
+  private widgetRetryTimerId: number = -1;
+  private widgetRetryAttempts: number = 0;
+  private widgetSanitizePending: boolean = false;
 
   private wsConnected: boolean = false;
   private loading: boolean = false;
@@ -156,9 +160,10 @@ export class DomikiaStore implements StreamListener {
   }
 
   init(context: common.Context): void {
-    if (this.prefs !== undefined) {
+    if (this.mainInitialized) {
       return;
     }
+    this.mainInitialized = true;
     this.ctx = context;
     const opts: preferences.Options = { name: PREF_NAME };
     this.prefs = preferences.getPreferencesSync(context, opts);
@@ -209,6 +214,64 @@ export class DomikiaStore implements StreamListener {
     AppStorage.setOrCreate('domikiaDemoMode', this.demoMode);
     AppStorage.setOrCreate('domikiaAllowInsecureLanHttp', this.allowInsecureLanHttp);
     this.bump();
+  }
+
+  initForFormExtension(context: common.Context): void {
+    if (this.mainInitialized) {
+      return;
+    }
+    this.ctx = context;
+    const opts: preferences.Options = { name: PREF_NAME };
+    try {
+      preferences.removePreferencesFromCacheSync(context, opts);
+    } catch (_e) {
+    }
+    this.prefs = preferences.getPreferencesSync(context, opts);
+    this.demoMode = (this.prefs.getSync('demoMode', 'false') as string) === 'true';
+    this.deviceId = this.prefs.getSync('deviceId', '') as string;
+    this.refreshToken = readSecureToken(SECURE_REFRESH_TOKEN_KEY);
+    const formRaw = this.prefs.getSync('formIds', '[]') as string;
+    try {
+      const parsedForms = JSON.parse(formRaw) as Array<string>;
+      if (Array.isArray(parsedForms)) {
+        this.formIds = parsedForms;
+      }
+    } catch (_e) {
+      this.formIds = [];
+    }
+    if (this.demoMode) {
+      this.rawSnapshotObj = undefined;
+      this.snapshot = new SnapshotData();
+      this.demoSnapshot = buildDemoSnapshot();
+      return;
+    }
+    if (!this.isPaired()) {
+      this.rawSnapshotObj = undefined;
+      this.snapshot = new SnapshotData();
+      return;
+    }
+    const cachedSnap = this.prefs.getSync('cachedSnapshotJson', '') as string;
+    if (cachedSnap.length > 0) {
+      try {
+        this.rawSnapshotObj = JSON.parse(cachedSnap) as Record<string, Object>;
+        this.snapshot = parseSnapshotJson(cachedSnap);
+      } catch (_e) {
+        this.rawSnapshotObj = undefined;
+        this.snapshot = new SnapshotData();
+      }
+    } else {
+      this.rawSnapshotObj = undefined;
+      this.snapshot = new SnapshotData();
+    }
+  }
+
+  requestFormUpdate(context: common.Context, formId: string): void {
+    this.initForFormExtension(context);
+    if (formId.length > 0 && this.formIds.indexOf(formId) < 0) {
+      this.formIds.push(formId);
+      this.savePref('formIds', JSON.stringify(this.formIds));
+    }
+    this.pushWidgetUpdate(false);
   }
 
   private loadLiveCachesFromPrefs(): void {
@@ -352,10 +415,17 @@ export class DomikiaStore implements StreamListener {
       this.completedActionLabel = '';
       this.demoSnapshot = buildDemoSnapshot();
       this.statusBanner = '已开启演示模式（已拦截真实控制）';
-      this.pushWidgetUpdate();
-      HuaweiFeatures.getInstance().stopAllLiveViews(this.getSnapshot()).catch(() => {});
+      this.widgetSanitizePending = true;
+      this.widgetRetryAttempts = 0;
+      this.pushWidgetUpdate(true);
+      HuaweiFeatures.getInstance().stopAllLiveViews(new SnapshotData()).catch(() => {});
     } else {
+      this.widgetSanitizePending = false;
+      this.widgetRetryAttempts = 0;
+      this.clearWidgetRetryTimer();
       this.loadLiveCachesFromPrefs();
+      this.pushWidgetUpdate(true);
+      HuaweiFeatures.getInstance().stopAllLiveViews(new SnapshotData()).catch(() => {});
       this.statusBanner = '已恢复实时车辆数据';
     }
     this.lastError = '';
@@ -523,7 +593,7 @@ export class DomikiaStore implements StreamListener {
   }
 
   buildWidgetPayload(): Record<string, Object> {
-    const snap = this.getSnapshot();
+    const snap = this.demoMode ? this.demoSnapshot : (this.isPaired() ? this.snapshot : new SnapshotData());
     const v = snap.vehicle;
     const c = snap.charger;
     const e = snap.energy;
@@ -554,36 +624,110 @@ export class DomikiaStore implements StreamListener {
     return widgetObj;
   }
 
-  private async updateOneFormWithRetry(formId: string, binding: formBindingData.FormBindingData, gen: number): Promise<void> {
-    if (gen !== this.widgetGen) {
+  private clearWidgetRetryTimer(): void {
+    if (this.widgetRetryTimerId >= 0) {
+      clearTimeout(this.widgetRetryTimerId);
+      this.widgetRetryTimerId = -1;
+    }
+  }
+
+  cleanupWidgetTimers(): void {
+    this.clearWidgetRetryTimer();
+  }
+
+  private scheduleWidgetSanitizeRetry(gen: number): void {
+    const delays = [1500, 3000, 6000, 12000];
+    if (this.widgetRetryAttempts >= delays.length) {
       return;
+    }
+    const waitMs = delays[this.widgetRetryAttempts];
+    this.widgetRetryAttempts++;
+    this.clearWidgetRetryTimer();
+    this.widgetRetryTimerId = setTimeout(() => {
+      this.widgetRetryTimerId = -1;
+      if (gen !== this.widgetGen || (!this.demoMode && this.isPaired()) || !this.widgetSanitizePending) {
+        return;
+      }
+      this.pushWidgetUpdate(false);
+    }, waitMs);
+  }
+
+  retryPendingWidgetSanitize(): void {
+    if (!this.widgetSanitizePending || (!this.demoMode && this.isPaired())) {
+      return;
+    }
+    this.widgetRetryAttempts = 0;
+    this.clearWidgetRetryTimer();
+    this.pushWidgetUpdate(false);
+  }
+
+  private async updateOneFormWithRetry(formId: string, binding: formBindingData.FormBindingData, gen: number): Promise<boolean> {
+    if (gen !== this.widgetGen) {
+      return true;
     }
     try {
       await formProvider.updateForm(formId, binding);
+      return true;
     } catch (_firstErr) {
       if (gen !== this.widgetGen) {
-        return;
+        return true;
       }
       try {
         await formProvider.updateForm(formId, binding);
+        return true;
       } catch (e) {
         hilog.error(0x0001, 'Domikia', 'updateForm failed: %{private}s', `${(e as Error).message ?? e}`);
+        return false;
       }
     }
   }
 
-  private pushWidgetUpdate(): void {
+  private pushWidgetUpdate(flushPrefsFirst: boolean = false): void {
     const gen = ++this.widgetGen;
+    this.clearWidgetRetryTimer();
     this.widgetChain = this.widgetChain.then(async () => {
-      if (gen !== this.widgetGen || this.formIds.length === 0) {
+      if (gen !== this.widgetGen) {
         return;
       }
-      const binding = formBindingData.createFormBindingData(this.buildWidgetPayload());
-      for (let i = 0; i < this.formIds.length; i++) {
+      if (flushPrefsFirst) {
+        await this.flushPrefs().catch(() => {});
         if (gen !== this.widgetGen) {
           return;
         }
-        await this.updateOneFormWithRetry(this.formIds[i], binding, gen);
+      }
+      if (!this.mainInitialized && this.ctx !== undefined) {
+        this.initForFormExtension(this.ctx);
+      }
+      const ids = this.formIds.slice();
+      if (ids.length === 0) {
+        if (this.demoMode || !this.isPaired()) {
+          this.widgetSanitizePending = false;
+          this.widgetRetryAttempts = 0;
+        }
+        return;
+      }
+      const binding = formBindingData.createFormBindingData(this.buildWidgetPayload());
+      let anyFailed = false;
+      for (let i = 0; i < ids.length; i++) {
+        if (gen !== this.widgetGen) {
+          return;
+        }
+        const ok = await this.updateOneFormWithRetry(ids[i], binding, gen);
+        if (!ok) {
+          anyFailed = true;
+        }
+      }
+      if (gen !== this.widgetGen) {
+        return;
+      }
+      if (!anyFailed) {
+        this.widgetRetryAttempts = 0;
+        if (this.demoMode || !this.isPaired()) {
+          this.widgetSanitizePending = false;
+        }
+      } else if (this.demoMode || !this.isPaired()) {
+        this.widgetSanitizePending = true;
+        this.scheduleWidgetSanitizeRetry(gen);
       }
     }).catch(() => {});
   }
@@ -805,8 +949,10 @@ export class DomikiaStore implements StreamListener {
       } catch (_e) {
       }
     }
-    this.pushWidgetUpdate();
-    HuaweiFeatures.getInstance().stopAllLiveViews(this.getSnapshot()).catch(() => {});
+    this.widgetSanitizePending = true;
+    this.widgetRetryAttempts = 0;
+    this.pushWidgetUpdate(true);
+    HuaweiFeatures.getInstance().stopAllLiveViews(new SnapshotData()).catch(() => {});
     this.bump();
   }
 

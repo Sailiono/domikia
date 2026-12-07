@@ -1,11 +1,11 @@
-import { formBindingData, FormExtensionAbility, formInfo, formProvider } from '@kit.FormKit';
+import { formBindingData, FormExtensionAbility, formInfo } from '@kit.FormKit';
 import { Want } from '@kit.AbilityKit';
 import { DomikiaStore } from '../core/DomikiaStore';
 
 export default class DomikiaFormAbility extends FormExtensionAbility {
   onAddForm(want: Want): formBindingData.FormBindingData {
     const store = DomikiaStore.getInstance();
-    store.init(this.context);
+    store.initForFormExtension(this.context);
     if (want.parameters !== undefined) {
       const fid = want.parameters[formInfo.FormParam.IDENTITY_KEY] as string;
       if (typeof fid === 'string' && fid.length > 0) {
@@ -16,18 +16,16 @@ export default class DomikiaFormAbility extends FormExtensionAbility {
   }
 
   onUpdateForm(formId: string): void {
-    const store = DomikiaStore.getInstance();
-    store.init(this.context);
-    formProvider.updateForm(formId, formBindingData.createFormBindingData(store.buildWidgetPayload())).catch(() => {});
+    DomikiaStore.getInstance().requestFormUpdate(this.context, formId);
   }
 
   onFormEvent(formId: string, _message: string): void {
-    const store = DomikiaStore.getInstance();
-    store.init(this.context);
-    formProvider.updateForm(formId, formBindingData.createFormBindingData(store.buildWidgetPayload())).catch(() => {});
+    DomikiaStore.getInstance().requestFormUpdate(this.context, formId);
   }
 
   onRemoveForm(formId: string): void {
-    DomikiaStore.getInstance().unregisterFormId(formId);
+    const store = DomikiaStore.getInstance();
+    store.initForFormExtension(this.context);
+    store.unregisterFormId(formId);
   }
 }

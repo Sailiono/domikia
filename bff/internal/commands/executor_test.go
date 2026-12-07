@@ -2464,11 +2464,12 @@ func TestGuestAllowRequiresConfirmedPluggedConnection(t *testing.T) {
 	haCases := []struct {
 		name     string
 		plugged  string
-		status   int
+		status   any
 		wantCode string
 	}{
 		{name: "ha_unplugged", plugged: "off", status: 101, wantCode: "invalid_charger_state"},
 		{name: "ha_conflicting_plugged", plugged: "on", status: 101, wantCode: "charger_state_unknown"},
+		{name: "ha_fractional_status_code", plugged: "unavailable", status: 102.5, wantCode: "charger_state_unknown"},
 	}
 	for _, tc := range haCases {
 		haEng.OnEntitySnapshot(map[string]ha.EntityState{

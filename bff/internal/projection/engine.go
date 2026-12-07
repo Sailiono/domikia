@@ -846,11 +846,15 @@ func (e *Engine) projectChargerLocked() projectedModule {
 
 	st := e.raw[ch.Status]
 	statusCodeVal := numAttrOrNil(st.Attributes["status_code"])
-	statusCode := int(derefFloatOrZero(statusCodeVal))
+	isExactInt := statusCodeVal != nil && math.Trunc(*statusCodeVal) == *statusCodeVal
+	statusCode := 0
+	if isExactInt {
+		statusCode = int(*statusCodeVal)
+	}
 	statusDesc := nonEmptyOrDefault(st.State, "未知")
 	pluggedState := strings.TrimSpace(e.raw[ch.Plugged].State)
 	chargingState := strings.TrimSpace(e.raw[ch.Charging].State)
-	hasStatusCode := statusCodeVal != nil && (statusCode == 101 || statusCode == 102 || statusCode == 104 || statusCode == 201)
+	hasStatusCode := isExactInt && (statusCode == 101 || statusCode == 102 || statusCode == 104 || statusCode == 201)
 	statusPlugged := statusCode != 101
 	statusCharging := statusCode == 104
 

@@ -76,6 +76,8 @@ export default class EntryAbility extends UIAbility {
       this.metricsTimerId = -1;
     }
     HuaweiFeatures.getInstance().stopMotionAwareness();
+    HuaweiFeatures.getInstance().cleanupLiveViewTimers();
+    DomikiaStore.getInstance().cleanupWidgetTimers();
     DomikiaStore.getInstance().closeStream();
     this.unregisterListeners();
   }
@@ -119,6 +121,8 @@ export default class EntryAbility extends UIAbility {
     HuaweiFeatures.getInstance().syncSystemColorMode(this.context.config.colorMode);
     this.syncWindowTheme();
     this.syncWindowMetrics();
+    DomikiaStore.getInstance().retryPendingWidgetSanitize();
+    HuaweiFeatures.getInstance().retryPendingLiveViewStop();
     DomikiaStore.getInstance().bootstrap().catch(() => {});
     HuaweiFeatures.getInstance().startMotionAwareness();
   }
