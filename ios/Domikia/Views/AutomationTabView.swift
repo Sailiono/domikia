@@ -65,6 +65,30 @@ struct AutomationTabView: View {
     @State private var editActionKeys: [String] = ["prepare_on"]
     @State private var initializedEditor = false
 
+    private func resetEditorForCurrentMode() {
+        editorPresented = false
+        if let first = store.automations.first {
+            loadRuleIntoEditor(first, openSheet: false)
+            initializedEditor = true
+            return
+        }
+        editorIsNew = true
+        editId = ""
+        editName = ""
+        editDesc = ""
+        editCategory = "linkage"
+        editEnabled = false
+        editTrigKind = "schedule"
+        editTrigTime = "07:40"
+        editTrigZone = "away"
+        editTrigTemp = 8
+        editTrigSoc = 30
+        editCooldown = 1800
+        editCondKinds = []
+        editActionKeys = ["prepare_on"]
+        initializedEditor = false
+    }
+
     private func startNewRule() {
         editorIsNew = true
         editId = ""
@@ -233,6 +257,17 @@ struct AutomationTabView: View {
             if !initializedEditor, let first = store.automations.first {
                 loadRuleIntoEditor(first, openSheet: false)
                 initializedEditor = true
+            }
+        }
+        .onChange(of: store.demoMode) { _, _ in
+            resetEditorForCurrentMode()
+        }
+        .onChange(of: store.isPaired) { _, _ in
+            resetEditorForCurrentMode()
+        }
+        .onChange(of: store.automations.map(\.id)) { _, ids in
+            if !editorIsNew, !editId.isEmpty, !ids.contains(editId) {
+                resetEditorForCurrentMode()
             }
         }
         .sheet(isPresented: $editorPresented) {

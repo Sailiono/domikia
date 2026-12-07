@@ -212,6 +212,12 @@ struct RootTabView: View {
         .onChange(of: store.toastSeq) { _, seq in
             handleToastChange(seq: seq)
         }
+        .onChange(of: store.demoMode) { _, _ in
+            l3Prompt = nil
+        }
+        .onChange(of: store.isPaired) { _, _ in
+            l3Prompt = nil
+        }
     }
 
     private var floatingHeaderOverlay: some View {

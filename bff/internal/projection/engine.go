@@ -71,6 +71,7 @@ type Subscriber struct {
 	DeviceID string
 	Modules  map[string]bool
 	Ch       chan StreamFrame
+	Done     chan struct{}
 }
 
 // Engine holds trimmed entity state, projects strong-typed DTO modules, and emits coalesced patches.
@@ -408,6 +409,7 @@ func (e *Engine) Subscribe(id, deviceID string, modules []string, cursors map[st
 		DeviceID: deviceID,
 		Modules:  modSet,
 		Ch:       make(chan StreamFrame, 64),
+		Done:     make(chan struct{}),
 	}
 
 	e.mu.Lock()
@@ -443,6 +445,7 @@ func (e *Engine) Unsubscribe(id string) {
 	sub, ok := e.subs[id]
 	if ok {
 		delete(e.subs, id)
+		close(sub.Done)
 		close(sub.Ch)
 	}
 	e.mu.Unlock()
@@ -454,6 +457,7 @@ func (e *Engine) EvictDevice(deviceID string) {
 	for id, sub := range e.subs {
 		if sub.DeviceID == deviceID {
 			delete(e.subs, id)
+			close(sub.Done)
 			close(sub.Ch)
 		}
 	}
@@ -464,6 +468,7 @@ func (e *Engine) CloseAllStreams() {
 	defer e.mu.Unlock()
 	for id, sub := range e.subs {
 		delete(e.subs, id)
+		close(sub.Done)
 		close(sub.Ch)
 	}
 }
@@ -489,6 +494,7 @@ func (e *Engine) BroadcastCommandUpdate(deviceID string, rec store.CommandRecord
 			case sub.Ch <- StreamFrame{Type: "resync_required", TS: now, Epoch: e.epoch, Reason: "slow_consumer"}:
 			default:
 				delete(e.subs, id)
+				close(sub.Done)
 				close(sub.Ch)
 			}
 		}
@@ -768,10 +774,30 @@ func (e *Engine) projectChargerLocked() projectedModule {
 
 	if e.directCharger != nil {
 		dc := e.directCharger
+		hasStatusCode := dc.StatusCode == 101 || dc.StatusCode == 102 || dc.StatusCode == 104 || dc.StatusCode == 201
+		statusPlugged := dc.StatusCode != 101
+		statusCharging := dc.StatusCode == 104
+
 		pluggedKnown := dc.Connected && dc.Plugged != nil
 		plugged := dc.Plugged != nil && *dc.Plugged
+		if pluggedKnown && hasStatusCode && plugged != statusPlugged {
+			pluggedKnown = false
+			plugged = false
+		}
+
 		chargingKnown := dc.Connected && dc.Charging != nil
 		charging := dc.Charging != nil && *dc.Charging
+		if chargingKnown && hasStatusCode && charging != statusCharging {
+			chargingKnown = false
+			charging = false
+		}
+
+		if chargingKnown && charging && pluggedKnown && !plugged {
+			pluggedKnown = false
+			plugged = false
+			chargingKnown = false
+			charging = false
+		}
 		var powerW any = nil
 		if dc.PowerKw != nil {
 			powerW = int64(math.Round(*dc.PowerKw * 1000))
@@ -824,12 +850,48 @@ func (e *Engine) projectChargerLocked() projectedModule {
 	statusDesc := nonEmptyOrDefault(st.State, "未知")
 	pluggedState := strings.TrimSpace(e.raw[ch.Plugged].State)
 	chargingState := strings.TrimSpace(e.raw[ch.Charging].State)
-	plugged := pluggedState == "on" || statusCode == 102 || statusCode == 104 || statusCode == 201
-	charging := chargingState == "on" || statusCode == 104
-	pluggedKnown := pluggedState == "on" || pluggedState == "off" ||
-		(statusCodeVal != nil && (statusCode == 101 || statusCode == 102 || statusCode == 104 || statusCode == 201))
-	chargingKnown := chargingState == "on" || chargingState == "off" ||
-		(statusCodeVal != nil && (statusCode == 101 || statusCode == 102 || statusCode == 104 || statusCode == 201))
+	hasStatusCode := statusCodeVal != nil && (statusCode == 101 || statusCode == 102 || statusCode == 104 || statusCode == 201)
+	statusPlugged := statusCode != 101
+	statusCharging := statusCode == 104
+
+	hasPlugSensor := pluggedState == "on" || pluggedState == "off"
+	sensorPlugged := pluggedState == "on"
+	var plugged, pluggedKnown bool
+	if hasPlugSensor && hasStatusCode {
+		if sensorPlugged == statusPlugged {
+			pluggedKnown = true
+			plugged = sensorPlugged
+		}
+	} else if hasPlugSensor {
+		pluggedKnown = true
+		plugged = sensorPlugged
+	} else if hasStatusCode {
+		pluggedKnown = true
+		plugged = statusPlugged
+	}
+
+	hasChargeSwitch := chargingState == "on" || chargingState == "off"
+	switchCharging := chargingState == "on"
+	var charging, chargingKnown bool
+	if hasChargeSwitch && hasStatusCode {
+		if switchCharging == statusCharging {
+			chargingKnown = true
+			charging = switchCharging
+		}
+	} else if hasChargeSwitch {
+		chargingKnown = true
+		charging = switchCharging
+	} else if hasStatusCode {
+		chargingKnown = true
+		charging = statusCharging
+	}
+
+	if chargingKnown && charging && pluggedKnown && !plugged {
+		pluggedKnown = false
+		plugged = false
+		chargingKnown = false
+		charging = false
+	}
 
 	targetSoc := derefFloat(numAttrOrState(e.raw[ch.TargetSOC]))
 
@@ -1244,6 +1306,7 @@ func (e *Engine) dispatchPatchLocked(p PatchRecord) {
 			case sub.Ch <- StreamFrame{Type: "resync_required", TS: now, Epoch: e.epoch, Module: p.Module, Reason: "slow_consumer"}:
 			default:
 				delete(e.subs, id)
+				close(sub.Done)
 				close(sub.Ch)
 			}
 		}

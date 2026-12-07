@@ -596,7 +596,7 @@ export class ApiClient {
   }
 
   isSessionRevokedCode(code: string): boolean {
-    return code === 'device_revoked' || code === 'token_reuse_revoked' || code === 'refresh_failed';
+    return code === 'device_revoked' || code === 'token_reuse_revoked' || code === 'session_revoked' || code === 'refresh_failed';
   }
 
   parseOkBool(rec: Record<string, Object> | undefined): boolean {

@@ -18,6 +18,7 @@ var (
 	ErrNotFound                  = errors.New("not found")
 	ErrPairingInvalid            = errors.New("pairing code invalid or expired")
 	ErrDeviceRevoked             = errors.New("device revoked")
+	ErrSessionRevoked            = errors.New("session revoked")
 	ErrTokenInvalid              = errors.New("refresh token invalid or expired")
 	ErrTokenReuse                = errors.New("refresh token reuse detected")
 	ErrChallengeInvalid          = errors.New("challenge invalid, expired, or mismatched")
@@ -956,10 +957,10 @@ func (s *Store) LookupCommandByIdempotencyKey(deviceID, idemKey string) (Command
 	return existing, true, nil
 }
 
-// ConsumeChallengeAndReserveCommand handles idempotency lookup, active-device check, optional L3 challenge consumption, and initial command insertion inside one transaction.
+// ConsumeChallengeAndReserveCommand handles idempotency lookup, active-device/family check, optional L3 challenge consumption, and initial command insertion inside one transaction.
 func (s *Store) ConsumeChallengeAndReserveCommand(
 	cmd CommandRecord,
-	challengeID string,
+	challengeID, sessionFamilyID string,
 	verifySig func(ch ChallengeRecord) error,
 ) (CommandRecord, bool, error) {
 	tx, err := s.db.Begin()
@@ -972,6 +973,22 @@ func (s *Store) ConsumeChallengeAndReserveCommand(
 	var actionKeyPolicy string
 	if err := tx.QueryRow(`SELECT revoked_at, action_key_policy FROM devices WHERE id = ?`, cmd.DeviceID).Scan(&revokedAt, &actionKeyPolicy); err != nil || revokedAt > 0 {
 		return CommandRecord{}, false, ErrDeviceRevoked
+	}
+	if sessionFamilyID != "" {
+		var revokedCount, activeCount int
+		if err := tx.QueryRow(
+			`SELECT
+				COALESCE(SUM(CASE WHEN revoked_at > 0 THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN revoked_at = 0 AND consumed_at = 0 AND expires_at >= ? THEN 1 ELSE 0 END), 0)
+			 FROM refresh_tokens
+			 WHERE device_id = ? AND family_id = ?`,
+			cmd.CreatedAt, cmd.DeviceID, sessionFamilyID,
+		).Scan(&revokedCount, &activeCount); err != nil {
+			return CommandRecord{}, false, err
+		}
+		if revokedCount > 0 || activeCount == 0 {
+			return CommandRecord{}, false, ErrSessionRevoked
+		}
 	}
 	if verifySig != nil && actionKeyPolicy != "biometric_v2" {
 		return CommandRecord{}, false, ErrActionKeyConflict

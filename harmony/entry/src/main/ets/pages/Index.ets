@@ -229,6 +229,8 @@ struct Index {
   }
 
   private syncViewState(): void {
+    const prevDemo = this.demoMode;
+    const prevPaired = this.paired;
     this.paired = this.store.isPaired();
     this.pathLabel = this.store.getPathLabel();
     this.pathLatency = this.store.getPathLatencyMs();
@@ -240,6 +242,16 @@ struct Index {
     this.loading = this.store.isLoading();
     this.busyAction = this.store.isBusyAction();
     this.demoMode = this.store.isDemoMode();
+    if (this.demoMode !== prevDemo || this.paired !== prevPaired) {
+      this.showL3Modal = false;
+      this.l3Title = '';
+      this.l3Desc = '';
+      this.l3Resource = '';
+      this.l3Action = '';
+      this.l3Params = '{}';
+      this.l3ExpectedRev = 0;
+      this.l3PlugCycleId = '';
+    }
     this.pendingActionKey = this.store.getPendingActionKey();
     this.pendingActionLabel = this.store.getPendingActionLabel();
     this.completedActionLabel = this.store.getCompletedActionLabel();

@@ -101,6 +101,7 @@ type ChallengeRequest struct {
 	ExpectedControlRev int64          `json:"expectedControlRev"`
 	PlugCycleID        string         `json:"plugCycleId"`
 	IdempotencyKey     string         `json:"idempotencyKey"`
+	SessionFamilyID    string         `json:"-"`
 }
 
 type ExecuteRequest struct {
@@ -112,6 +113,7 @@ type ExecuteRequest struct {
 	IdempotencyKey     string         `json:"idempotencyKey"`
 	ChallengeID        string         `json:"challengeId"`
 	Signature          string         `json:"signature"`
+	SessionFamilyID    string         `json:"-"`
 }
 
 type haCall struct {
@@ -864,6 +866,15 @@ func (e *Executor) CreateChallenge(dev store.Device, req ChallengeRequest) (stor
 	if err != nil {
 		return store.ChallengeRecord{}, &ActionError{HTTPStatus: http.StatusUnauthorized, Code: "device_revoked", Message: "设备未授权或已被撤销"}
 	}
+	if req.SessionFamilyID != "" {
+		active, sErr := e.store.IsSessionFamilyActive(activeDev.ID, req.SessionFamilyID, e.nowFn())
+		if sErr != nil {
+			return store.ChallengeRecord{}, &ActionError{HTTPStatus: http.StatusServiceUnavailable, Code: "store_unavailable", Message: "会话状态校验暂时不可用"}
+		}
+		if !active {
+			return store.ChallengeRecord{}, &ActionError{HTTPStatus: http.StatusUnauthorized, Code: "session_revoked", Message: "会话已失效或已被撤销，请重新配对"}
+		}
+	}
 	if activeDev.ActionKeyPolicy != "biometric_v2" {
 		return store.ChallengeRecord{}, &ActionError{HTTPStatus: http.StatusForbidden, Code: "action_key_upgrade_required", Message: "高危操作需先升级为系统人脸/指纹硬件密钥"}
 	}
@@ -911,11 +922,20 @@ func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteReq
 	lk.Lock()
 	defer lk.Unlock()
 
-	// Re-check device active status inside the lock so revoked devices cannot dispatch queued actions.
+	// Re-check device active status and session family inside the lock so revoked devices/sessions cannot dispatch queued actions.
 	if activeDev, err := e.store.GetActiveDevice(dev.ID); err != nil {
 		return store.CommandRecord{}, &ActionError{HTTPStatus: http.StatusUnauthorized, Code: "device_revoked", Message: "设备未授权或已被撤销"}
 	} else {
 		dev = activeDev
+	}
+	if req.SessionFamilyID != "" {
+		active, sErr := e.store.IsSessionFamilyActive(dev.ID, req.SessionFamilyID, e.nowFn())
+		if sErr != nil {
+			return store.CommandRecord{}, &ActionError{HTTPStatus: http.StatusServiceUnavailable, Code: "store_unavailable", Message: "会话状态校验暂时不可用"}
+		}
+		if !active {
+			return store.CommandRecord{}, &ActionError{HTTPStatus: http.StatusUnauthorized, Code: "session_revoked", Message: "会话已失效或已被撤销，请重新配对"}
+		}
 	}
 
 	now := e.nowFn()
@@ -1012,7 +1032,7 @@ func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteReq
 		UpdatedAt:      now,
 	}
 
-	saved, replayed, err := e.store.ConsumeChallengeAndReserveCommand(rec, req.ChallengeID, verifySig)
+	saved, replayed, err := e.store.ConsumeChallengeAndReserveCommand(rec, req.ChallengeID, req.SessionFamilyID, verifySig)
 	if err != nil {
 		if errors.Is(err, store.ErrIdempotencyConflict) {
 			return store.CommandRecord{}, &ActionError{HTTPStatus: http.StatusConflict, Code: "idempotency_conflict", Message: "相同幂等键参数不一致"}
@@ -1027,6 +1047,9 @@ func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteReq
 		}
 		if errors.Is(err, store.ErrDeviceRevoked) {
 			return store.CommandRecord{}, &ActionError{HTTPStatus: http.StatusUnauthorized, Code: "device_revoked", Message: "设备未授权或已被撤销"}
+		}
+		if errors.Is(err, store.ErrSessionRevoked) {
+			return store.CommandRecord{}, &ActionError{HTTPStatus: http.StatusUnauthorized, Code: "session_revoked", Message: "会话已失效或已被撤销，请重新配对"}
 		}
 		return store.CommandRecord{}, &ActionError{HTTPStatus: http.StatusInternalServerError, Code: "store_error", Message: "指令入账失败"}
 	}

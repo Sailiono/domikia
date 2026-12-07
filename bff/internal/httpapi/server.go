@@ -481,7 +481,20 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, dev store.
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	go func() {
+		select {
+		case <-sub.Done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	for _, frame := range catchup {
+		select {
+		case <-sub.Done:
+			_ = conn.CloseNow()
+			return
+		default:
+		}
 		if s.nowFn() >= sess.ExpiresAt {
 			_ = conn.Close(websocket.StatusPolicyViolation, "token expired")
 			return
@@ -511,6 +524,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, dev store.
 		select {
 		case <-ctx.Done():
 			return
+		case <-sub.Done:
+			_ = conn.CloseNow()
+			return
 		case <-expTimer.C:
 			_ = conn.Close(websocket.StatusPolicyViolation, "token expired")
 			return
@@ -518,6 +534,12 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, dev store.
 			if !ok {
 				_ = conn.CloseNow()
 				return
+			}
+			select {
+			case <-sub.Done:
+				_ = conn.CloseNow()
+				return
+			default:
 			}
 			if s.nowFn() >= sess.ExpiresAt {
 				_ = conn.Close(websocket.StatusPolicyViolation, "token expired")
@@ -534,10 +556,16 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, dev store.
 }
 
 func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request, dev store.Device) {
+	sess, ok := authSessionFromContext(r.Context())
+	if !ok || sess.FamilyID == "" {
+		writeErr(w, http.StatusUnauthorized, "invalid_token", "访问令牌无效或已过期")
+		return
+	}
 	var req commands.ChallengeRequest
 	if !s.decodeJSON(w, r, &req) {
 		return
 	}
+	req.SessionFamilyID = sess.FamilyID
 	ch, err := s.executor.CreateChallenge(dev, req)
 	if err != nil {
 		s.writeCmdErr(w, err)
@@ -554,10 +582,16 @@ func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request, dev sto
 }
 
 func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request, dev store.Device) {
+	sess, ok := authSessionFromContext(r.Context())
+	if !ok || sess.FamilyID == "" {
+		writeErr(w, http.StatusUnauthorized, "invalid_token", "访问令牌无效或已过期")
+		return
+	}
 	var req commands.ExecuteRequest
 	if !s.decodeJSON(w, r, &req) {
 		return
 	}
+	req.SessionFamilyID = sess.FamilyID
 	rec, err := s.executor.Execute(r.Context(), dev, req)
 	if err != nil {
 		s.writeCmdErr(w, err)

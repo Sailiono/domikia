@@ -633,7 +633,7 @@ public final class ApiClient: @unchecked Sendable {
     }
 
     public func isSessionRevokedCode(_ code: String) -> Bool {
-        code == "device_revoked" || code == "token_reuse_revoked" || code == "refresh_failed"
+        code == "device_revoked" || code == "token_reuse_revoked" || code == "session_revoked" || code == "refresh_failed"
     }
 
     private func jsonEncodedString(_ value: String) -> String {

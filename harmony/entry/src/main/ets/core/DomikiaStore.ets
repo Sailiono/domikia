@@ -552,10 +552,16 @@ export class DomikiaStore implements StreamListener {
     return widgetObj;
   }
 
-  private async updateOneFormWithRetry(formId: string, binding: formBindingData.FormBindingData): Promise<void> {
+  private async updateOneFormWithRetry(formId: string, binding: formBindingData.FormBindingData, gen: number): Promise<void> {
+    if (gen !== this.widgetGen) {
+      return;
+    }
     try {
       await formProvider.updateForm(formId, binding);
     } catch (_firstErr) {
+      if (gen !== this.widgetGen) {
+        return;
+      }
       try {
         await formProvider.updateForm(formId, binding);
       } catch (e) {
@@ -575,7 +581,7 @@ export class DomikiaStore implements StreamListener {
         if (gen !== this.widgetGen) {
           return;
         }
-        await this.updateOneFormWithRetry(this.formIds[i], binding);
+        await this.updateOneFormWithRetry(this.formIds[i], binding, gen);
       }
     }).catch(() => {});
   }

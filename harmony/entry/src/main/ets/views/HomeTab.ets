@@ -101,7 +101,7 @@ export struct HomeTab {
   @Prop foldRevealProgress: number = 1.0;
   @Prop foldCreaseWidthVp: number = 20;
   @Prop isDark: boolean = true;
-  @Prop demoMode: boolean = false;
+  @Prop @Watch('onDemoModeChange') demoMode: boolean = false;
   @Prop topInsetVp: number = 90;
   @Prop bottomInsetVp: number = 148;
   @Prop activeHand: string = 'right';
@@ -136,6 +136,11 @@ export struct HomeTab {
       this.selectedTargetTemp = this.snapshot.vehicle.targetTempC;
       this.syncedTargetTemp = this.selectedTargetTemp;
     }
+  }
+
+  private onDemoModeChange(): void {
+    this.pendingConfirmAct = '';
+    this.expandedPanel = '';
   }
 
   private onExternalClimateTick(): void {

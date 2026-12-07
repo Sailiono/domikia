@@ -1759,3 +1759,162 @@ func TestGenericRoomStaleEntityEscalatesWhileHAConnected(t *testing.T) {
 		t.Fatalf("expected fresh front_door_cover cover_open to succeed at L1, err=%v res=%+v", err, res)
 	}
 }
+
+func TestQueuedCommandRejectedAfterSessionFamilyRevoked(t *testing.T) {
+	cfg := config.Config{
+		Resources: config.ResourcesConfig{
+			Charger: config.ChargerMapping{
+				ID: "charger.primary", Status: "sensor.chg_status", Plugged: "binary_sensor.chg_plugged", Charging: "switch.chg_charging", Mode: "select.chg_mode",
+			},
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	up := &fakeUpstream{}
+	exec := commands.NewExecutor(cfg, st, eng, up)
+
+	now := time.Now().Unix()
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	eng.OnUpstreamStatus(true)
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
+		"switch.chg_charging":       {EntityID: "switch.chg_charging", State: "off", LastUpdated: nowISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_fam"}, LastUpdated: nowISO},
+	})
+
+	code, _, err := st.CreatePairingCodeWithOptions("PhoneFam", time.Minute, true, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sessPub, jkt := newKeypair(t)
+	_, actPub, _ := newKeypair(t)
+	dev, err := st.RedeemPairingCodeWithPolicy(code, "ios", "PhoneFam", sessPub, actPub, jkt, "biometric_v2", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt1, famID, _, err := st.IssueRefreshToken(dev.ID, "", 24*time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := st.RotateRefreshToken(rt1, 24*time.Hour, now+1, nil); err != nil {
+		t.Fatalf("expected clean rotation: %v", err)
+	}
+	// Replay consumed rt1 to revoke the family while keeping the device record active
+	if _, _, _, err := st.RotateRefreshToken(rt1, 24*time.Hour, now+2, nil); err != store.ErrTokenReuse {
+		t.Fatalf("expected ErrTokenReuse on replay, got %v", err)
+	}
+
+	rev := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+	if _, err := exec.CreateChallenge(dev, commands.ChallengeRequest{
+		ResourceID: "charger.primary", ActionID: "guest_allow",
+		ExpectedControlRev: rev, PlugCycleID: "cyc_fam", IdempotencyKey: "idem-fam-chg", SessionFamilyID: famID,
+	}); err == nil {
+		t.Fatal("expected CreateChallenge after family revocation to fail")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != http.StatusUnauthorized || ae.Code != "session_revoked" {
+		t.Fatalf("expected 401 session_revoked on CreateChallenge, got %+v", ae)
+	}
+
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "start",
+		ExpectedControlRev: rev, PlugCycleID: "cyc_fam", IdempotencyKey: "idem-fam-exec", SessionFamilyID: famID,
+	}); err == nil {
+		t.Fatal("expected Execute after family revocation to fail")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != http.StatusUnauthorized || ae.Code != "session_revoked" {
+		t.Fatalf("expected 401 session_revoked on Execute, got %+v", ae)
+	}
+	if len(up.calls) != 0 {
+		t.Fatalf("expected 0 upstream calls after family revocation, got %v", up.calls)
+	}
+}
+
+func TestConflictingHAChargerReadingsFailClosed(t *testing.T) {
+	cfg := config.Config{
+		Resources: config.ResourcesConfig{
+			Charger: config.ChargerMapping{
+				ID: "charger.primary", Status: "sensor.chg_status", Plugged: "binary_sensor.chg_plugged", Charging: "switch.chg_charging",
+			},
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	up := &fakeUpstream{}
+	exec := commands.NewExecutor(cfg, st, eng, up)
+
+	now := time.Now().Unix()
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	code, _, _ := st.CreatePairingCodeWithOptions("PhoneConflict", time.Minute, false, now)
+	_, sessPub, jkt := newKeypair(t)
+	_, actPub, _ := newKeypair(t)
+	dev, _ := st.RedeemPairingCodeWithPolicy(code, "ios", "PhoneConflict", sessPub, actPub, jkt, "legacy", now)
+
+	eng.OnUpstreamStatus(true)
+
+	// 1. plugged=off contradicts status_code=102 (standby plugged)
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "off", LastUpdated: nowISO},
+		"switch.chg_charging":       {EntityID: "switch.chg_charging", State: "off", LastUpdated: nowISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_conflict_1"}, LastUpdated: nowISO},
+	})
+	mod := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+	if known, _ := mod.Data["pluggedKnown"].(bool); known {
+		t.Fatalf("expected conflicting plugged=off + status_code=102 to clear pluggedKnown, got %+v", mod.Data)
+	}
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "start",
+		ExpectedControlRev: mod.ControlRev, PlugCycleID: "cyc_conflict_1", IdempotencyKey: "idem-chg-conflict-1",
+	}); err == nil {
+		t.Fatal("expected start to fail closed on conflicting plugged sensor vs status_code")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != http.StatusPreconditionFailed || ae.Code != "charger_state_unknown" {
+		t.Fatalf("expected 412 charger_state_unknown, got %+v", ae)
+	}
+
+	// 2. charging=on contradicts status_code=102 (standby not charging)
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
+		"switch.chg_charging":       {EntityID: "switch.chg_charging", State: "on", LastUpdated: nowISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_conflict_2"}, LastUpdated: nowISO},
+	})
+	mod2 := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+	if known, _ := mod2.Data["chargingKnown"].(bool); known {
+		t.Fatalf("expected conflicting charging=on + status_code=102 to clear chargingKnown, got %+v", mod2.Data)
+	}
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "start",
+		ExpectedControlRev: mod2.ControlRev, PlugCycleID: "cyc_conflict_2", IdempotencyKey: "idem-chg-conflict-2",
+	}); err == nil {
+		t.Fatal("expected start to fail closed on conflicting charging switch vs status_code")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != http.StatusPreconditionFailed || ae.Code != "charger_state_unknown" {
+		t.Fatalf("expected 412 charger_state_unknown, got %+v", ae)
+	}
+
+	// 3. plugged=off contradicts charging=on when status_code is absent
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "off", LastUpdated: nowISO},
+		"switch.chg_charging":       {EntityID: "switch.chg_charging", State: "on", LastUpdated: nowISO},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "异常", Attributes: map[string]any{"plug_cycle_id": "cyc_conflict_3"}, LastUpdated: nowISO},
+	})
+	mod3 := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"]
+	if pk, _ := mod3.Data["pluggedKnown"].(bool); pk {
+		t.Fatalf("expected plugged=off + charging=on contradiction to clear pluggedKnown, got %+v", mod3.Data)
+	}
+	if ck, _ := mod3.Data["chargingKnown"].(bool); ck {
+		t.Fatalf("expected plugged=off + charging=on contradiction to clear chargingKnown, got %+v", mod3.Data)
+	}
+	if len(up.calls) != 0 {
+		t.Fatalf("expected 0 upstream calls on conflicting charger readings, got %v", up.calls)
+	}
+}

@@ -65,7 +65,7 @@ const CONDITION_OPTIONS: Array<CondOption> = [
 
 @Component
 export struct AutomationTab {
-  @Prop automations: Array<AutomationRule> = [];
+  @Prop @Watch('onAutomationsChange') automations: Array<AutomationRule> = [];
   @Prop automationRuns: Array<AutomationRun> = [];
   @Prop snapshot: SnapshotData = new SnapshotData();
   @Prop busyAction: boolean = false;
@@ -73,7 +73,7 @@ export struct AutomationTab {
   @Prop foldRevealProgress: number = 1.0;
   @Prop foldCreaseWidthVp: number = 20;
   @Prop isDark: boolean = true;
-  @Prop demoMode: boolean = false;
+  @Prop @Watch('onModeChange') demoMode: boolean = false;
   @Prop topInsetVp: number = 90;
   @Prop bottomInsetVp: number = 120;
 
@@ -108,6 +108,56 @@ export struct AutomationTab {
     if (!this.initializedEditor && this.automations.length > 0) {
       this.loadRuleIntoEditor(this.automations[0], false);
       this.initializedEditor = true;
+    }
+  }
+
+  private resetEditorForCurrentMode(): void {
+    this.editorOpen = false;
+    this.confirmRunRule = undefined;
+    if (this.automations.length > 0) {
+      this.loadRuleIntoEditor(this.automations[0], false);
+      this.initializedEditor = true;
+      return;
+    }
+    this.editorIsNew = true;
+    this.editId = '';
+    this.editName = '';
+    this.editDesc = '';
+    this.editCategory = 'linkage';
+    this.editEnabled = false;
+    this.editTrigKind = 'schedule';
+    this.editTrigTime = '07:40';
+    this.editTrigWeekdays = [1, 2, 3, 4, 5];
+    this.editTrigZone = 'away';
+    this.editTrigTemp = 8;
+    this.editTrigSoc = 30;
+    this.editCooldown = 1800;
+    this.editCondKinds = [];
+    this.editCondOutTemp = 8;
+    this.editCondCabTemp = 36;
+    this.editCondSoc = 85;
+    this.editActionKeys = ['prepare_on'];
+    this.initializedEditor = false;
+  }
+
+  private onModeChange(): void {
+    this.resetEditorForCurrentMode();
+  }
+
+  private onAutomationsChange(): void {
+    if (this.confirmRunRule !== undefined) {
+      const targetId = this.confirmRunRule.id;
+      if (!this.automations.some((r: AutomationRule) => r.id === targetId)) {
+        this.confirmRunRule = undefined;
+      }
+    }
+    if (!this.initializedEditor && this.automations.length > 0) {
+      this.loadRuleIntoEditor(this.automations[0], false);
+      this.initializedEditor = true;
+      return;
+    }
+    if (!this.editorIsNew && this.editId.length > 0 && !this.automations.some((r: AutomationRule) => r.id === this.editId)) {
+      this.resetEditorForCurrentMode();
     }
   }
 
