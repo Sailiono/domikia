@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -557,5 +558,105 @@ func TestRevokedRefreshFamilyBlocksReconnectAndStreamExpiresOnJWTExp(t *testing.
 	_, _, err = conn.Read(ctx)
 	if status := websocket.CloseStatus(err); status != websocket.StatusPolicyViolation {
 		t.Fatalf("expected WS server close with StatusPolicyViolation on JWT expiry, got status=%v err=%v", status, err)
+	}
+}
+
+func TestRefreshRateLimitResistsSharedProxyFloodAndTrustsDockerBridge(t *testing.T) {
+	cfg := config.Config{
+		Server: config.ServerConfig{
+			AppListen:       "127.0.0.1:8090",
+			AdminListen:     "127.0.0.1:8091",
+			PublicBaseURLs:  []string{"https://domikia.example.com"},
+			TrustedProxyIPs: []string{"127.0.0.1", "172.16.0.0/12"},
+			SQLitePath:      ":memory:",
+			ModelsDir:       t.TempDir(),
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	exec := commands.NewExecutor(cfg, st, eng, nil)
+	srv := httpapi.NewServer(cfg, st, eng, exec, []byte("0123456789abcdef0123456789abcdef"))
+
+	// 1. Traffic from Docker bridge gateway 172.18.0.1 is trusted, so XFF isolates buckets per real client IP
+	for i := 0; i < 10; i++ {
+		req := httptest.NewRequest(http.MethodPost, "https://domikia.example.com/v1/pair", strings.NewReader(`{"code":"bad"}`))
+		req.RemoteAddr = "172.18.0.1:44321"
+		req.Header.Set("X-Forwarded-For", "198.51.100.9")
+		rec := httptest.NewRecorder()
+		srv.AppHandler().ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			t.Fatalf("unexpected 429 on pair attempt %d before limit", i)
+		}
+	}
+	reqBlocked := httptest.NewRequest(http.MethodPost, "https://domikia.example.com/v1/pair", strings.NewReader(`{"code":"bad"}`))
+	reqBlocked.RemoteAddr = "172.18.0.1:44321"
+	reqBlocked.Header.Set("X-Forwarded-For", "198.51.100.9")
+	recBlocked := httptest.NewRecorder()
+	srv.AppHandler().ServeHTTP(recBlocked, reqBlocked)
+	if recBlocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on 11th /v1/pair from 198.51.100.9, got %d", recBlocked.Code)
+	}
+
+	reqOtherClient := httptest.NewRequest(http.MethodPost, "https://domikia.example.com/v1/pair", strings.NewReader(`{"code":"bad"}`))
+	reqOtherClient.RemoteAddr = "172.18.0.1:44321"
+	reqOtherClient.Header.Set("X-Forwarded-For", "198.51.100.10")
+	recOther := httptest.NewRecorder()
+	srv.AppHandler().ServeHTTP(recOther, reqOtherClient)
+	if recOther.Code == http.StatusTooManyRequests {
+		t.Fatalf("expected isolated bucket for 198.51.100.10 behind Docker bridge proxy, got 429")
+	}
+
+	// 2. Pair a real device and verify junk refresh flood from same untrusted IP cannot lock out valid token refresh
+	code, _, err := st.CreatePairingCodeWithOptions("Phone", time.Minute, false, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, jwk, sessPub := makeP256KeyAndJWK(t)
+	_, _, actPub := makeP256KeyAndJWK(t)
+	pairBody, _ := json.Marshal(map[string]string{
+		"code": code, "name": "Phone", "platform": "ios", "sessionPub": sessPub, "actionPub": actPub,
+	})
+	pairReq := httptest.NewRequest(http.MethodPost, "https://domikia.example.com/v1/pair", bytes.NewReader(pairBody))
+	pairReq.RemoteAddr = "172.18.0.1:44321"
+	pairReq.Header.Set("X-Forwarded-For", "198.51.100.11")
+	pairReq.Header.Set("DPoP", makeDPoPProof(t, priv, jwk, http.MethodPost, "https://domikia.example.com/v1/pair", ""))
+	pairRec := httptest.NewRecorder()
+	srv.AppHandler().ServeHTTP(pairRec, pairReq)
+	if pairRec.Code != http.StatusOK {
+		t.Fatalf("pair failed: %d %s", pairRec.Code, pairRec.Body.String())
+	}
+	var pairOut struct {
+		RefreshToken string `json:"refreshToken"`
+	}
+	_ = json.Unmarshal(pairRec.Body.Bytes(), &pairOut)
+
+	sharedAttackerIP := "203.0.113.55:12345"
+	for i := 0; i < 25; i++ {
+		badBody := `{"refreshToken":"rt_bogus_flood_` + strconv.Itoa(i) + `"}`
+		badReq := httptest.NewRequest(http.MethodPost, "https://domikia.example.com/v1/session/refresh", strings.NewReader(badBody))
+		badReq.RemoteAddr = sharedAttackerIP
+		badReq.Header.Set("DPoP", "invalid-proof")
+		badRec := httptest.NewRecorder()
+		srv.AppHandler().ServeHTTP(badRec, badReq)
+		if i >= 20 && badRec.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected junk refresh flood attempt %d to return 429, got %d", i, badRec.Code)
+		}
+	}
+
+	validBody, _ := json.Marshal(map[string]string{"refreshToken": pairOut.RefreshToken})
+	validReq := httptest.NewRequest(http.MethodPost, "https://domikia.example.com/v1/session/refresh", bytes.NewReader(validBody))
+	validReq.RemoteAddr = sharedAttackerIP
+	validReq.Header.Set("DPoP", makeDPoPProof(t, priv, jwk, http.MethodPost, "https://domikia.example.com/v1/session/refresh", ""))
+	validRec := httptest.NewRecorder()
+	srv.AppHandler().ServeHTTP(validRec, validReq)
+	if validRec.Code != http.StatusOK {
+		t.Fatalf("valid paired token refresh behind flooded IP must still succeed, got %d: %s", validRec.Code, validRec.Body.String())
 	}
 }

@@ -101,7 +101,7 @@ func TestPairingRefreshReuseRevocationAndL1toL3CommandFlow(t *testing.T) {
 			},
 			Charger: config.ChargerMapping{
 				ID: "charger.primary", Status: "sensor.chg_status", Plugged: "binary_sensor.chg_plugged", Charging: "switch.chg_charging",
-				GuestAllow: "switch.chg_guest_allow", GuestLimit: "number.chg_guest_limit", TargetSOC: "number.chg_target_soc",
+				GuestAllow: "switch.chg_guest_allow", GuestLimit: "number.chg_guest_limit", GuestAllowScript: "script.chg_guest_allow", TargetSOC: "number.chg_target_soc",
 			},
 			Entertainment: config.EntertainmentMapping{PCScript: "script.home_pc_smart_toggle"},
 		},
@@ -332,6 +332,14 @@ func TestPairingRefreshReuseRevocationAndL1toL3CommandFlow(t *testing.T) {
 		t.Fatalf("L3 with valid signature failed: %d", rGuest.StatusCode)
 	}
 	_ = rGuest.Body.Close()
+	up.mu.Lock()
+	guestCall := up.calls[len(up.calls)-1]
+	up.mu.Unlock()
+	if !strings.HasPrefix(guestCall, "script.chg_guest_allow:") ||
+		!strings.Contains(guestCall, `"plug_cycle_id":"cyc1"`) ||
+		!strings.Contains(guestCall, `"guest_limit_entity":"number.chg_guest_limit"`) {
+		t.Fatalf("HA guest_allow must invoke single atomic script with plug_cycle_id and guest_limit_entity, got: %s", guestCall)
+	}
 
 	// Challenge cannot be reused for a new idempotency key
 	rChgReplay := doCmd(pairOut.AccessToken, map[string]any{
@@ -979,6 +987,33 @@ func TestVehicleParkingInterlockBoolStrictnessAndActionKeyRotation(t *testing.T)
 		t.Fatalf("replayed action-key challenge must fail, got %d", rRotReplay.StatusCode)
 	}
 
+	// Once biometric_v2 is enrolled, residual legacy oldPriv MUST NOT authorize rotating to a new bio key
+	bioPriv2, bioPub2, _ := newKeypair(t)
+	rAkc2 := doJSON("POST", "/v1/device/action-key/challenge", map[string]any{"newActionPub": bioPub2})
+	if rAkc2.StatusCode != 200 {
+		t.Fatalf("second action-key challenge failed: %d", rAkc2.StatusCode)
+	}
+	var akc2 struct {
+		ChallengeID   string `json:"challengeId"`
+		Nonce         string `json:"nonce"`
+		ExpiresAt     int64  `json:"expiresAt"`
+		OldKeyVersion int    `json:"oldKeyVersion"`
+		NewPubHash    string `json:"newPubHash"`
+	}
+	_ = json.NewDecoder(rAkc2.Body).Decode(&akc2)
+	_ = rAkc2.Body.Close()
+	rotMsg2 := auth.CanonicalActionKeyRotateBytes("rotate", akc2.ChallengeID, pairOut.Device.ID, akc2.NewPubHash, akc2.OldKeyVersion, akc2.Nonce, akc2.ExpiresAt)
+	legacyOldSig2 := signP256(t, oldPriv, rotMsg2)
+	newSig2 := signP256(t, bioPriv2, rotMsg2)
+	rRotLegacyOld := doJSON("POST", "/v1/device/action-key", map[string]any{
+		"challengeId": akc2.ChallengeID, "newActionPub": bioPub2, "actionKeyPolicy": "biometric_v2",
+		"oldSignature": legacyOldSig2, "newSignature": newSig2,
+	})
+	_ = rRotLegacyOld.Body.Close()
+	if rRotLegacyOld.StatusCode != 403 {
+		t.Fatalf("rotation signed by residual legacy key after biometric_v2 upgrade must fail with 403, got %d", rRotLegacyOld.StatusCode)
+	}
+
 	// Now L3 sentry_off challenge + biometric key signature succeeds!
 	rChg := doJSON("POST", "/v1/commands/challenge", map[string]any{
 		"resourceId": "vehicle.primary", "actionId": "sentry_off",
@@ -1010,70 +1045,113 @@ func TestVehicleParkingInterlockBoolStrictnessAndActionKeyRotation(t *testing.T)
 	}
 }
 
-func TestGuestAllowRequiresLimitEntityInHAMode(t *testing.T) {
-	cfg := config.Config{
-		Resources: config.ResourcesConfig{
-			Charger: config.ChargerMapping{
-				ID:         "charger.primary",
-				Status:     "sensor.chg_status",
-				Plugged:    "binary_sensor.chg_plugged",
-				GuestAllow: "switch.chg_guest_allow",
-			},
-		},
-	}
-	_ = cfg.NormalizeAndValidate()
-	st, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	eng := projection.NewEngine(cfg, st)
-	eng.OnUpstreamStatus(true)
+func TestGuestAllowRequiresLimitAndAtomicScriptInHAMode(t *testing.T) {
 	nowISO := time.Now().UTC().Format(time.RFC3339)
-	eng.OnEntitySnapshot(map[string]ha.EntityState{
-		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
-		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_no_limit"}, LastUpdated: nowISO},
-		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off", LastUpdated: nowISO},
+	newEnv := func(chCfg config.ChargerMapping) (*store.Store, *projection.Engine, *fakeUpstream, *commands.Executor, store.Device, *ecdsa.PrivateKey) {
+		cfg := config.Config{Resources: config.ResourcesConfig{Charger: chCfg}}
+		_ = cfg.NormalizeAndValidate()
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng := projection.NewEngine(cfg, st)
+		eng.OnUpstreamStatus(true)
+		eng.OnEntitySnapshot(map[string]ha.EntityState{
+			"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on", LastUpdated: nowISO},
+			"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_no_limit"}, LastUpdated: nowISO},
+			"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off", LastUpdated: nowISO},
+		})
+		up := &fakeUpstream{}
+		exec := commands.NewExecutor(cfg, st, eng, up)
+		code, _, err := st.CreatePairingCodeWithOptions("Demo Phone", time.Minute, true, time.Now().Unix())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, sessPub, jkt := newKeypair(t)
+		actPriv, actPub, _ := newKeypair(t)
+		dev, err := st.RedeemPairingCodeWithPolicy(code, "ios", "Demo Phone", sessPub, actPub, jkt, "biometric_v2", time.Now().Unix())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st, eng, up, exec, dev, actPriv
+	}
+
+	// Case 1: GuestAllowScript set, GuestLimit missing -> fail closed on CreateChallenge
+	st1, eng1, up1, exec1, dev1, _ := newEnv(config.ChargerMapping{
+		ID: "charger.primary", Status: "sensor.chg_status", Plugged: "binary_sensor.chg_plugged",
+		GuestAllow: "switch.chg_guest_allow", GuestAllowScript: "script.chg_guest_allow",
 	})
-	up := &fakeUpstream{}
-	exec := commands.NewExecutor(cfg, st, eng, up)
-
-	code, _, err := st.CreatePairingCodeWithOptions("Demo Phone", time.Minute, true, time.Now().Unix())
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, sessPub, jkt := newKeypair(t)
-	actPriv, actPub, _ := newKeypair(t)
-	dev, err := st.RedeemPairingCodeWithPolicy(code, "ios", "Demo Phone", sessPub, actPub, jkt, "biometric_v2", time.Now().Unix())
-	if err != nil {
-		t.Fatal(err)
-	}
-	rev := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
-
+	defer st1.Close()
+	rev1 := eng1.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
 	for idx, params := range []map[string]any{nil, {"kwh": 15.0}} {
 		idem := "idem-guest-nolimit-" + string(rune('a'+idx))
-		ch, err := exec.CreateChallenge(dev, commands.ChallengeRequest{
+		_, err := exec1.CreateChallenge(dev1, commands.ChallengeRequest{
 			ResourceID: "charger.primary", ActionID: "guest_allow",
-			Params: params, ExpectedControlRev: rev, PlugCycleID: "cyc_no_limit", IdempotencyKey: idem,
+			Params: params, ExpectedControlRev: rev1, PlugCycleID: "cyc_no_limit", IdempotencyKey: idem,
 		})
-		if err != nil {
-			t.Fatalf("case %d CreateChallenge failed: %v", idx, err)
-		}
-		sig := signP256(t, actPriv, auth.CanonicalChallengeBytes(ch.ID, dev.ID, "charger.primary", "guest_allow", ch.ParamsHash, ch.ExpectedControlRev, ch.PlugCycleID, idem, ch.Nonce))
-		res, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
-			ResourceID: "charger.primary", ActionID: "guest_allow", Params: params,
-			ExpectedControlRev: rev, PlugCycleID: "cyc_no_limit", IdempotencyKey: idem,
-			ChallengeID: ch.ID, Signature: sig,
-		})
-		if err != nil {
-			t.Fatalf("case %d Execute returned unexpected error: %v", idx, err)
-		}
-		if res.Status != "rejected" {
-			t.Fatalf("case %d expected rejected without guest_limit mapping, got %+v", idx, res)
+		ae, ok := err.(*commands.ActionError)
+		if !ok || ae.HTTPStatus != http.StatusPreconditionFailed || ae.Code != "guest_limit_missing" {
+			t.Fatalf("case %d expected 412 guest_limit_missing on CreateChallenge, got %v", idx, err)
 		}
 	}
-	if len(up.calls) != 0 {
-		t.Fatalf("must not invoke switch.turn_on without guest_limit entity, got calls=%v", up.calls)
+	if len(up1.calls) != 0 {
+		t.Fatalf("must not invoke upstream without guest_limit, got calls=%v", up1.calls)
+	}
+
+	// Case 2: GuestLimit set, GuestAllowScript missing or invalid domain -> fail closed on CreateChallenge & Execute
+	for caseIdx, badScript := range []string{"", "switch.chg_guest_allow", "script.bad.name"} {
+		st2, eng2, up2, exec2, dev2, _ := newEnv(config.ChargerMapping{
+			ID: "charger.primary", Status: "sensor.chg_status", Plugged: "binary_sensor.chg_plugged",
+			GuestAllow: "switch.chg_guest_allow", GuestLimit: "number.chg_guest_limit", GuestAllowScript: badScript,
+		})
+		rev2 := eng2.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+		_, err := exec2.CreateChallenge(dev2, commands.ChallengeRequest{
+			ResourceID: "charger.primary", ActionID: "guest_allow",
+			Params: map[string]any{"kwh": 15.0}, ExpectedControlRev: rev2, PlugCycleID: "cyc_no_limit", IdempotencyKey: "idem-guest-noscript",
+		})
+		ae, ok := err.(*commands.ActionError)
+		if !ok || ae.HTTPStatus != http.StatusPreconditionFailed || ae.Code != "guest_allow_script_required" {
+			t.Fatalf("badScript[%d]=%q expected 412 guest_allow_script_required, got %v", caseIdx, badScript, err)
+		}
+		if len(up2.calls) != 0 {
+			t.Fatalf("must not invoke upstream without valid guest_allow_script, got calls=%v", up2.calls)
+		}
+		_ = st2.Close()
+	}
+
+	// Case 3: Both GuestLimit and valid GuestAllowScript set -> single atomic script call with plug_cycle_id + kwh + guest_limit_entity
+	st3, eng3, up3, exec3, dev3, actPriv3 := newEnv(config.ChargerMapping{
+		ID: "charger.primary", Status: "sensor.chg_status", Plugged: "binary_sensor.chg_plugged",
+		GuestAllow: "switch.chg_guest_allow", GuestLimit: "number.chg_guest_limit", GuestAllowScript: "script.chg_guest_allow",
+	})
+	defer st3.Close()
+	rev3 := eng3.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+	ch3, err := exec3.CreateChallenge(dev3, commands.ChallengeRequest{
+		ResourceID: "charger.primary", ActionID: "guest_allow",
+		Params: map[string]any{"kwh": 15.0}, ExpectedControlRev: rev3, PlugCycleID: "cyc_no_limit", IdempotencyKey: "idem-guest-atomic-1",
+	})
+	if err != nil {
+		t.Fatalf("CreateChallenge atomic failed: %v", err)
+	}
+	sig3 := signP256(t, actPriv3, auth.CanonicalChallengeBytes(ch3.ID, dev3.ID, "charger.primary", "guest_allow", ch3.ParamsHash, ch3.ExpectedControlRev, ch3.PlugCycleID, "idem-guest-atomic-1", ch3.Nonce))
+	res3, err := exec3.Execute(context.Background(), dev3, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "guest_allow", Params: map[string]any{"kwh": 15.0},
+		ExpectedControlRev: rev3, PlugCycleID: "cyc_no_limit", IdempotencyKey: "idem-guest-atomic-1",
+		ChallengeID: ch3.ID, Signature: sig3,
+	})
+	if err != nil || res3.Status != "confirmed" {
+		t.Fatalf("atomic guest_allow Execute failed: err=%v res=%+v", err, res3)
+	}
+	if len(up3.calls) != 1 {
+		t.Fatalf("expected exactly 1 atomic HA script call, got %d: %v", len(up3.calls), up3.calls)
+	}
+	c := up3.calls[0]
+	if !strings.HasPrefix(c, "script.chg_guest_allow:") ||
+		!strings.Contains(c, `"plug_cycle_id":"cyc_no_limit"`) ||
+		!strings.Contains(c, `"kwh":15`) ||
+		!strings.Contains(c, `"guest_limit_entity":"number.chg_guest_limit"`) ||
+		!strings.Contains(c, `"idempotency_key":"`+res3.CommandID+`"`) {
+		t.Fatalf("unexpected atomic HA guest_allow call payload: %s", c)
 	}
 }
 

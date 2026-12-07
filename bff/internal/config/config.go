@@ -91,25 +91,26 @@ type VehicleMapping struct {
 }
 
 type ChargerMapping struct {
-	ID            string `yaml:"id"`
-	Title         string `yaml:"title"`
-	Status        string `yaml:"status"`
-	Plugged       string `yaml:"plugged"`
-	Charging      string `yaml:"charging"`
-	Mode          string `yaml:"mode"`
-	TargetSOC     string `yaml:"target_soc"`
-	Power         string `yaml:"power"`
-	Voltage       string `yaml:"voltage"`
-	Current       string `yaml:"current"`
-	SessionEnergy string `yaml:"session_energy"`
-	Efficiency    string `yaml:"efficiency"`
-	MonthEnergy   string `yaml:"month_energy"`
-	TotalEnergy   string `yaml:"total_energy"`
-	GuestAllow    string `yaml:"guest_allow"`
-	GuestAlert    string `yaml:"guest_alert"`
-	GuestLimit    string `yaml:"guest_limit"`
-	TokenDays     string `yaml:"token_days"`
-	RefreshButton string `yaml:"refresh_button"`
+	ID               string `yaml:"id"`
+	Title            string `yaml:"title"`
+	Status           string `yaml:"status"`
+	Plugged          string `yaml:"plugged"`
+	Charging         string `yaml:"charging"`
+	Mode             string `yaml:"mode"`
+	TargetSOC        string `yaml:"target_soc"`
+	Power            string `yaml:"power"`
+	Voltage          string `yaml:"voltage"`
+	Current          string `yaml:"current"`
+	SessionEnergy    string `yaml:"session_energy"`
+	Efficiency       string `yaml:"efficiency"`
+	MonthEnergy      string `yaml:"month_energy"`
+	TotalEnergy      string `yaml:"total_energy"`
+	GuestAllow       string `yaml:"guest_allow"`
+	GuestAlert       string `yaml:"guest_alert"`
+	GuestLimit       string `yaml:"guest_limit"`
+	GuestAllowScript string `yaml:"guest_allow_script"`
+	TokenDays        string `yaml:"token_days"`
+	RefreshButton    string `yaml:"refresh_button"`
 }
 
 type MetersMapping struct {

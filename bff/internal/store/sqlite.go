@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -730,6 +731,25 @@ func (s *Store) RotateRefreshToken(rawToken string, ttl time.Duration, now int64
 		return dev, "", famID, err
 	}
 	return dev, nextRaw, famID, nil
+}
+
+// HasUnrevokedRefreshToken checks whether rawToken matches an unrevoked, unexpired refresh token without starting a write transaction.
+func (s *Store) HasUnrevokedRefreshToken(rawToken string, now int64) (bool, error) {
+	if strings.TrimSpace(rawToken) == "" {
+		return false, nil
+	}
+	var one int
+	err := s.db.QueryRow(
+		`SELECT 1 FROM refresh_tokens WHERE token_hash = ? AND revoked_at = 0 AND expires_at >= ? LIMIT 1`,
+		sha256Hex(rawToken), now,
+	).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // IsSessionFamilyActive verifies that the device is active and its refresh-token family has not been revoked or expired.

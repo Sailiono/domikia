@@ -7,9 +7,10 @@ server:
   timezone: "UTC"
   public_base_urls:
     - "https://domikia.example.com"
-  # Add exact reverse-proxy IP or CIDR (e.g. "172.18.0.2" or "172.18.0.0/24") when behind Nginx/Caddy.
+  # Trust host reverse proxy (Nginx/Caddy) reaching this container over Docker bridge; narrow to your exact compose subnet or proxy IP in production.
   trusted_proxy_ips:
     - "127.0.0.1"
+    - "172.16.0.0/12"
   allowed_origins:
     - "https://domikia.example.com"
   sqlite_path: "/data/domikia.db"

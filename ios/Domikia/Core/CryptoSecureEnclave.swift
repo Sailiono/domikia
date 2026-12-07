@@ -236,6 +236,7 @@ public final class DomikiaKeychainCrypto: @unchecked Sendable {
     public func ensureAndExportDeviceKeys() throws -> ExportedKeyPairInfo {
         let sessPub = try exportOrCreateUncompressedPublicKey(tag: sessionTag, requireBiometry: false)
         if let bioPub = try? exportOrCreateUncompressedPublicKey(tag: bioActionTag, requireBiometry: true) {
+            deleteLegacyActionKey()
             return ExportedKeyPairInfo(
                 sessionPubBase64: sessPub.base64EncodedString(),
                 actionPubBase64: bioPub.base64EncodedString(),
@@ -258,6 +259,23 @@ public final class DomikiaKeychainCrypto: @unchecked Sendable {
     public func getBioActionPubHashHex() throws -> String {
         let pub = try exportOrCreateUncompressedPublicKey(tag: bioActionTag, requireBiometry: true)
         return sha256Hex(pub)
+    }
+
+    public func existingBioActionPubHashHex() -> String? {
+        guard let key = queryPrivateKey(tag: bioActionTag, authContext: nil),
+              let pub = try? exportPublicKeyBytes(for: key) else {
+            return nil
+        }
+        return sha256Hex(pub)
+    }
+
+    public func deleteLegacyActionKey() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassKey,
+            kSecAttrApplicationTag as String: Data(legacyActionTag.utf8),
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom
+        ]
+        SecItemDelete(query as CFDictionary)
     }
 
     public func deleteDeviceKeys() {
@@ -307,7 +325,7 @@ public final class DomikiaKeychainCrypto: @unchecked Sendable {
             idemKey: idemKey,
             nonce: nonce
         )
-        let sig = try await signWithBioActionKey(payload: payload, authTitle: authTitle)
+        let sig = try await signWithBioActionKey(payload: payload, authTitle: authTitle, allowCreate: false)
         return try derToP1363(sig).base64URLEncodedString()
     }
 
@@ -319,6 +337,7 @@ public final class DomikiaKeychainCrypto: @unchecked Sendable {
         nonce: String,
         expiresAt: Int,
         enrolledPubHash: String = "",
+        allowLegacyOldKey: Bool = false,
         authTitle: String = "激活 Face ID 高危控车密钥"
     ) async throws -> RotationSignatures {
         let payload = canonicalActionKeyRotatePayload(
@@ -329,15 +348,21 @@ public final class DomikiaKeychainCrypto: @unchecked Sendable {
             nonce: nonce,
             expiresAt: expiresAt
         )
-        let newSig = try await signWithBioActionKey(payload: payload, authTitle: authTitle)
         let oldSig: Data
+        let newSig: Data
         if !enrolledPubHash.isEmpty,
-           let bioHash = try? getBioActionPubHashHex(),
+           let bioHash = existingBioActionPubHashHex(),
            enrolledPubHash == bioHash {
+            newSig = try await signWithBioActionKey(payload: payload, authTitle: authTitle, allowCreate: false)
             oldSig = newSig
-        } else {
-            let oldKey = try loadOrCreatePrivateKey(tag: legacyActionTag, requireBiometry: false)
+        } else if allowLegacyOldKey {
+            guard let oldKey = queryPrivateKey(tag: legacyActionTag, authContext: nil) else {
+                throw DomikiaCryptoError.signingFailed("未找到原确认密钥，请前往设置取消配对后重新配对")
+            }
+            newSig = try await signWithBioActionKey(payload: payload, authTitle: authTitle, allowCreate: true)
             oldSig = try sign(data: payload, with: oldKey, authContext: nil)
+        } else {
+            throw DomikiaCryptoError.biometricUnavailable("已绑定的 Face ID 高危密钥已失效或变更，禁止降级替换，请重新配对设备")
         }
         return try RotationSignatures(
             oldSignature: derToP1363(oldSig).base64URLEncodedString(),
@@ -448,8 +473,12 @@ public final class DomikiaKeychainCrypto: @unchecked Sendable {
         }
     }
 
-    private func signWithBioActionKey(payload: Data, authTitle: String) async throws -> Data {
-        _ = try loadOrCreatePrivateKey(tag: bioActionTag, requireBiometry: true)
+    private func signWithBioActionKey(payload: Data, authTitle: String, allowCreate: Bool = false) async throws -> Data {
+        if allowCreate {
+            _ = try loadOrCreatePrivateKey(tag: bioActionTag, requireBiometry: true)
+        } else if queryPrivateKey(tag: bioActionTag, authContext: nil) == nil {
+            throw DomikiaCryptoError.biometricUnavailable("Face ID 高危密钥已失效或变更，请前往设置取消配对后重新配对")
+        }
         let ctx = LAContext()
         ctx.localizedReason = authTitle
         ctx.localizedFallbackTitle = "" // Disallow passcode fallback, strict biometrics only

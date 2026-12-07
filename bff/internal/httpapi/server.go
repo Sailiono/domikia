@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -51,8 +52,9 @@ type Server struct {
 	pairJTIGuard      *auth.JTIReplayGuard
 	nowFn             func() int64
 
-	ipRateMu sync.Mutex
-	ipRates  map[string][]int64
+	ipRateMu               sync.Mutex
+	ipRates                map[string][]int64
+	warnUntrustedProxyOnce sync.Once
 }
 
 func NewServer(cfg config.Config, st *store.Store, eng *projection.Engine, exec *commands.Executor, jwtSecret []byte) *Server {
@@ -269,12 +271,15 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
-	if !s.allowIPRate(s.clientIP(r), "refresh", 20, 60) {
-		writeErr(w, http.StatusTooManyRequests, "rate_limited", "请求过于频繁")
-		return
-	}
+	ip := s.clientIP(r)
+	ipPenalized := s.isIPRateExceeded(ip, "refresh_fail", 20, 60)
 	proof := strings.TrimSpace(r.Header.Get("DPoP"))
 	if proof == "" {
+		s.recordIPRate(ip, "refresh_fail", 60)
+		if ipPenalized {
+			writeErr(w, http.StatusTooManyRequests, "rate_limited", "请求过于频繁")
+			return
+		}
 		writeErr(w, http.StatusUnauthorized, "missing_dpop", "缺少 DPoP 证明")
 		return
 	}
@@ -282,13 +287,36 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		RefreshToken string `json:"refreshToken"`
 	}
 	if !s.decodeJSON(w, r, &body) {
+		s.recordIPRate(ip, "refresh_fail", 60)
 		return
 	}
 	if strings.TrimSpace(body.RefreshToken) == "" {
+		s.recordIPRate(ip, "refresh_fail", 60)
+		if ipPenalized {
+			writeErr(w, http.StatusTooManyRequests, "rate_limited", "请求过于频繁")
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "missing_refresh_token", "缺少刷新令牌")
 		return
 	}
 	now := s.nowFn()
+	if ipPenalized {
+		known, err := s.store.HasUnrevokedRefreshToken(body.RefreshToken, now)
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, "store_unavailable", "会话存储暂时不可用，请稍后重试")
+			return
+		}
+		if !known {
+			writeErr(w, http.StatusTooManyRequests, "rate_limited", "请求过于频繁")
+			return
+		}
+	}
+	tokSum := sha256.Sum256([]byte(body.RefreshToken))
+	tokKey := hex.EncodeToString(tokSum[:16])
+	if !s.allowIPRate(tokKey, "refresh_tok", 10, 60) {
+		writeErr(w, http.StatusTooManyRequests, "rate_limited", "请求过于频繁")
+		return
+	}
 	cands := s.candidateURIs(r)
 	dev, nextRT, famID, err := s.store.RotateRefreshToken(body.RefreshToken, auth.RefreshTokenTTLSeconds*time.Second, now, func(dev store.Device) error {
 		_, err := auth.VerifyDPoP(proof, r.Method, cands, dev.SessionJKT, "", now, s.jtiGuard)
@@ -296,6 +324,7 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrTokenReuse) {
+			s.recordIPRate(ip, "refresh_fail", 60)
 			if dev.ID != "" {
 				s.engine.EvictDevice(dev.ID)
 			}
@@ -303,6 +332,7 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, store.ErrDeviceRevoked) {
+			s.recordIPRate(ip, "refresh_fail", 60)
 			if dev.ID != "" {
 				s.engine.EvictDevice(dev.ID)
 			}
@@ -310,6 +340,7 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, store.ErrTokenInvalid) {
+			s.recordIPRate(ip, "refresh_fail", 60)
 			writeErr(w, http.StatusUnauthorized, "refresh_failed", "刷新会话失败，请重新配对")
 			return
 		}
@@ -1256,10 +1287,18 @@ func (s *Server) isTrustedProxy(r *http.Request) bool {
 }
 
 func (s *Server) clientIP(r *http.Request) string {
+	xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For"))
 	if s.isTrustedProxy(r) {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		if xff != "" {
 			parts := strings.Split(xff, ",")
 			return strings.TrimSpace(parts[len(parts)-1])
+		}
+	} else if xff != "" {
+		host := remoteHost(r.RemoteAddr)
+		if rip := net.ParseIP(host); rip != nil && (rip.IsPrivate() || rip.IsLoopback()) {
+			s.warnUntrustedProxyOnce.Do(func() {
+				log.Printf("[httpapi] WARNING: received X-Forwarded-For from untrusted private address %s; add your reverse proxy IP/CIDR to server.trusted_proxy_ips", host)
+			})
 		}
 	}
 	return remoteHost(r.RemoteAddr)
@@ -1282,18 +1321,75 @@ func (s *Server) isOriginAllowed(origin string) bool {
 	return false
 }
 
+func (s *Server) pruneAndCapIPRatesLocked(now, windowSec int64) {
+	if len(s.ipRates) < 4096 {
+		return
+	}
+	for k, times := range s.ipRates {
+		if len(times) == 0 || now-times[len(times)-1] >= windowSec {
+			delete(s.ipRates, k)
+		}
+	}
+	for len(s.ipRates) >= 4096 {
+		oldestKey := ""
+		oldestTS := int64(0)
+		for k, times := range s.ipRates {
+			last := int64(0)
+			if len(times) > 0 {
+				last = times[len(times)-1]
+			}
+			if oldestKey == "" || last < oldestTS {
+				oldestKey = k
+				oldestTS = last
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.ipRates, oldestKey)
+	}
+}
+
+func (s *Server) isIPRateExceeded(ip, bucket string, limit int, windowSec int64) bool {
+	now := s.nowFn()
+	key := ip + ":" + bucket
+	s.ipRateMu.Lock()
+	defer s.ipRateMu.Unlock()
+	kept := s.ipRates[key][:0]
+	for _, ts := range s.ipRates[key] {
+		if now-ts < windowSec {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(s.ipRates, key)
+		return false
+	}
+	s.ipRates[key] = kept
+	return len(kept) >= limit
+}
+
+func (s *Server) recordIPRate(ip, bucket string, windowSec int64) {
+	now := s.nowFn()
+	key := ip + ":" + bucket
+	s.ipRateMu.Lock()
+	defer s.ipRateMu.Unlock()
+	s.pruneAndCapIPRatesLocked(now, windowSec)
+	kept := s.ipRates[key][:0]
+	for _, ts := range s.ipRates[key] {
+		if now-ts < windowSec {
+			kept = append(kept, ts)
+		}
+	}
+	s.ipRates[key] = append(kept, now)
+}
+
 func (s *Server) allowIPRate(ip, bucket string, limit int, windowSec int64) bool {
 	now := s.nowFn()
 	key := ip + ":" + bucket
 	s.ipRateMu.Lock()
 	defer s.ipRateMu.Unlock()
-	if len(s.ipRates) > 4096 {
-		for k, times := range s.ipRates {
-			if len(times) == 0 || now-times[len(times)-1] >= windowSec {
-				delete(s.ipRates, k)
-			}
-		}
-	}
+	s.pruneAndCapIPRatesLocked(now, windowSec)
 	kept := s.ipRates[key][:0]
 	for _, ts := range s.ipRates[key] {
 		if now-ts < windowSec {

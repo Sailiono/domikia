@@ -537,6 +537,9 @@ public final class DomikiaStore {
             _deviceName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
             _actionKeyPolicy = outcome.actionKeyPolicy
             actionKeyVersion = outcome.actionKeyVersion
+            if outcome.actionKeyPolicy == "biometric_v2" {
+                DomikiaKeychainCrypto.shared.deleteLegacyActionKey()
+            }
             accessToken = outcome.accessToken
             refreshToken = outcome.refreshToken
             _pairedOrigin = resolvedOrigin
@@ -1030,22 +1033,26 @@ public final class DomikiaStore {
             }
         }
         let base = endpoints.getBaseUrl()
-        let bioPub = try DomikiaKeychainCrypto.shared.exportBioActionPublicKeyBase64()
-        let bioHash = try DomikiaKeychainCrypto.shared.getBioActionPubHashHex()
-
-        var enrolledPubHash = ""
-        if let remote = try? await api.fetchActionKeyStatus(baseUrl: base, liveFence: fence) {
-            try ensureActive()
-            enrolledPubHash = remote.actionPubHash
-            if remote.actionKeyPolicy == "biometric_v2", remote.actionPubHash == bioHash {
+        let remote = try await api.fetchActionKeyStatus(baseUrl: base, liveFence: fence)
+        try ensureActive()
+        if remote.actionKeyPolicy == "biometric_v2" {
+            if let existingBioHash = DomikiaKeychainCrypto.shared.existingBioActionPubHashHex(),
+               existingBioHash == remote.actionPubHash {
+                DomikiaKeychainCrypto.shared.deleteLegacyActionKey()
                 _actionKeyPolicy = remote.actionKeyPolicy
                 actionKeyVersion = remote.actionKeyVersion
                 defaults.set(_actionKeyPolicy, forKey: "domikia.actionKeyPolicy")
                 defaults.set(actionKeyVersion, forKey: "domikia.actionKeyVersion")
                 return true
             }
+            throw ApiError(status: 0, code: "biometric_key_invalidated", message: "Face ID 高危密钥已失效或变更，请前往设置取消配对后重新配对")
         }
-        try ensureActive()
+        guard remote.actionKeyPolicy == "legacy" else {
+            throw ApiError(status: 0, code: "unsupported_key_policy", message: "当前密钥策略不支持升级，请重新配对")
+        }
+
+        let bioPub = try DomikiaKeychainCrypto.shared.exportBioActionPublicKeyBase64()
+        let bioHash = try DomikiaKeychainCrypto.shared.getBioActionPubHashHex()
 
         let ch = try await api.requestActionKeyChallenge(baseUrl: base, newActionPub: bioPub, liveFence: fence)
         try ensureActive()
@@ -1053,7 +1060,7 @@ public final class DomikiaStore {
         guard !ch.challengeId.isEmpty,
               !ch.nonce.isEmpty,
               ch.newPubHash == bioHash,
-              ch.oldKeyVersion == actionKeyVersion,
+              ch.oldKeyVersion == remote.actionKeyVersion,
               ch.expiresAt > nowSec,
               !hasControlNewline(ch.challengeId, _deviceId, ch.newPubHash, ch.nonce) else {
             throw ApiError(status: 0, code: "challenge_mismatch", message: "换键挑战校验失败，已拒绝签名")
@@ -1065,7 +1072,8 @@ public final class DomikiaStore {
             oldKeyVersion: ch.oldKeyVersion,
             nonce: ch.nonce,
             expiresAt: ch.expiresAt,
-            enrolledPubHash: enrolledPubHash,
+            enrolledPubHash: remote.actionPubHash,
+            allowLegacyOldKey: true,
             authTitle: authTitle
         )
         try ensureActive()
@@ -1077,6 +1085,7 @@ public final class DomikiaStore {
             newSignature: sigs.newSignature,
             liveFence: fence
         )
+        DomikiaKeychainCrypto.shared.deleteLegacyActionKey()
         try ensureActive()
         _actionKeyPolicy = updated.actionKeyPolicy
         actionKeyVersion = updated.actionKeyVersion
@@ -1238,7 +1247,6 @@ public final class DomikiaStore {
                 res = try await runOnce()
             } catch let inner as ApiError where inner.code == "action_key_upgrade_required" && requireL3 {
                 try ensureLiveAllowed()
-                _actionKeyPolicy = "legacy"
                 _ = try await upgradeActionKeyToBiometric(authTitle: "升级 Face ID 密钥后重试")
                 try ensureLiveAllowed()
                 res = try await runOnce()

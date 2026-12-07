@@ -182,6 +182,14 @@ function bytesToHex(bytes: Uint8Array): string {
   return out;
 }
 
+export async function deleteLegacyActionKey(): Promise<void> {
+  const emptyOpts: huks.HuksOptions = { properties: [] };
+  try {
+    await huks.deleteKeyItem(ACTION_KEY_ALIAS, emptyOpts);
+  } catch (_e) {
+  }
+}
+
 export async function exportBioActionPublicKeyBase64(): Promise<string> {
   const actBytes = normalizeUncompressedForServer(await exportPublicKeyBytes(BIO_ACTION_KEY_ALIAS, true));
   return base64Encode(actBytes);
@@ -192,6 +200,20 @@ export async function getBioActionPubHashHex(): Promise<string> {
   return bytesToHex(sha256Bytes(actBytes));
 }
 
+export async function existingBioActionPubHashHex(): Promise<string> {
+  const checkOpts: huks.HuksOptions = { properties: [] };
+  const exists = await huks.hasKeyItem(BIO_ACTION_KEY_ALIAS, checkOpts);
+  if (!exists) {
+    return '';
+  }
+  const res = await huks.exportKeyItem(BIO_ACTION_KEY_ALIAS, checkOpts);
+  if (res.outData === undefined || res.outData.length === 0) {
+    return '';
+  }
+  const actBytes = normalizeUncompressedForServer(res.outData);
+  return bytesToHex(sha256Bytes(actBytes));
+}
+
 export async function ensureAndExportDeviceKeys(): Promise<ExportedKeyPairInfo> {
   const sessBytes = normalizeUncompressedForServer(await exportPublicKeyBytes(SESSION_KEY_ALIAS, false));
   const info = new ExportedKeyPairInfo();
@@ -199,6 +221,7 @@ export async function ensureAndExportDeviceKeys(): Promise<ExportedKeyPairInfo> 
   try {
     info.actionPubBase64 = await exportBioActionPublicKeyBase64();
     info.actionKeyPolicy = 'biometric_v2';
+    await deleteLegacyActionKey();
   } catch (_e) {
     const legacyBytes = normalizeUncompressedForServer(await exportPublicKeyBytes(ACTION_KEY_ALIAS, false));
     info.actionPubBase64 = base64Encode(legacyBytes);
@@ -468,8 +491,19 @@ async function signOnceWithPlan(
   }
 }
 
-export async function signWithBioActionKey(msgBytes: Uint8Array, authTitle: string): Promise<Uint8Array> {
-  await ensureKeyPair(BIO_ACTION_KEY_ALIAS, true);
+export async function signWithBioActionKey(
+  msgBytes: Uint8Array,
+  authTitle: string,
+  allowCreate: boolean = false
+): Promise<Uint8Array> {
+  if (allowCreate) {
+    await ensureKeyPair(BIO_ACTION_KEY_ALIAS, true);
+  } else {
+    const exists = await huks.hasKeyItem(BIO_ACTION_KEY_ALIAS, { properties: [] });
+    if (!exists) {
+      throw new Error('人脸/指纹高危密钥已失效或变更，请前往设置取消配对后重新配对');
+    }
+  }
   const plans = resolveBiometricCandidates();
   if (plans.length === 0) {
     throw new Error('设备未启用或未录入可用的人脸或指纹生物识别');
@@ -636,7 +670,7 @@ export async function signL3Challenge(
   authTitle: string = '系统人脸/指纹高危控车确认'
 ): Promise<string> {
   const canonical = `domikia-l3-v1\n${challengeId}\n${deviceId}\n${resourceId}\n${actionId}\n${paramsHash}\n${expectedControlRev}\n${plugCycleId}\n${idemKey}\n${nonce}`;
-  const rawSig = await signWithBioActionKey(utf8Encode(canonical), authTitle);
+  const rawSig = await signWithBioActionKey(utf8Encode(canonical), authTitle, false);
   return base64UrlEncode(derToP1363(rawSig));
 }
 
@@ -648,16 +682,26 @@ export async function signActionKeyRotation(
   nonce: string,
   expiresAt: number,
   enrolledPubHash: string = '',
+  allowLegacyOldKey: boolean = false,
   authTitle: string = '激活人脸/指纹高危控车密钥'
 ): Promise<RotationSignatures> {
   const canonical = `domikia-action-key-rotate-v1\nrotate\n${challengeId}\n${deviceId}\n${newPubHash}\n${oldKeyVersion}\n${nonce}\n${expiresAt}`;
   const msgBytes = utf8Encode(canonical);
-  const newRaw = await signWithBioActionKey(msgBytes, authTitle);
   let oldRaw: Uint8Array;
-  if (enrolledPubHash.length > 0 && enrolledPubHash === await getBioActionPubHashHex()) {
+  let newRaw: Uint8Array;
+  const existingBioHash = await existingBioActionPubHashHex();
+  if (enrolledPubHash.length > 0 && existingBioHash.length > 0 && enrolledPubHash === existingBioHash) {
+    newRaw = await signWithBioActionKey(msgBytes, authTitle, false);
     oldRaw = newRaw;
-  } else {
+  } else if (allowLegacyOldKey) {
+    const hasLegacy = await huks.hasKeyItem(ACTION_KEY_ALIAS, { properties: [] });
+    if (!hasLegacy) {
+      throw new Error('未找到原确认密钥，请前往设置取消配对后重新配对');
+    }
+    newRaw = await signWithBioActionKey(msgBytes, authTitle, true);
     oldRaw = await signWithHuks(ACTION_KEY_ALIAS, msgBytes);
+  } else {
+    throw new Error('已绑定的人脸/指纹高危密钥已失效或变更，禁止降级替换，请重新配对设备');
   }
   const out = new RotationSignatures();
   out.oldSignature = base64UrlEncode(derToP1363(oldRaw));

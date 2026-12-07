@@ -448,7 +448,7 @@ func (e *Executor) resolveChargerAction(actionID string, params map[string]any) 
 			}
 		}
 		return ActionSpec{Level: "L3", Precondition: true, ConfirmStyle: "page", RateBucket: "charger_guest", RateLimit: 4, RateWindow: time.Minute},
-			haCall{"switch", "turn_on", map[string]any{"entity_id": ch.GuestAllow}}, nil
+			haCall{}, nil
 	case "guest_deny":
 		return ActionSpec{Level: "L2", Precondition: true, ConfirmStyle: "slide", RateBucket: "charger_guest", RateLimit: 10, RateWindow: time.Minute},
 			haCall{"switch", "turn_off", map[string]any{"entity_id": ch.GuestAllow}}, nil
@@ -823,6 +823,14 @@ func (e *Executor) verifyPreconditionLocked(resourceID, actionID string, expecte
 				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "plug_cycle_changed", Message: "当前插枪会话无效或已变更，操作已拦截"}
 			}
 		}
+		if actionID == "guest_allow" && e.chargerCmd == nil && !e.cfg.DirectCharger.Enabled {
+			if strings.TrimSpace(e.cfg.Resources.Charger.GuestLimit) == "" {
+				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "guest_limit_missing", Message: "未配置访客限额实体 guest_limit，拒绝开启访客授权"}
+			}
+			if !isValidHAScriptEntity(e.cfg.Resources.Charger.GuestAllowScript) {
+				return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "guest_allow_script_required", Message: "HA 通道执行访客放行必须配置原子核验插枪会话的 guest_allow_script（script.<name>），或改用直连充电桩适配器"}
+			}
+		}
 		if (actionID == "start" || actionID == "stop") && (!pluggedKnown || !chargingKnown) {
 			return snap.ControlRev, &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "charger_state_unknown", Message: "充电桩实时状态未知，已拒绝控制写入"}
 		}
@@ -1111,22 +1119,28 @@ func (e *Executor) Execute(ctx context.Context, dev store.Device, req ExecuteReq
 	case req.ResourceID == e.cfg.Resources.Charger.ID && e.cfg.DirectCharger.Enabled:
 		callErr = errors.New("直连充电桩通道未就绪，禁止回退 HA")
 	default:
-		if call.domain == "" || call.service == "" {
+		if req.ResourceID == e.cfg.Resources.Charger.ID && req.ActionID == "guest_allow" {
+			limitID := strings.TrimSpace(e.cfg.Resources.Charger.GuestLimit)
+			scriptID := strings.TrimSpace(e.cfg.Resources.Charger.GuestAllowScript)
+			if limitID == "" {
+				callErr = errors.New("未配置访客限额实体 guest_limit，拒绝开启访客授权")
+			} else if !isValidHAScriptEntity(scriptID) || req.PlugCycleID == "" {
+				callErr = errors.New("HA 通道缺少原子核验脚本 guest_allow_script 或插枪会话标识")
+			} else {
+				vars := map[string]any{
+					"plug_cycle_id":      req.PlugCycleID,
+					"idempotency_key":    saved.CommandID,
+					"guest_limit_entity": limitID,
+				}
+				if kwh, ok := toFiniteFloat(req.Params["kwh"]); ok {
+					vars["kwh"] = math.Round(kwh*10) / 10
+				}
+				callErr = e.upstream.CallService(callCtx, "script", strings.TrimPrefix(scriptID, "script."), vars)
+			}
+		} else if call.domain == "" || call.service == "" {
 			callErr = errors.New("该扩展控制需配置对应的外置 Provider 适配器")
 		} else {
-			if req.ResourceID == e.cfg.Resources.Charger.ID && req.ActionID == "guest_allow" {
-				if strings.TrimSpace(e.cfg.Resources.Charger.GuestLimit) == "" {
-					callErr = errors.New("未配置访客限额实体 guest_limit，拒绝跳过限额开启访客授权")
-				} else if kwh, ok := toFiniteFloat(req.Params["kwh"]); ok {
-					callErr = e.upstream.CallService(callCtx, "number", "set_value", map[string]any{
-						"entity_id": e.cfg.Resources.Charger.GuestLimit,
-						"value":     math.Round(kwh*10) / 10,
-					})
-				}
-			}
-			if callErr == nil {
-				callErr = e.upstream.CallService(callCtx, call.domain, call.service, call.data)
-			}
+			callErr = e.upstream.CallService(callCtx, call.domain, call.service, call.data)
 		}
 	}
 	doneTS := e.nowFn()
@@ -1466,6 +1480,25 @@ func splitEntityService(entityID, defaultDomain string) (string, string) {
 		return parts[0], parts[1]
 	}
 	return defaultDomain, entityID
+}
+
+func isValidHAScriptEntity(entityID string) bool {
+	s := strings.TrimSpace(entityID)
+	if !strings.HasPrefix(s, "script.") {
+		return false
+	}
+	obj := s[len("script."):]
+	if len(obj) == 0 {
+		return false
+	}
+	for i := 0; i < len(obj); i++ {
+		c := obj[i]
+		isValid := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+		if !isValid {
+			return false
+		}
+	}
+	return true
 }
 
 func toFiniteFloat(v any) (float64, bool) {

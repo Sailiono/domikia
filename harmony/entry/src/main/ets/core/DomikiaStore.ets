@@ -9,6 +9,8 @@ import BuildProfile from 'BuildProfile';
 import {
   canonicalParamsSha256Hex,
   deleteDeviceKeys,
+  deleteLegacyActionKey,
+  existingBioActionPubHashHex,
   exportBioActionPublicKeyBase64,
   getBioActionPubHashHex,
   hasControlNewline,
@@ -713,6 +715,9 @@ export class DomikiaStore implements StreamListener {
       this.deviceName = deviceName.trim();
       this.actionKeyPolicy = outcome.actionKeyPolicy;
       this.actionKeyVersion = outcome.actionKeyVersion;
+      if (outcome.actionKeyPolicy === 'biometric_v2') {
+        deleteLegacyActionKey().catch(() => {});
+      }
       this.accessToken = outcome.accessToken;
       this.refreshToken = outcome.refreshToken;
       this.pairedOrigin = originCheck.origin;
@@ -1346,17 +1351,14 @@ export class DomikiaStore implements StreamListener {
       }
     };
     const base = this.endpoints.getBaseUrl();
-    const bioPub = await exportBioActionPublicKeyBase64();
-    const bioHash = await getBioActionPubHashHex();
+    const remote = await this.api.fetchActionKeyStatus(base, fence);
     ensureActive();
-
-    // Idempotent recovery check: if a prior attempt already committed on server, align local policy cleanly.
-    let enrolledPubHash = '';
-    try {
-      const remote = await this.api.fetchActionKeyStatus(base, fence);
+    if (remote.actionKeyPolicy === 'biometric_v2') {
+      const existingBioHash = await existingBioActionPubHashHex();
       ensureActive();
-      enrolledPubHash = remote.actionPubHash;
-      if (remote.actionKeyPolicy === 'biometric_v2' && remote.actionPubHash === bioHash) {
+      if (existingBioHash.length > 0 && existingBioHash === remote.actionPubHash) {
+        await deleteLegacyActionKey();
+        ensureActive();
         this.actionKeyPolicy = remote.actionKeyPolicy;
         this.actionKeyVersion = remote.actionKeyVersion;
         this.savePref('actionKeyPolicy', this.actionKeyPolicy);
@@ -1364,9 +1366,15 @@ export class DomikiaStore implements StreamListener {
         this.bump();
         return true;
       }
-    } catch (_e) {
-      ensureActive();
+      throw new Error('人脸/指纹高危密钥已失效或变更，请前往设置取消配对后重新配对');
     }
+    if (remote.actionKeyPolicy !== 'legacy') {
+      throw new Error('当前密钥策略不支持升级，请重新配对');
+    }
+
+    const bioPub = await exportBioActionPublicKeyBase64();
+    const bioHash = await getBioActionPubHashHex();
+    ensureActive();
 
     const ch = await this.api.requestActionKeyChallenge(base, bioPub, fence);
     ensureActive();
@@ -1375,7 +1383,7 @@ export class DomikiaStore implements StreamListener {
       ch.challengeId.length === 0 ||
       ch.nonce.length === 0 ||
       ch.newPubHash !== bioHash ||
-      ch.oldKeyVersion !== this.actionKeyVersion ||
+      ch.oldKeyVersion !== remote.actionKeyVersion ||
       ch.expiresAt <= nowSec ||
       hasControlNewline([ch.challengeId, this.deviceId, ch.newPubHash, ch.nonce])
     ) {
@@ -1388,7 +1396,8 @@ export class DomikiaStore implements StreamListener {
       ch.oldKeyVersion,
       ch.nonce,
       ch.expiresAt,
-      enrolledPubHash,
+      remote.actionPubHash,
+      true,
       authTitle
     );
     ensureActive();
@@ -1400,6 +1409,7 @@ export class DomikiaStore implements StreamListener {
       sigs.newSignature,
       fence
     );
+    await deleteLegacyActionKey();
     ensureActive();
     this.actionKeyPolicy = updated.actionKeyPolicy;
     this.actionKeyVersion = updated.actionKeyVersion;
@@ -1595,7 +1605,6 @@ export class DomikiaStore implements StreamListener {
       } catch (innerErr) {
         if (innerErr instanceof ApiError && innerErr.code === 'action_key_upgrade_required' && requireL3) {
           ensureLiveAllowed();
-          this.actionKeyPolicy = 'legacy';
           await this.upgradeActionKeyToBiometric('升级人脸/指纹密钥后重试');
           ensureLiveAllowed();
           res = await runOnce();
