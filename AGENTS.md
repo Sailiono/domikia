@@ -30,7 +30,27 @@ Whenever **Demo Mode** (`demoMode == true`) is enabled on **any** client platfor
 6. **New Client & Feature Gate (iOS / HarmonyOS / Android)**
    - Future Android clients and any new views, settings rows, automation presets, widgets, or notifications across existing clients must satisfy rules 1–5 under `demoMode == true` before merging.
 
-## 2. Contract & Security Invariants
+## 2. Cross-Platform Visual/Interaction Parity & Platform-Native Adaptation
+
+- **Core Principle**: Maintain visual and primary-interaction parity across **iOS, HarmonyOS, and upcoming Android** clients so user experience and public showcases align across platforms, while adapting dedicated platform-native hardware and OS capabilities on each platform instead of compromising to a lowest common denominator.
+
+1. **Cross-Platform Visual & Interaction Baseline**
+   - **Glass Hierarchy & Stage Craft**: Match translucent floating dock and card hierarchy (iOS Liquid Glass, HarmonyOS HDS immersive `uiMaterial`, Android Material 3 Expressive translucency), 3D vehicle stage proportions and studio lighting, light/dark palettes with tabular numerals, and floating header title/action pills.
+   - **Scroll-Triggered Floating Dock Collapse & Status Pill Merge** (matching iOS `tabBarMinimizeBehavior(.onScrollDown)` + `tabViewBottomAccessory` and HarmonyOS HDS horizontal mini-bar behavior):
+     - At scroll top or when scrolling back up, show the full bottom tab bar (and full active status bar when charging, climate control, or command sync is active).
+     - **When scrolling down through page content**, smoothly collapse the bottom navigation bar into a compact single-side icon capsule while merging the active status pill side-by-side in the same row on the opposite side to free vertical viewport space.
+     - **When scrolling back up** or **tapping the collapsed navigation capsule**, smoothly expand the full navigation bar again.
+   - **Core Interaction Flows**: Keep L3 high-risk confirmation dialogs, long-press title toggle for Demo Mode, tap-active-tab scroll-to-top, toast notifications, and sync status indicators consistent across all clients.
+
+2. **Platform-Native Feature Adaptation**
+   - **HarmonyOS**: **Smart Grip Posture / Handedness** (`@kit.MultimodalAwarenessKit` operating/holding hand detection, `HdsTabsFloatingStyle.adaptToHandedness`, ergonomic one-handed layout alignment with `auto`/`left`/`center`/`right` override in settings), foldable dual-pane hinge/crease adaptation, compute-adaptive HDS immersive materials, HarmonyOS Live View Kit, and home-screen service widgets.
+   - **iOS**: Native Liquid Glass (`glassEffect` / `GlassEffectContainer`), native `TabView` scroll-down minimization and bottom accessory, Dynamic Island / Live Activity, WidgetKit, Secure Enclave + Face ID / Touch ID, and `HapticEngine`.
+   - **Upcoming Android**: Material 3 Expressive collapsing bottom bars and spring motion, Live Updates ongoing charging notifications, Glance home-screen widgets, Predictive Back, and Android Keystore / StrongBox + `BiometricPrompt`.
+
+3. **Cross-Platform Parity Verification**
+   - Whenever a client undergoes UI refactoring or adds new interactions, verify key visual hierarchy and scroll-collapse/status-merge parity against peer clients before merging.
+
+## 3. Contract & Security Invariants
 
 - **Contract First**: [contract/](contract/) is the single source of truth for REST/WebSocket snapshots, catalogs, provider adapters, and 3D model packs.
 - **L0–L4 Fail-Closed Execution**: Never downgrade security checks on missing, stale, or mismatched-source provider telemetry; unready or invalid provider manifests force vehicle actions to `L4` (permanently disabled).

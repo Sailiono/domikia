@@ -19,6 +19,9 @@ To keep this project legally clean, vendor-neutral, and safe for everyone:
 4. **Demo Mode Complete Privacy & Redaction (iOS / HarmonyOS / Android)**
    - All client platforms (and new UI views, widgets, notifications, or 3D features) must follow the [Demo Mode Privacy Specification](AGENTS.md#1-demo-mode-complete-privacy--redaction-specification-all-clients) so `demoMode == true` hides all locations, plates, third-party brands, and live gateways and blocks live control at the transport layer.
 
+5. **Cross-Platform Parity & Platform-Native Craft**
+   - New UI work across iOS, HarmonyOS, and Android should preserve visual hierarchy and scroll-driven dock collapse + status pill merge parity while adapting platform-native capabilities as described in [Cross-Platform Visual/Interaction Parity & Platform-Native Adaptation](AGENTS.md#2-cross-platform-visualinteraction-parity--platform-native-adaptation).
+
 ## Running Local Checks
 
 ```bash
