@@ -2,7 +2,10 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**Safety-first self-hosted gateway & native cross-platform companion (iOS / HarmonyOS)** built on open JSON contracts for **Home Assistant**, **energy/EVSE adapters**, **space automation**, and **unified 3D model packs**.
+**A unified self-hosted smart-living platform & native cross-platform companion (iOS / HarmonyOS)** built on open JSON contracts — connecting **vehicles, EV chargers/energy meters, and whole-home devices/spaces**, with **extensible 3D model packs** and **risk-tiered safety gates**.
+
+> [!NOTE]
+> **Platform, Not a Car-Only App**: Although showcase videos highlight vehicle and charging controls for visual demonstration, Domikia is an open, multi-device platform across **cars, EV chargers/meters, and smart-home rooms/appliances**. For vehicles, Domikia supports **any vehicle you can import and connect yourself** via bring-your-own `.glb`/`.usdz` 3D Model Packs and open standards (Home Assistant or Provider Protocol v1). Domikia provides the platform, contracts, and native clients — it does **not** bundle proprietary OEM vehicle-control connectors.
 
 ## Key Highlights
 
