@@ -793,12 +793,204 @@ func TestScheduledAutomationActionBlockedAfterSessionRevocationMidRun(t *testing
 		t.Fatalf("expected rule disabled and version incremented after revocation, got enabled=%v ver=%d initialVer=%d", afterRec.Enabled, afterRec.Version, initialVer)
 	}
 
-	_, err = exec.ExecuteAutomatedWithGuards(context.Background(), "automation:"+created.ID, dev.ID, "", created.ID, initialVer, "charger.primary", "start", nil, false)
+	_, err = exec.ExecuteAutomatedWithGuards(context.Background(), "automation:"+created.ID, dev.ID, "", commands.AutomatedGuardOpts{
+		RuleID:              created.ID,
+		RuleUID:             created.RuleUID,
+		ExpectedRuleVersion: initialVer,
+		RequireRuleEnabled:  true,
+	}, "charger.primary", "start", nil, false)
 	var actErr *commands.ActionError
 	if !errors.As(err, &actErr) || actErr.HTTPStatus != http.StatusConflict || actErr.Code != "rule_revoked" {
 		t.Fatalf("expected 409 rule_revoked for stale reservation, got err=%v", err)
 	}
 	if chgCmd.count() != 0 {
 		t.Fatalf("expected 0 charger dispatches after stale reservation check, got %d", chgCmd.count())
+	}
+}
+
+func TestAutomationConditionReevaluatedUnderLockAndRuleUIDBlocksDeleteRecreate(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := config.Config{}
+	cfg.Resources.Vehicle.ID = "vehicle.primary"
+	cfg.Resources.Charger.ID = "charger.primary"
+	cfg.DirectVehicle.Enabled = true
+	cfg.DirectCharger.Enabled = true
+
+	proj := projection.NewEngine(cfg, st)
+	exec := commands.NewExecutor(cfg, st, proj, nil)
+
+	now := time.Now().Unix()
+	boolPtr := func(b bool) *bool { return &b }
+	intPtr := func(v int) *int { return &v }
+	floatPtr := func(v float64) *float64 { return &v }
+
+	seedParkedWithSOC := func(soc float64, rev string) {
+		proj.OnDirectVehicle(provider.VehicleSnapshot{
+			Connected: true, Online: true, Parked: boolPtr(true), Moving: false,
+			MoveStatus: intPtr(0), MoveStatusKnown: true,
+			SpeedKmh: floatPtr(0), SpeedKnown: true,
+			SOCPct:   &soc,
+			StateRev: rev, MeasuredAt: &now, ReceivedAt: now,
+		})
+	}
+	seedParkedWithSOC(70, "vrev_cond_1")
+	proj.OnDirectCharger(charger.Snapshot{
+		Connected: true, ObservedAt: now, MeasuredAt: &now,
+		Plugged: boolPtr(true), Charging: boolPtr(false), PlugCycleID: "cyc_cond_1",
+	})
+
+	genKey := func() (string, string) {
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spki, err := x509.MarshalPKIXPublicKey(&k.PublicKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := sha256.Sum256(spki)
+		return base64.StdEncoding.EncodeToString(spki), hex.EncodeToString(h[:])
+	}
+	sessPub, jkt := genKey()
+	actPub, _ := genKey()
+	code, _, err := st.CreatePairingCodeWithOptions("CondPhone", time.Minute, false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, err := st.RedeemPairingCodeWithPolicy(code, "ios", "CondPhone", sessPub, actPub, jkt, "legacy", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt1, famID, _, err := st.IssueRefreshToken(dev.ID, "", 24*time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rt1
+
+	var onVeh func()
+	vehHook := &hookDirectCommander{
+		onExec: func(_ string) error {
+			if onVeh != nil {
+				onVeh()
+			}
+			return nil
+		},
+	}
+	chgCmd := &fakeDirectCommander{}
+	exec.SetDirectProviders(vehHook, chgCmd)
+
+	eng := NewEngine(st, proj, exec)
+	eng.nowFn = func() int64 { return now }
+
+	// Case 1: Condition expires mid-run before Action 2 acquires its resource lock
+	onVeh = func() {
+		seedParkedWithSOC(90, "vrev_cond_2")
+	}
+	rCond, err := eng.ValidateAndSaveWithSession(dev.ID, famID, RuleDTO{
+		ID:          "rule_cond_mid",
+		Name:        "低电量才允许执行",
+		Enabled:     true,
+		Trigger:     TriggerSpec{Kind: "manual"},
+		Conditions:  []ConditionSpec{{Kind: "soc_below", Value: 80}},
+		Actions:     []ActionSpec{{ResourceID: "vehicle.primary", ActionID: "ac_off"}, {ResourceID: "charger.primary", ActionID: "start"}},
+		CooldownSec: 60,
+	}, true)
+	if err != nil {
+		t.Fatalf("save cond rule: %v", err)
+	}
+	resCond, err := eng.RunRuleNowWithSession(context.Background(), dev.ID, famID, rCond.ID, false)
+	if err != nil {
+		t.Fatalf("RunRuleNowWithSession unexpected err: %v", err)
+	}
+	if resCond.Status != "partial" || vehHook.count() != 1 || chgCmd.count() != 0 {
+		t.Fatalf("expected Action 2 blocked when condition failed mid-run, res=%+v veh=%d chg=%d", resCond, vehHook.count(), chgCmd.count())
+	}
+
+	// Case 2: Delete + recreate with the SAME ID (both start at version=1) must fail under-lock due to distinct RuleUID
+	rRecreate, err := eng.ValidateAndSaveWithSession(dev.ID, famID, RuleDTO{
+		ID:          "rule_recreate_uid",
+		Name:        "重建规则 v1",
+		Enabled:     true,
+		Trigger:     TriggerSpec{Kind: "manual"},
+		Actions:     []ActionSpec{{ResourceID: "charger.primary", ActionID: "start"}},
+		CooldownSec: 60,
+	}, true)
+	if err != nil || rRecreate.RuleUID == "" || rRecreate.Version != 1 {
+		t.Fatalf("expected RuleUID populated and version=1, err=%v r=%+v", err, rRecreate)
+	}
+	if err := eng.DeleteRuleWithSession(dev.ID, famID, rRecreate.ID); err != nil {
+		t.Fatalf("delete recreated rule: %v", err)
+	}
+	rRecreated, err := eng.ValidateAndSaveWithSession(dev.ID, famID, RuleDTO{
+		ID:          "rule_recreate_uid",
+		Name:        "重建规则 v2",
+		Enabled:     true,
+		Trigger:     TriggerSpec{Kind: "manual"},
+		Actions:     []ActionSpec{{ResourceID: "charger.primary", ActionID: "start"}},
+		CooldownSec: 60,
+	}, true)
+	if err != nil || rRecreated.RuleUID == "" || rRecreated.RuleUID == rRecreate.RuleUID || rRecreated.Version != 1 {
+		t.Fatalf("expected new unique RuleUID with version=1, orig=%q new=%q ver=%d err=%v", rRecreate.RuleUID, rRecreated.RuleUID, rRecreated.Version, err)
+	}
+	_, err = exec.ExecuteAutomatedWithGuards(context.Background(), "automation:"+rRecreate.ID, dev.ID, "", commands.AutomatedGuardOpts{
+		RuleID:              rRecreate.ID,
+		RuleUID:             rRecreate.RuleUID,
+		ExpectedRuleVersion: rRecreate.Version,
+		RequireRuleEnabled:  true,
+	}, "charger.primary", "start", nil, false)
+	var actErr *commands.ActionError
+	if !errors.As(err, &actErr) || actErr.HTTPStatus != http.StatusConflict || actErr.Code != "rule_revoked" {
+		t.Fatalf("expected 409 rule_revoked for stale RuleUID after delete+recreate, got %v", err)
+	}
+	if chgCmd.count() != 0 {
+		t.Fatalf("expected 0 charger dispatches after stale RuleUID check, got %d", chgCmd.count())
+	}
+
+	// Case 3: Manual run edited mid-flight bumps version -> Action 2 blocked under lock
+	seedParkedWithSOC(70, "vrev_cond_3")
+	rManualEdit, err := eng.ValidateAndSaveWithSession(dev.ID, famID, RuleDTO{
+		ID:          "rule_manual_mid_edit",
+		Name:        "手动运行中途编辑",
+		Enabled:     true,
+		Trigger:     TriggerSpec{Kind: "manual"},
+		Actions:     []ActionSpec{{ResourceID: "vehicle.primary", ActionID: "ac_off"}, {ResourceID: "charger.primary", ActionID: "start"}},
+		CooldownSec: 60,
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	onVeh = func() {
+		updated := rManualEdit
+		updated.Name = "已编辑移除后续动作"
+		updated.Actions = []ActionSpec{{ResourceID: "vehicle.primary", ActionID: "ac_off"}}
+		if _, uErr := eng.ValidateAndSaveWithSession(dev.ID, famID, updated, false); uErr != nil {
+			t.Fatalf("mid-run edit failed: %v", uErr)
+		}
+	}
+	resManual, err := eng.RunRuleNowWithSession(context.Background(), dev.ID, famID, rManualEdit.ID, false)
+	if err != nil {
+		t.Fatalf("manual run err: %v", err)
+	}
+	if resManual.Status != "partial" || vehHook.count() != 2 || chgCmd.count() != 0 {
+		t.Fatalf("expected Action 2 blocked after mid-run manual edit, res=%+v veh=%d chg=%d", resManual, vehHook.count(), chgCmd.count())
+	}
+
+	// Case 4: Malformed stored ConditionsJSON must fail closed in recordToDTO (never silent unconditional)
+	badRec := store.AutomationRule{
+		ID:             "rule_bad_cond",
+		RuleUID:        "ruid_bad",
+		Name:           "损坏条件",
+		TriggerJSON:    `{"kind":"manual"}`,
+		ConditionsJSON: `{"not":"an array"}`,
+		ActionsJSON:    `[{"resourceId":"charger.primary","actionId":"start"}]`,
+		Version:        1,
+	}
+	if _, err := recordToDTO(badRec); err == nil {
+		t.Fatal("expected malformed ConditionsJSON to fail closed in recordToDTO")
 	}
 }

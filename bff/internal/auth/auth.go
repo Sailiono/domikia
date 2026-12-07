@@ -26,11 +26,12 @@ const (
 )
 
 var (
-	ErrInvalidKey       = errors.New("invalid P-256 public key")
-	ErrInvalidToken     = errors.New("invalid or expired JWT")
-	ErrInvalidDPoP      = errors.New("invalid DPoP proof")
-	ErrDPoPReplay       = errors.New("replayed DPoP jti")
-	ErrInvalidSignature = errors.New("invalid P-256 signature")
+	ErrInvalidKey        = errors.New("invalid P-256 public key")
+	ErrInvalidToken      = errors.New("invalid or expired JWT")
+	ErrInvalidDPoP       = errors.New("invalid DPoP proof")
+	ErrDPoPReplay        = errors.New("replayed DPoP jti")
+	ErrDPoPQuotaExceeded = errors.New("dpop jti quota exceeded")
+	ErrInvalidSignature  = errors.New("invalid P-256 signature")
 )
 
 type ECJWK struct {
@@ -50,35 +51,112 @@ type AccessClaims struct {
 	Exp int64  `json:"exp"`
 }
 
+const (
+	dpopMaxEntriesPerKey = 256
+	dpopMaxTrackedKeys   = 2048
+)
+
+type jtiEntry struct {
+	jti string
+	exp int64
+}
+
+type jtiKeyBucket struct {
+	seen      map[string]int64
+	queue     []jtiEntry
+	lastTouch int64
+}
+
 type JTIReplayGuard struct {
-	mu      sync.Mutex
-	entries map[string]int64
+	mu        sync.Mutex
+	maxPerKey int
+	maxKeys   int
+	buckets   map[string]*jtiKeyBucket
 }
 
 func NewJTIReplayGuard() *JTIReplayGuard {
-	return &JTIReplayGuard{entries: make(map[string]int64)}
+	return &JTIReplayGuard{
+		maxPerKey: dpopMaxEntriesPerKey,
+		maxKeys:   dpopMaxTrackedKeys,
+		buckets:   make(map[string]*jtiKeyBucket),
+	}
 }
 
-// CheckAndMark records a single-use jti up to exp, pruning stale entries cleanly.
-func (g *JTIReplayGuard) CheckAndMark(jti string, now, ttlSec int64) error {
-	if len(jti) < 8 || len(jti) > 128 {
+func pruneBucket(b *jtiKeyBucket, now, maxPerKey int64) {
+	head := 0
+	for head < len(b.queue) && b.queue[head].exp <= now {
+		e := b.queue[head]
+		if curExp, ok := b.seen[e.jti]; ok && curExp == e.exp {
+			delete(b.seen, e.jti)
+		}
+		head++
+	}
+	if head > 0 {
+		if head == len(b.queue) {
+			b.queue = b.queue[:0]
+		} else if cap(b.queue) > int(maxPerKey)*2 && len(b.queue)-head <= int(maxPerKey)/2 {
+			copy(b.queue, b.queue[head:])
+			b.queue = b.queue[:len(b.queue)-head]
+		} else {
+			b.queue = b.queue[head:]
+		}
+	}
+}
+
+// CheckAndMarkForKey records a single-use jti for a bounded per-key bucket with FIFO expiry pruning.
+func (g *JTIReplayGuard) CheckAndMarkForKey(key, jti string, now, ttlSec int64) error {
+	if key == "" || len(jti) < 8 || len(jti) > 128 {
 		return ErrInvalidDPoP
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for k, exp := range g.entries {
-		if exp <= now {
-			delete(g.entries, k)
+
+	b, exists := g.buckets[key]
+	if exists {
+		pruneBucket(b, now, int64(g.maxPerKey))
+		if len(b.seen) == 0 {
+			delete(g.buckets, key)
+			exists = false
 		}
 	}
-	if _, exists := g.entries[jti]; exists {
-		return ErrDPoPReplay
+	if exists {
+		if exp, seen := b.seen[jti]; seen && exp > now {
+			return ErrDPoPReplay
+		}
+		if len(b.seen) >= g.maxPerKey {
+			return ErrDPoPQuotaExceeded
+		}
+	} else {
+		if len(g.buckets) >= g.maxKeys {
+			for k, bk := range g.buckets {
+				pruneBucket(bk, now, int64(g.maxPerKey))
+				if len(bk.seen) == 0 {
+					delete(g.buckets, k)
+				}
+			}
+			if len(g.buckets) >= g.maxKeys {
+				return ErrDPoPQuotaExceeded
+			}
+		}
+		b = &jtiKeyBucket{
+			seen: make(map[string]int64),
+		}
+		g.buckets[key] = b
 	}
-	if len(g.entries) >= 32768 {
-		return ErrDPoPReplay
-	}
-	g.entries[jti] = now + ttlSec
+
+	exp := now + ttlSec
+	b.seen[jti] = exp
+	b.queue = append(b.queue, jtiEntry{jti: jti, exp: exp})
+	b.lastTouch = now
 	return nil
+}
+
+// CheckAndMark records a single-use jti, scoping per-key if prefixed with "<key>:<jti>".
+func (g *JTIReplayGuard) CheckAndMark(jti string, now, ttlSec int64) error {
+	if idx := strings.IndexByte(jti, ':'); idx > 0 {
+		return g.CheckAndMarkForKey(jti[:idx], jti[idx+1:], now, ttlSec)
+	}
+	return g.CheckAndMarkForKey("_global", jti, now, ttlSec)
 }
 
 // LoadOrCreateSecret loads a 32-byte HMAC secret from path or creates it with 0600 permissions.
@@ -356,7 +434,7 @@ func VerifyDPoP(proof, method string, candidateURIs []string, expectedJKT, acces
 		return "", ErrInvalidDPoP
 	}
 	if guard != nil {
-		if err := guard.CheckAndMark(jkt+":"+pld.JTI, now, DPoPWindowSeconds*2); err != nil {
+		if err := guard.CheckAndMarkForKey(jkt, pld.JTI, now, DPoPWindowSeconds*2+1); err != nil {
 			return "", err
 		}
 	}

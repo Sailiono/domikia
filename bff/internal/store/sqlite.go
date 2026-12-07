@@ -105,6 +105,7 @@ type MeterMonthRecord struct {
 
 type AutomationRule struct {
 	ID              string `json:"id"`
+	RuleUID         string `json:"-"`
 	OwnerDeviceID   string `json:"ownerDeviceId,omitempty"`
 	Name            string `json:"name"`
 	Description     string `json:"description"`
@@ -277,6 +278,7 @@ CREATE TABLE IF NOT EXISTS meter_monthly (
 );
 CREATE TABLE IF NOT EXISTS automations (
 	id TEXT PRIMARY KEY,
+	rule_uid TEXT NOT NULL DEFAULT '',
 	owner_device_id TEXT NOT NULL DEFAULT '',
 	name TEXT NOT NULL,
 	description TEXT NOT NULL DEFAULT '',
@@ -365,6 +367,28 @@ func (s *Store) ensureAutomationsVersionColumn() error {
 			return fmt.Errorf("add automations.owner_device_id: %w", err)
 		}
 	}
+	if !cols["rule_uid"] {
+		if _, err := s.db.Exec(`ALTER TABLE automations ADD COLUMN rule_uid TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add automations.rule_uid: %w", err)
+		}
+	}
+	missingRows, err := s.db.Query(`SELECT id FROM automations WHERE rule_uid = ''`)
+	if err != nil {
+		return fmt.Errorf("query missing rule_uid: %w", err)
+	}
+	var missingIDs []string
+	for missingRows.Next() {
+		var rid string
+		if err := missingRows.Scan(&rid); err == nil {
+			missingIDs = append(missingIDs, rid)
+		}
+	}
+	_ = missingRows.Close()
+	for _, rid := range missingIDs {
+		if _, err := s.db.Exec(`UPDATE automations SET rule_uid = ? WHERE id = ? AND rule_uid = ''`, "ruid_"+randomHex(12), rid); err != nil {
+			return fmt.Errorf("backfill automations.rule_uid: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -421,6 +445,25 @@ func randomHex(nBytes int) string {
 func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
+}
+
+// HasActivePairingCode reports whether code matches an unconsumed, non-expired pairing secret.
+func (s *Store) HasActivePairingCode(code string, now int64) (bool, error) {
+	if strings.TrimSpace(code) == "" {
+		return false, nil
+	}
+	var exp, used int64
+	err := s.db.QueryRow(
+		`SELECT expires_at, used_at FROM pairing_codes WHERE code_hash = ?`,
+		sha256Hex(code),
+	).Scan(&exp, &used)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return used == 0 && exp >= now, nil
 }
 
 // CreatePairingCode generates a short-lived one-time pairing secret defaulting to legacy action-key policy.
@@ -1271,7 +1314,7 @@ func (s *Store) RecordAudit(deviceID, resourceID, actionID, level, decision, rea
 
 func (s *Store) ListAutomations() ([]AutomationRule, error) {
 	rows, err := s.db.Query(
-		`SELECT id, owner_device_id, name, description, category, enabled, trigger_json, conditions_json, actions_json,
+		`SELECT id, rule_uid, owner_device_id, name, description, category, enabled, trigger_json, conditions_json, actions_json,
 		        cooldown_sec, last_triggered_at, last_status, last_message, version, created_at, updated_at
 		 FROM automations ORDER BY created_at ASC, id ASC`,
 	)
@@ -1284,7 +1327,7 @@ func (s *Store) ListAutomations() ([]AutomationRule, error) {
 		var r AutomationRule
 		var enabledInt int
 		if err := rows.Scan(
-			&r.ID, &r.OwnerDeviceID, &r.Name, &r.Description, &r.Category, &enabledInt,
+			&r.ID, &r.RuleUID, &r.OwnerDeviceID, &r.Name, &r.Description, &r.Category, &enabledInt,
 			&r.TriggerJSON, &r.ConditionsJSON, &r.ActionsJSON,
 			&r.CooldownSec, &r.LastTriggeredAt, &r.LastStatus, &r.LastMessage,
 			&r.Version, &r.CreatedAt, &r.UpdatedAt,
@@ -1301,12 +1344,12 @@ func (s *Store) GetAutomation(id string) (AutomationRule, error) {
 	var r AutomationRule
 	var enabledInt int
 	err := s.db.QueryRow(
-		`SELECT id, owner_device_id, name, description, category, enabled, trigger_json, conditions_json, actions_json,
+		`SELECT id, rule_uid, owner_device_id, name, description, category, enabled, trigger_json, conditions_json, actions_json,
 		        cooldown_sec, last_triggered_at, last_status, last_message, version, created_at, updated_at
 		 FROM automations WHERE id = ?`,
 		id,
 	).Scan(
-		&r.ID, &r.OwnerDeviceID, &r.Name, &r.Description, &r.Category, &enabledInt,
+		&r.ID, &r.RuleUID, &r.OwnerDeviceID, &r.Name, &r.Description, &r.Category, &enabledInt,
 		&r.TriggerJSON, &r.ConditionsJSON, &r.ActionsJSON,
 		&r.CooldownSec, &r.LastTriggeredAt, &r.LastStatus, &r.LastMessage,
 		&r.Version, &r.CreatedAt, &r.UpdatedAt,
@@ -1326,9 +1369,10 @@ func (s *Store) UpsertAutomation(rule AutomationRule) error {
 	if rule.Enabled {
 		enabledInt = 1
 	}
+	ruleUID := "ruid_" + randomHex(12)
 	_, err := s.db.Exec(
-		`INSERT INTO automations (id, owner_device_id, name, description, category, enabled, trigger_json, conditions_json, actions_json, cooldown_sec, last_triggered_at, last_status, last_message, version, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+		`INSERT INTO automations (id, rule_uid, owner_device_id, name, description, category, enabled, trigger_json, conditions_json, actions_json, cooldown_sec, last_triggered_at, last_status, last_message, version, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 		   owner_device_id=CASE WHEN excluded.owner_device_id != '' THEN excluded.owner_device_id ELSE automations.owner_device_id END,
 		   name=excluded.name,
@@ -1341,7 +1385,7 @@ func (s *Store) UpsertAutomation(rule AutomationRule) error {
 		   cooldown_sec=excluded.cooldown_sec,
 		   version=automations.version + 1,
 		   updated_at=excluded.updated_at`,
-		rule.ID, rule.OwnerDeviceID, rule.Name, rule.Description, rule.Category, enabledInt,
+		rule.ID, ruleUID, rule.OwnerDeviceID, rule.Name, rule.Description, rule.Category, enabledInt,
 		rule.TriggerJSON, rule.ConditionsJSON, rule.ActionsJSON,
 		rule.CooldownSec, rule.LastTriggeredAt, rule.LastStatus, rule.LastMessage,
 		rule.CreatedAt, rule.UpdatedAt,
@@ -1381,10 +1425,11 @@ func (s *Store) CreateAutomationAtomicWithSession(rule AutomationRule, maxRules 
 	if rule.Enabled {
 		enabledInt = 1
 	}
+	ruleUID := "ruid_" + randomHex(12)
 	if _, err := tx.Exec(
-		`INSERT INTO automations (id, owner_device_id, name, description, category, enabled, trigger_json, conditions_json, actions_json, cooldown_sec, last_triggered_at, last_status, last_message, version, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', 1, ?, ?)`,
-		rule.ID, rule.OwnerDeviceID, rule.Name, rule.Description, rule.Category, enabledInt,
+		`INSERT INTO automations (id, rule_uid, owner_device_id, name, description, category, enabled, trigger_json, conditions_json, actions_json, cooldown_sec, last_triggered_at, last_status, last_message, version, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', 1, ?, ?)`,
+		rule.ID, ruleUID, rule.OwnerDeviceID, rule.Name, rule.Description, rule.Category, enabledInt,
 		rule.TriggerJSON, rule.ConditionsJSON, rule.ActionsJSON,
 		rule.CooldownSec, rule.CreatedAt, rule.UpdatedAt,
 	); err != nil {
@@ -1452,17 +1497,18 @@ func (s *Store) UpdateAutomationOwnedWithSession(rule AutomationRule, actorDevic
 	return ErrRuleConflict
 }
 
-func (s *Store) IsAutomationReservationValid(ruleID string, expectedVersion int64) (bool, error) {
-	if ruleID == "" || expectedVersion <= 0 {
+func (s *Store) IsAutomationReservationValid(ruleID, ruleUID string, expectedVersion int64, requireEnabled bool) (bool, error) {
+	if ruleID == "" || ruleUID == "" || expectedVersion <= 0 {
 		return false, nil
 	}
 	var cnt int
-	err := s.db.QueryRow(
-		`SELECT COUNT(*) FROM automations
-		 WHERE id = ? AND enabled = 1 AND version = ?
-		   AND (owner_device_id = '' OR EXISTS (SELECT 1 FROM devices d WHERE d.id = automations.owner_device_id AND d.revoked_at = 0))`,
-		ruleID, expectedVersion,
-	).Scan(&cnt)
+	query := `SELECT COUNT(*) FROM automations
+		 WHERE id = ? AND rule_uid = ? AND version = ?
+		   AND (owner_device_id = '' OR EXISTS (SELECT 1 FROM devices d WHERE d.id = automations.owner_device_id AND d.revoked_at = 0))`
+	if requireEnabled {
+		query += ` AND enabled = 1`
+	}
+	err := s.db.QueryRow(query, ruleID, ruleUID, expectedVersion).Scan(&cnt)
 	if err != nil {
 		return false, err
 	}

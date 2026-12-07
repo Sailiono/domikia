@@ -243,13 +243,26 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "missing_dpop", "配对必须携带 DPoP 设备密钥证明")
 		return
 	}
-	gotJKT, err := auth.VerifyDPoP(proof, r.Method, s.candidateURIs(r), jkt, "", s.nowFn(), s.pairJTIGuard)
+	now := s.nowFn()
+	hasCode, err := s.store.HasActivePairingCode(body.Code, now)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "store_unavailable", "配对校验暂时不可用")
+		return
+	}
+	if !hasCode {
+		writeErr(w, http.StatusUnauthorized, "pairing_failed", "配对码无效或已过期")
+		return
+	}
+	gotJKT, err := auth.VerifyDPoP(proof, r.Method, s.candidateURIs(r), jkt, "", now, s.pairJTIGuard)
+	if errors.Is(err, auth.ErrDPoPQuotaExceeded) {
+		writeErr(w, http.StatusTooManyRequests, "rate_limited", "请求过于频繁")
+		return
+	}
 	if err != nil || gotJKT != jkt {
 		writeErr(w, http.StatusUnauthorized, "invalid_dpop", "设备密钥证明失败")
 		return
 	}
 
-	now := s.nowFn()
 	dev, err := s.store.RedeemPairingCodeWithPolicy(body.Code, body.Platform, body.Name, body.SessionPub, body.ActionPub, jkt, body.ActionKeyPolicy, now)
 	if err != nil {
 		writeErr(w, http.StatusUnauthorized, "pairing_failed", "配对码无效或已过期")
@@ -399,10 +412,6 @@ func (s *Server) withAuth(next authedHandler) http.HandlerFunc {
 			writeErr(w, http.StatusUnauthorized, "invalid_token", "访问令牌无效或已过期")
 			return
 		}
-		if _, err := auth.VerifyDPoP(proof, r.Method, s.candidateURIs(r), claims.JKT, token, now, s.jtiGuard); err != nil {
-			writeErr(w, http.StatusUnauthorized, "invalid_dpop", "DPoP 证明校验失败")
-			return
-		}
 		dev, err := s.store.GetActiveDevice(claims.Sub)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrDeviceRevoked) {
@@ -423,6 +432,18 @@ func (s *Server) withAuth(next authedHandler) http.HandlerFunc {
 		}
 		if !active {
 			writeErr(w, http.StatusUnauthorized, "session_revoked", "会话已失效或已被撤销，请重新配对")
+			return
+		}
+		if !s.allowIPRate(dev.ID, "auth_req", 240, 60) {
+			writeErr(w, http.StatusTooManyRequests, "rate_limited", "请求过于频繁")
+			return
+		}
+		if _, err := auth.VerifyDPoP(proof, r.Method, s.candidateURIs(r), claims.JKT, token, now, s.jtiGuard); err != nil {
+			if errors.Is(err, auth.ErrDPoPQuotaExceeded) {
+				writeErr(w, http.StatusTooManyRequests, "rate_limited", "请求过于频繁")
+				return
+			}
+			writeErr(w, http.StatusUnauthorized, "invalid_dpop", "DPoP 证明校验失败")
 			return
 		}
 		ctx := context.WithValue(r.Context(), authSessionCtxKey{}, authSession{

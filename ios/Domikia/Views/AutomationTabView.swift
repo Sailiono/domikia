@@ -63,6 +63,8 @@ struct AutomationTabView: View {
     @State private var editCooldown = 1800
     @State private var editCondKinds: [String] = []
     @State private var editActionKeys: [String] = ["prepare_on"]
+    @State private var editorHasUnsupportedFields = false
+    @State private var originalRule: AutomationRule? = nil
     @State private var initializedEditor = false
 
     private func resetEditorForCurrentMode() {
@@ -86,6 +88,8 @@ struct AutomationTabView: View {
         editCooldown = 1800
         editCondKinds = []
         editActionKeys = ["prepare_on"]
+        editorHasUnsupportedFields = false
+        originalRule = nil
         initializedEditor = false
     }
 
@@ -104,6 +108,8 @@ struct AutomationTabView: View {
         editCooldown = 1800
         editCondKinds = ["at_home"]
         editActionKeys = ["prepare_on"]
+        editorHasUnsupportedFields = false
+        originalRule = nil
         if !isWideLayout { editorPresented = true }
     }
 
@@ -120,12 +126,27 @@ struct AutomationTabView: View {
         editTrigTemp = r.trigger.thresholdC != 0 ? r.trigger.thresholdC : (editTrigKind == "temp_above" ? 36 : 8)
         editTrigSoc = r.trigger.socPct > 0 ? r.trigger.socPct : 30
         editCooldown = r.cooldownSec > 0 ? r.cooldownSec : 1800
+        originalRule = r
+        let supportedTrigKinds = ["schedule", "tou_valley", "geofence", "temp_below", "temp_above", "charger_plugged", "vehicle_soc_below", "manual"]
+        var unsupported = !supportedTrigKinds.contains(editTrigKind)
+        for cond in r.conditions where !conditionOptions.contains(where: { $0.kind == cond.kind }) {
+            unsupported = true
+        }
         editCondKinds = r.conditions.map(\.kind)
 
-        let aKeys: [String] = r.actions.compactMap { act in
-            safeActionOptions.first(where: { $0.resourceId == act.resourceId && $0.actionId == act.actionId })?.key
+        var aKeys: [String] = []
+        for act in r.actions {
+            if let opt = safeActionOptions.first(where: { $0.resourceId == act.resourceId && $0.actionId == act.actionId }) {
+                aKeys.append(opt.key)
+            } else {
+                unsupported = true
+            }
         }
-        editActionKeys = aKeys.isEmpty ? ["prepare_on"] : aKeys
+        if r.actions.isEmpty {
+            unsupported = true
+        }
+        editorHasUnsupportedFields = unsupported
+        editActionKeys = aKeys
         if openSheet { editorPresented = true }
     }
 
@@ -143,7 +164,13 @@ struct AutomationTabView: View {
         var t = AutomationTrigger()
         t.kind = editTrigKind
         t.timeHhmm = editTrigTime
-        if editTrigKind == "schedule" { t.weekdays = [1, 2, 3, 4, 5] }
+        if editTrigKind == "schedule" {
+            if !editorIsNew, let orig = originalRule, orig.trigger.kind == "schedule" {
+                t.weekdays = orig.trigger.weekdays
+            } else {
+                t.weekdays = [1, 2, 3, 4, 5]
+            }
+        }
         t.zone = editTrigZone
         t.thresholdC = editTrigTemp
         t.socPct = editTrigSoc
@@ -151,11 +178,25 @@ struct AutomationTabView: View {
 
         r.conditions = editCondKinds.compactMap { kind in
             guard let opt = conditionOptions.first(where: { $0.kind == kind }) else { return nil }
-            return AutomationCondition(kind: kind, value: opt.value)
+            let preservedValue = (!editorIsNew ? originalRule?.conditions.first(where: { $0.kind == kind })?.value : nil) ?? opt.value
+            return AutomationCondition(kind: kind, value: preservedValue)
         }
+        var usedOrigIndices: Set<Int> = []
         r.actions = editActionKeys.compactMap { key in
             guard let opt = safeActionOptions.first(where: { $0.key == key }) else { return nil }
-            return AutomationAction(resourceId: opt.resourceId, actionId: opt.actionId, paramsJson: opt.paramsJson, label: opt.label)
+            var matchedOrig: AutomationAction?
+            if !editorIsNew, let orig = originalRule {
+                for (idx, act) in orig.actions.enumerated() where !usedOrigIndices.contains(idx) {
+                    if act.resourceId == opt.resourceId && act.actionId == opt.actionId {
+                        matchedOrig = act
+                        usedOrigIndices.insert(idx)
+                        break
+                    }
+                }
+            }
+            let paramsJson = (matchedOrig?.paramsJson.isEmpty == false ? matchedOrig?.paramsJson : nil) ?? opt.paramsJson
+            let label = (matchedOrig?.label.isEmpty == false ? matchedOrig?.label : nil) ?? opt.label
+            return AutomationAction(resourceId: opt.resourceId, actionId: opt.actionId, paramsJson: paramsJson, label: label)
         }
         return r
     }
@@ -578,6 +619,13 @@ struct AutomationTabView: View {
                 }
             }
 
+            if !editorIsNew && editorHasUnsupportedFields {
+                Text("此规则包含当前客户端编辑器不支持的高级触发器、条件或动作，已锁定为只读以防止覆盖丢失安全条件。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.coral)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
             HStack(spacing: 8) {
                 if !editorIsNew && !editId.isEmpty && !editId.hasPrefix("preset_") {
                     Button("删除") {
@@ -592,7 +640,7 @@ struct AutomationTabView: View {
 
                 if !editorIsNew && !editId.isEmpty {
                     Button("演练验证") {
-                        let built = buildRuleFromEditor()
+                        let built = (!editorIsNew && editorHasUnsupportedFields) ? (originalRule ?? buildRuleFromEditor()) : buildRuleFromEditor()
                         Task { await store.runAutomationRule(built, dryRun: true) }
                     }
                     .buttonStyle(.glass)
@@ -602,6 +650,7 @@ struct AutomationTabView: View {
                 }
 
                 Button(editorIsNew ? "创建规则" : "保存规则") {
+                    guard (editorIsNew || !editorHasUnsupportedFields), !editActionKeys.isEmpty else { return }
                     let built = buildRuleFromEditor()
                     let isNew = editorIsNew
                     Task { await store.saveAutomationRule(built, isCreate: isNew) }
@@ -611,6 +660,7 @@ struct AutomationTabView: View {
                 .tint(palette.teal)
                 .controlSize(.small)
                 .frame(maxWidth: .infinity)
+                .disabled(store.busyAction || (!editorIsNew && editorHasUnsupportedFields) || editActionKeys.isEmpty)
             }
         }
         .padding(16)

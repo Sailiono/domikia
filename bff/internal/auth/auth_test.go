@@ -9,6 +9,8 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math/big"
 	"testing"
 
@@ -128,5 +130,31 @@ func TestJWTDPoPReplyAndChallengeSignature(t *testing.T) {
 	raw64[0] ^= 0xff
 	if err := auth.VerifyP256Signature(pub, msg, base64.StdEncoding.EncodeToString(raw64)); err == nil {
 		t.Fatal("corrupted signature must fail")
+	}
+}
+
+func TestJTIReplayGuardIsolatesKeysAndBoundsPerKeyQuota(t *testing.T) {
+	guard := auth.NewJTIReplayGuard()
+	now := int64(1765000000)
+
+	for i := 0; i < 256; i++ {
+		jti := fmt.Sprintf("jti-key-a-%04d", i)
+		if err := guard.CheckAndMarkForKey("jkt_a", jti, now, 121); err != nil {
+			t.Fatalf("entry %d failed unexpectedly: %v", i, err)
+		}
+	}
+	if err := guard.CheckAndMarkForKey("jkt_a", "jti-key-a-overflow", now, 121); !errors.Is(err, auth.ErrDPoPQuotaExceeded) {
+		t.Fatalf("expected ErrDPoPQuotaExceeded for 257th entry on jkt_a, got %v", err)
+	}
+	if err := guard.CheckAndMarkForKey("jkt_a", "jti-key-a-0000", now, 121); !errors.Is(err, auth.ErrDPoPReplay) {
+		t.Fatalf("expected ErrDPoPReplay for replayed jti on jkt_a, got %v", err)
+	}
+	// Another device thumbprint must remain completely unaffected
+	if err := guard.CheckAndMarkForKey("jkt_b", "jti-key-b-0001", now, 121); err != nil {
+		t.Fatalf("expected jkt_b to be isolated from jkt_a quota exhaustion, got %v", err)
+	}
+	// Advancing past TTL prunes expired entries on jkt_a and restores capacity
+	if err := guard.CheckAndMarkForKey("jkt_a", "jti-key-a-after-ttl", now+122, 121); err != nil {
+		t.Fatalf("expected jkt_a capacity recovery after TTL expiry, got %v", err)
 	}
 }

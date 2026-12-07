@@ -1348,15 +1348,23 @@ func (e *Executor) ExecuteAutomated(ctx context.Context, actorID, resourceID, ac
 	return e.ExecuteAutomatedOwned(ctx, actorID, "", resourceID, actionID, params, dryRun)
 }
 
+type AutomatedGuardOpts struct {
+	RuleID              string
+	RuleUID             string
+	ExpectedRuleVersion int64
+	RequireRuleEnabled  bool
+	CheckConditions     func(now int64) (bool, string)
+}
+
 func (e *Executor) ExecuteAutomatedOwned(ctx context.Context, actorID, ownerDeviceID, resourceID, actionID string, params map[string]any, dryRun bool) (string, error) {
 	return e.ExecuteAutomatedOwnedWithSession(ctx, actorID, ownerDeviceID, "", resourceID, actionID, params, dryRun)
 }
 
 func (e *Executor) ExecuteAutomatedOwnedWithSession(ctx context.Context, actorID, ownerDeviceID, sessionFamilyID, resourceID, actionID string, params map[string]any, dryRun bool) (string, error) {
-	return e.ExecuteAutomatedWithGuards(ctx, actorID, ownerDeviceID, sessionFamilyID, "", 0, resourceID, actionID, params, dryRun)
+	return e.ExecuteAutomatedWithGuards(ctx, actorID, ownerDeviceID, sessionFamilyID, AutomatedGuardOpts{}, resourceID, actionID, params, dryRun)
 }
 
-func (e *Executor) ExecuteAutomatedWithGuards(ctx context.Context, actorID, ownerDeviceID, sessionFamilyID, ruleID string, expectedRuleVersion int64, resourceID, actionID string, params map[string]any, dryRun bool) (string, error) {
+func (e *Executor) ExecuteAutomatedWithGuards(ctx context.Context, actorID, ownerDeviceID, sessionFamilyID string, opts AutomatedGuardOpts, resourceID, actionID string, params map[string]any, dryRun bool) (string, error) {
 	if !e.isKnownResource(resourceID) {
 		return "", &ActionError{
 			HTTPStatus: http.StatusBadRequest,
@@ -1398,13 +1406,18 @@ func (e *Executor) ExecuteAutomatedWithGuards(ctx context.Context, actorID, owne
 			return "", &ActionError{HTTPStatus: http.StatusUnauthorized, Code: "device_revoked", Message: "规则所属设备已被撤销，已拦截自动化执行"}
 		}
 	}
-	if ruleID != "" && expectedRuleVersion > 0 {
-		valid, vErr := e.store.IsAutomationReservationValid(ruleID, expectedRuleVersion)
+	if opts.RuleID != "" {
+		valid, vErr := e.store.IsAutomationReservationValid(opts.RuleID, opts.RuleUID, opts.ExpectedRuleVersion, opts.RequireRuleEnabled)
 		if vErr != nil {
 			return "", &ActionError{HTTPStatus: http.StatusServiceUnavailable, Code: "store_unavailable", Message: "自动化规则状态校验暂时不可用"}
 		}
 		if !valid {
 			return "", &ActionError{HTTPStatus: http.StatusConflict, Code: "rule_revoked", Message: "自动化规则已禁用、修改或被撤销，已拦截执行"}
+		}
+	}
+	if opts.CheckConditions != nil {
+		if okCond, reason := opts.CheckConditions(now); !okCond {
+			return "", &ActionError{HTTPStatus: http.StatusPreconditionFailed, Code: "condition_not_met", Message: "自动化前置条件在执行前不再满足：" + reason}
 		}
 	}
 

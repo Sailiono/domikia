@@ -101,7 +101,9 @@ export struct AutomationTab {
   @State private editCondCabTemp: number = 36;
   @State private editCondSoc: number = 85;
   @State private editActionKeys: Array<string> = ['prepare_on'];
+  @State private editorHasUnsupportedFields: boolean = false;
   @State private confirmRunRule: AutomationRule | undefined = undefined;
+  private originalRule: AutomationRule | undefined = undefined;
   private initializedEditor: boolean = false;
 
   aboutToAppear(): void {
@@ -137,6 +139,8 @@ export struct AutomationTab {
     this.editCondCabTemp = 36;
     this.editCondSoc = 85;
     this.editActionKeys = ['prepare_on'];
+    this.editorHasUnsupportedFields = false;
+    this.originalRule = undefined;
     this.initializedEditor = false;
   }
 
@@ -184,6 +188,8 @@ export struct AutomationTab {
     this.editCondCabTemp = 36;
     this.editCondSoc = 85;
     this.editActionKeys = ['prepare_on'];
+    this.editorHasUnsupportedFields = false;
+    this.originalRule = undefined;
     this.editorOpen = true;
   }
 
@@ -205,9 +211,25 @@ export struct AutomationTab {
     this.editCondCabTemp = 36;
     this.editCondSoc = 85;
 
+    this.originalRule = r;
+    const supportedTrigKinds: Array<string> = [
+      'schedule',
+      'tou_valley',
+      'geofence',
+      'temp_below',
+      'temp_above',
+      'charger_plugged',
+      'vehicle_soc_below',
+      'manual'
+    ];
+    let unsupported = supportedTrigKinds.indexOf(this.editTrigKind) < 0;
+
     const cKinds: Array<string> = [];
     for (let i = 0; i < r.conditions.length; i++) {
       const c = r.conditions[i];
+      if (!CONDITION_OPTIONS.some((opt: CondOption) => opt.kind === c.kind)) {
+        unsupported = true;
+      }
       cKinds.push(c.kind);
       if (c.kind === 'outside_temp_below') {
         this.editCondOutTemp = c.value;
@@ -222,15 +244,24 @@ export struct AutomationTab {
     const aKeys: Array<string> = [];
     for (let i = 0; i < r.actions.length; i++) {
       const act = r.actions[i];
+      let matched = false;
       for (let j = 0; j < SAFE_ACTION_OPTIONS.length; j++) {
         const opt = SAFE_ACTION_OPTIONS[j];
         if (opt.resourceId === act.resourceId && opt.actionId === act.actionId) {
           aKeys.push(opt.key);
+          matched = true;
           break;
         }
       }
+      if (!matched) {
+        unsupported = true;
+      }
     }
-    this.editActionKeys = aKeys.length > 0 ? aKeys : ['prepare_on'];
+    if (r.actions.length === 0) {
+      unsupported = true;
+    }
+    this.editorHasUnsupportedFields = unsupported;
+    this.editActionKeys = aKeys;
     if (openModal) {
       this.editorOpen = true;
     }
@@ -269,6 +300,9 @@ export struct AutomationTab {
             c.value = this.editCondCabTemp;
           } else if (k === 'soc_below') {
             c.value = this.editCondSoc;
+          } else if (!this.editorIsNew && this.originalRule !== undefined) {
+            const origCond = this.originalRule.conditions.find((oc: AutomationCondition) => oc.kind === k);
+            c.value = origCond !== undefined ? origCond.value : CONDITION_OPTIONS[j].value;
           } else {
             c.value = CONDITION_OPTIONS[j].value;
           }
@@ -280,6 +314,7 @@ export struct AutomationTab {
     r.conditions = conds;
 
     const acts: Array<AutomationAction> = [];
+    const usedOrigActionIdx: Array<number> = [];
     for (let i = 0; i < this.editActionKeys.length; i++) {
       const k = this.editActionKeys[i];
       for (let j = 0; j < SAFE_ACTION_OPTIONS.length; j++) {
@@ -288,8 +323,22 @@ export struct AutomationTab {
           const a = new AutomationAction();
           a.resourceId = opt.resourceId;
           a.actionId = opt.actionId;
-          a.paramsJson = opt.paramsJson;
-          a.label = opt.label;
+          let matchedOrig: AutomationAction | undefined = undefined;
+          if (!this.editorIsNew && this.originalRule !== undefined) {
+            for (let m = 0; m < this.originalRule.actions.length; m++) {
+              if (usedOrigActionIdx.indexOf(m) >= 0) {
+                continue;
+              }
+              const origAct = this.originalRule.actions[m];
+              if (origAct.resourceId === opt.resourceId && origAct.actionId === opt.actionId) {
+                matchedOrig = origAct;
+                usedOrigActionIdx.push(m);
+                break;
+              }
+            }
+          }
+          a.paramsJson = matchedOrig !== undefined && matchedOrig.paramsJson.length > 0 ? matchedOrig.paramsJson : opt.paramsJson;
+          a.label = matchedOrig !== undefined && matchedOrig.label.length > 0 ? matchedOrig.label : opt.label;
           acts.push(a);
           break;
         }
@@ -1096,6 +1145,13 @@ export struct AutomationTab {
       }
       .width('100%')
 
+      if (!this.editorIsNew && this.editorHasUnsupportedFields) {
+        Text('此规则包含当前客户端编辑器不支持的高级触发器、条件或动作，已锁定为只读以防止覆盖丢失安全条件。')
+          .width('100%')
+          .fontSize(11)
+          .fontColor(this.pal().coral)
+      }
+
       Row({ space: 8 }) {
         if (!this.editorIsNew && this.editId.length > 0 && !this.editId.startsWith('preset_')) {
           Button('删除')
@@ -1120,6 +1176,10 @@ export struct AutomationTab {
             .borderRadius(12)
             .enabled(!this.busyAction)
             .onClick(() => {
+              if (!this.editorIsNew && this.editorHasUnsupportedFields && this.originalRule !== undefined) {
+                this.onRunRule(this.originalRule, true);
+                return;
+              }
               const built = this.buildRuleFromEditor();
               this.onRunRule(built, true);
             })
@@ -1133,7 +1193,11 @@ export struct AutomationTab {
           .fontColor('#FFFFFF')
           .backgroundColor(this.pal().teal)
           .borderRadius(12)
+          .enabled(!this.busyAction && (this.editorIsNew || !this.editorHasUnsupportedFields) && this.editActionKeys.length > 0)
           .onClick(() => {
+            if ((!this.editorIsNew && this.editorHasUnsupportedFields) || this.editActionKeys.length === 0) {
+              return;
+            }
             const built = this.buildRuleFromEditor();
             this.onSaveRule(built, this.editorIsNew);
             if (!this.isWideLayout) {
