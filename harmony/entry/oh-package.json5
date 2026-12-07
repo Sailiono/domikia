@@ -1,0 +1,9 @@
+{
+  "name": "entry",
+  "version": "0.1.0",
+  "description": "Domikia entry HAP module",
+  "main": "",
+  "author": "Domikia Community",
+  "license": "MIT",
+  "dependencies": {}
+}

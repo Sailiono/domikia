@@ -1,0 +1,136 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domikia.local/schema/catalog.v1.json",
+  "title": "Domikia Catalog Schema",
+  "type": "object",
+  "required": ["schemaVersion", "minClientVersion", "tabs", "modules", "rooms"],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "minClientVersion": { "type": "string" },
+    "tabs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "icon"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "enum": ["home", "energy", "billing", "rooms"] },
+          "title": { "type": "string" },
+          "icon": { "type": "string" }
+        }
+      }
+    },
+    "modules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "resourceId"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "resourceId": { "type": "string" }
+        }
+      }
+    },
+    "rooms": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/Room" }
+    },
+    "vehicleCapabilities": {
+      "type": "array"
+    }
+  },
+  "$defs": {
+    "SecurityLevel": { "enum": ["L0", "L1", "L2", "L3", "L4"] },
+    "ConfirmStyle": { "enum": ["none", "slide", "longPress", "page"] },
+    "Room": {
+      "type": "object",
+      "required": ["id", "name", "pinned", "order", "cards"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "icon": { "type": "string" },
+        "pinned": { "type": "boolean" },
+        "order": { "type": "integer" },
+        "cards": { "type": "array", "items": { "$ref": "#/$defs/Card" } }
+      }
+    },
+    "Card": {
+      "type": "object",
+      "required": ["id", "type", "fallbackType", "resourceId", "title"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "type": {
+          "enum": [
+            "vehicle.hero",
+            "charger.control",
+            "energy.summary",
+            "control.toggle",
+            "control.light",
+            "control.climate",
+            "control.cover",
+            "robot.vacuum",
+            "media.remote",
+            "generic.actions"
+          ]
+        },
+        "fallbackType": { "const": "generic.actions" },
+        "resourceId": { "type": "string" },
+        "title": { "type": "string" },
+        "props": { "type": "object" },
+        "actions": { "type": "array", "items": { "$ref": "#/$defs/Action" } },
+        "surfaces": {
+          "type": "array",
+          "items": { "enum": ["app", "widget", "control", "liveActivity", "voice", "nfc"] }
+        },
+        "rules": { "type": "array", "items": { "$ref": "#/$defs/ContextRule" } }
+      }
+    },
+    "Action": {
+      "type": "object",
+      "required": ["actionId", "resourceId", "label", "level", "confirm"],
+      "additionalProperties": false,
+      "properties": {
+        "actionId": { "type": "string" },
+        "resourceId": { "type": "string" },
+        "label": { "type": "string" },
+        "level": { "$ref": "#/$defs/SecurityLevel" },
+        "confirm": { "$ref": "#/$defs/ConfirmStyle" },
+        "undoWindowSec": { "type": "integer", "minimum": 0, "maximum": 10 },
+        "reason": { "type": "string" }
+      }
+    },
+    "ContextRule": {
+      "type": "object",
+      "required": ["when", "then"],
+      "additionalProperties": false,
+      "properties": {
+        "when": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "state": { "type": "string" },
+            "time": { "type": "string" },
+            "presence": { "enum": ["home", "away", "anyone", "nobody"] },
+            "weather": { "type": "string" }
+          }
+        },
+        "then": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "visible": { "type": "boolean" },
+            "priority": { "type": "integer" },
+            "escalateTo": { "$ref": "#/$defs/SecurityLevel" },
+            "badge": { "type": "string" },
+            "hideActions": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      }
+    }
+  }
+}

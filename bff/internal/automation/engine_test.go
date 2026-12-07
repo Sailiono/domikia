@@ -1,0 +1,238 @@
+package automation
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Sailiono/domikia/bff/internal/commands"
+	"github.com/Sailiono/domikia/bff/internal/config"
+	"github.com/Sailiono/domikia/bff/internal/projection"
+	"github.com/Sailiono/domikia/bff/internal/provider"
+	"github.com/Sailiono/domikia/bff/internal/store"
+)
+
+type fakeDirectCommander struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (f *fakeDirectCommander) ExecuteAction(_ context.Context, action string, _ map[string]any) error {
+	f.mu.Lock()
+	f.calls = append(f.calls, action)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeDirectCommander) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+func setupTestEnv(t *testing.T) (*store.Store, *projection.Engine, *commands.Executor, *fakeDirectCommander, *Engine) {
+	t.Helper()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := config.Config{}
+	cfg.Resources.Vehicle.ID = "vehicle.primary"
+	cfg.Resources.Charger.ID = "charger.primary"
+	cfg.DirectVehicle.Enabled = true
+	cfg.DirectCharger.Enabled = true
+
+	proj := projection.NewEngine(cfg, st)
+	exec := commands.NewExecutor(cfg, st, proj, nil)
+	vehCmd := &fakeDirectCommander{}
+	chgCmd := &fakeDirectCommander{}
+	exec.SetDirectProviders(vehCmd, chgCmd)
+
+	eng := NewEngine(st, proj, exec)
+	return st, proj, exec, vehCmd, eng
+}
+
+func feedParkedVehicle(proj *projection.Engine, now int64, home, locked, moving bool, outTemp, cabTemp, soc float64) {
+	mStatus := 0
+	spd := 0.0
+	if moving {
+		mStatus = 1
+		spd = 35.0
+	}
+	proj.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected:       true,
+		Online:          true,
+		Home:            &home,
+		Locked:          &locked,
+		Moving:          moving,
+		MoveStatus:      mStatus,
+		MoveStatusKnown: true,
+		SpeedKmh:        spd,
+		SpeedKnown:      true,
+		OutsideTempC:    &outTemp,
+		CabinTempC:      &cabTemp,
+		SOCPct:          &soc,
+		MeasuredAt:      &now,
+		ReceivedAt:      now,
+	})
+}
+
+func TestPresetsSeedDisabledByDefault(t *testing.T) {
+	_, _, _, _, eng := setupTestEnv(t)
+	if err := eng.SeedPresetsIfEmpty(); err != nil {
+		t.Fatalf("seed presets: %v", err)
+	}
+	rules, err := eng.ListRules()
+	if err != nil {
+		t.Fatalf("list rules: %v", err)
+	}
+	if len(rules) != 5 {
+		t.Fatalf("expected 5 presets, got %d", len(rules))
+	}
+	for _, r := range rules {
+		if r.Enabled {
+			t.Fatalf("preset %s should be disabled by default", r.ID)
+		}
+	}
+}
+
+func TestAllowlistRejectsHighRiskAndUnverifiedActions(t *testing.T) {
+	_, _, _, _, eng := setupTestEnv(t)
+	forbidden := []ActionSpec{
+		{ResourceID: "vehicle.primary", ActionID: "sentry_off"},
+		{ResourceID: "vehicle.primary", ActionID: "unlock"},
+		{ResourceID: "vehicle.primary", ActionID: "fridge_set", Params: map[string]any{"active": true}},
+		{ResourceID: "vehicle.primary", ActionID: "seat_vent", Params: map[string]any{"seat": "fl", "level": 1}},
+		{ResourceID: "charger.primary", ActionID: "guest_allow"},
+		{ResourceID: "room.entertainment", ActionID: "pc_power_off"},
+	}
+	for _, a := range forbidden {
+		dto := RuleDTO{
+			ID:      "bad_rule",
+			Name:    "非法动作测试",
+			Trigger: TriggerSpec{Kind: "manual"},
+			Actions: []ActionSpec{a},
+		}
+		if _, err := eng.ValidateAndSave(dto, true); err == nil {
+			t.Fatalf("expected rejection for %s.%s", a.ResourceID, a.ActionID)
+		}
+	}
+}
+
+func TestParkingInterlockBlocksAutomatedExecutionWhileMoving(t *testing.T) {
+	_, proj, _, vehCmd, eng := setupTestEnv(t)
+	now := time.Now().Unix()
+	feedParkedVehicle(proj, now, false, true, true, 10, 22, 70)
+
+	_, err := eng.ValidateAndSave(RuleDTO{
+		ID:      "rule_ac_moving",
+		Name:    "行驶拦截测试",
+		Trigger: TriggerSpec{Kind: "manual"},
+		Actions: []ActionSpec{{ResourceID: "vehicle.primary", ActionID: "ac_on", Params: map[string]any{"tempC": 23}}},
+	}, true)
+	if err != nil {
+		t.Fatalf("save rule: %v", err)
+	}
+
+	res, err := eng.RunRuleNow(context.Background(), "automation:test", "rule_ac_moving", false)
+	if err != nil {
+		t.Fatalf("run rule err: %v", err)
+	}
+	if res.Status != "failed" {
+		t.Fatalf("expected failed status due to vehicle_moving interlock, got %s (%s)", res.Status, res.Summary)
+	}
+	if vehCmd.count() != 0 {
+		t.Fatalf("vehicle commander must not be invoked when moving")
+	}
+}
+
+func TestGeofenceEdgeTriggerAndCooldown(t *testing.T) {
+	_, proj, _, vehCmd, eng := setupTestEnv(t)
+	now := time.Now().Unix() - 120
+	eng.nowFn = func() int64 { return now }
+
+	_, err := eng.ValidateAndSave(RuleDTO{
+		ID:          "rule_away_sentry",
+		Name:        "离家开哨兵",
+		Enabled:     true,
+		Trigger:     TriggerSpec{Kind: "geofence", Zone: "away"},
+		Conditions:  []ConditionSpec{{Kind: "locked"}},
+		Actions:     []ActionSpec{{ResourceID: "vehicle.primary", ActionID: "sentry_on"}},
+		CooldownSec: 1800,
+	}, true)
+	if err != nil {
+		t.Fatalf("save rule: %v", err)
+	}
+
+	// First tick primes baseline while at home -> zero fires
+	feedParkedVehicle(proj, now, true, true, false, 15, 20, 80)
+	if fired := eng.EvaluateTick(context.Background(), now); fired != 0 {
+		t.Fatalf("first tick must only prime baseline, got fired=%d", fired)
+	}
+
+	// Edge transition home -> away triggers sentry_on once
+	now += 30
+	feedParkedVehicle(proj, now, false, true, false, 15, 20, 78)
+	if fired := eng.EvaluateTick(context.Background(), now); fired != 1 {
+		t.Fatalf("expected 1 trigger on home->away edge, got %d", fired)
+	}
+	if vehCmd.count() != 1 {
+		t.Fatalf("expected 1 vehicle dispatch, got %d", vehCmd.count())
+	}
+
+	// Re-entering and leaving again within cooldown must NOT fire
+	now += 60
+	feedParkedVehicle(proj, now, true, true, false, 15, 20, 77)
+	eng.EvaluateTick(context.Background(), now)
+	now += 60
+	feedParkedVehicle(proj, now, false, true, false, 15, 20, 76)
+	if fired := eng.EvaluateTick(context.Background(), now); fired != 0 {
+		t.Fatalf("expected cooldown block, got fired=%d", fired)
+	}
+	if vehCmd.count() != 1 {
+		t.Fatalf("expected still 1 dispatch inside cooldown, got %d", vehCmd.count())
+	}
+}
+
+func TestDryRunDoesNotInvokeVehicle(t *testing.T) {
+	_, proj, _, vehCmd, eng := setupTestEnv(t)
+	now := time.Now().Unix()
+	feedParkedVehicle(proj, now, true, true, false, 4, 10, 80)
+
+	_, err := eng.ValidateAndSave(RuleDTO{
+		ID:         "rule_dry",
+		Name:       "冬季预热演练",
+		Trigger:    TriggerSpec{Kind: "manual"},
+		Conditions: []ConditionSpec{{Kind: "at_home"}, {Kind: "outside_temp_below", Value: 8}},
+		Actions:    []ActionSpec{{ResourceID: "vehicle.primary", ActionID: "prepare_on"}},
+	}, true)
+	if err != nil {
+		t.Fatalf("save rule: %v", err)
+	}
+
+	res, err := eng.RunRuleNow(context.Background(), "automation:test", "rule_dry", true)
+	if err != nil {
+		t.Fatalf("dry run err: %v", err)
+	}
+	if res.Status != "dry_ok" {
+		t.Fatalf("expected dry_ok, got %s (%s)", res.Status, res.Summary)
+	}
+	if vehCmd.count() != 0 {
+		t.Fatalf("dry run must not execute real upstream command")
+	}
+
+	// Revoked/unknown device ID must fail closed inside ExecuteAutomated
+	resRev, err := eng.RunRuleNow(context.Background(), "revoked_dev_xyz", "rule_dry", false)
+	if err != nil {
+		t.Fatalf("revoked run err: %v", err)
+	}
+	if resRev.Status != "failed" {
+		t.Fatalf("expected revoked device manual run to fail, got %s (%s)", resRev.Status, resRev.Summary)
+	}
+	if vehCmd.count() != 0 {
+		t.Fatalf("revoked device must never execute upstream command")
+	}
+}

@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domikia.local/schema/protocol.v1.json",
+  "title": "Domikia Realtime & Command Protocol v1",
+  "type": "object",
+  "$defs": {
+    "ModuleSnapshot": {
+      "type": "object",
+      "required": ["module", "epoch", "rev", "controlRev", "observedAt", "stale", "data"],
+      "additionalProperties": false,
+      "properties": {
+        "module": { "type": "string" },
+        "epoch": { "type": "string" },
+        "rev": { "type": "integer", "minimum": 0 },
+        "controlRev": { "type": "integer", "minimum": 0 },
+        "observedAt": { "type": "integer" },
+        "measuredAt": { "type": ["integer", "null"] },
+        "stale": { "type": "boolean" },
+        "data": { "type": "object" }
+      }
+    },
+    "SnapshotEnvelope": {
+      "type": "object",
+      "required": ["epoch", "generatedAt", "upstreamConnected", "modules"],
+      "additionalProperties": false,
+      "properties": {
+        "epoch": { "type": "string" },
+        "generatedAt": { "type": "integer" },
+        "upstreamConnected": { "type": "boolean" },
+        "modules": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/ModuleSnapshot" }
+        }
+      }
+    },
+    "StreamFrame": {
+      "type": "object",
+      "required": ["type", "ts"],
+      "properties": {
+        "type": { "enum": ["hello", "patch", "resync_required", "command_update", "pong"] },
+        "ts": { "type": "integer" },
+        "epoch": { "type": "string" },
+        "module": { "type": "string" },
+        "baseRev": { "type": "integer" },
+        "rev": { "type": "integer" },
+        "controlRev": { "type": "integer" },
+        "changed": { "type": "object" },
+        "removed": { "type": "array", "items": { "type": "string" } },
+        "reason": { "type": "string" },
+        "command": { "$ref": "#/$defs/CommandReceipt" }
+      }
+    },
+    "CommandChallengeRequest": {
+      "type": "object",
+      "required": ["resourceId", "actionId", "params", "expectedControlRev", "idempotencyKey"],
+      "additionalProperties": false,
+      "properties": {
+        "resourceId": { "type": "string" },
+        "actionId": { "type": "string" },
+        "params": { "type": "object" },
+        "expectedControlRev": { "type": "integer", "minimum": 0 },
+        "plugCycleId": { "type": ["string", "null"] },
+        "idempotencyKey": { "type": "string", "minLength": 8, "maxLength": 128 }
+      }
+    },
+    "CommandRequest": {
+      "type": "object",
+      "required": ["resourceId", "actionId", "expectedControlRev", "idempotencyKey"],
+      "additionalProperties": false,
+      "properties": {
+        "resourceId": { "type": "string" },
+        "actionId": { "type": "string" },
+        "params": { "type": "object" },
+        "expectedControlRev": { "type": "integer", "minimum": 0 },
+        "plugCycleId": { "type": ["string", "null"] },
+        "idempotencyKey": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "challengeId": { "type": "string" },
+        "signature": { "type": "string" }
+      }
+    },
+    "CommandReceipt": {
+      "type": "object",
+      "required": ["commandId", "resourceId", "actionId", "status", "securityLevel", "createdAt", "updatedAt"],
+      "additionalProperties": false,
+      "properties": {
+        "commandId": { "type": "string" },
+        "resourceId": { "type": "string" },
+        "actionId": { "type": "string" },
+        "status": { "enum": ["accepted", "dispatched", "confirmed", "rejected", "uncertain"] },
+        "securityLevel": { "enum": ["L0", "L1", "L2", "L3"] },
+        "message": { "type": "string" },
+        "controlRev": { "type": "integer" },
+        "createdAt": { "type": "integer" },
+        "updatedAt": { "type": "integer" }
+      }
+    }
+  }
+}

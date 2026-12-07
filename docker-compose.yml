@@ -1,0 +1,31 @@
+services:
+  domikia-bff:
+    build:
+      context: .
+      dockerfile: bff/Dockerfile
+    container_name: domikia-bff
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
+    ports:
+      # Bind host loopback by default for Nginx/Caddy reverse proxy; change to "8090:8090" only behind trusted TLS/proxy.
+      - "127.0.0.1:8090:8090"
+    environment:
+      TZ: "UTC"
+    volumes:
+      # Keep demo pairings isolated from live volumes.
+      - domikia_demo_data:/data
+      # For live Home Assistant mode, mount ./config.yaml:/data/config.yaml:ro, pass DOMIKIA_HA_TOKEN,
+      # use a separate live data volume, and remove the --demo flag in command below:
+      # - ./config.yaml:/data/config.yaml:ro
+      # - domikia_live_data:/data
+    # Quick standalone demo without Home Assistant (admin stays on container loopback 127.0.0.1:8091):
+    command: ["--config", "/app/config.example.yaml", "--demo", "--demo-fixture", "/app/contract/fixtures/snapshot_demo.json"]
+
+volumes:
+  domikia_demo_data:

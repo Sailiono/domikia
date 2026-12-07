@@ -1,0 +1,113 @@
+{
+  "epoch": "demo-epoch-001",
+  "generatedAt": 1764900000,
+  "upstreamConnected": true,
+  "modules": {
+    "vehicle.primary": {
+      "module": "vehicle.primary",
+      "epoch": "demo-epoch-001",
+      "rev": 12,
+      "controlRev": 4,
+      "observedAt": 1764900000,
+      "measuredAt": 1764899940,
+      "stale": false,
+      "data": {
+        "name": "Demo EV 100kWh",
+        "online": false,
+        "home": true,
+        "socPct": 92.0,
+        "limitSocPct": 92,
+        "chargingState": "stopped",
+        "cltcRangeKm": 736.0,
+        "comprehensiveRangeKm": 560.0,
+        "personalizedRangeKm": 311.0,
+        "fullRangeMonthKm": 506.0,
+        "cautiousRangeKm": 219.0,
+        "learningStatus": "试用中 · 上次测量",
+        "predictionsPublished": true,
+        "odometerKm": 10000.0,
+        "cabinTempC": 20.5,
+        "targetTempC": 25.0,
+        "tiresBar": { "fl": 2.6, "fr": 2.6, "rl": 2.6, "rr": 2.6 },
+        "prepareActive": false,
+        "sentryActive": false
+      }
+    },
+    "charger.primary": {
+      "module": "charger.primary",
+      "epoch": "demo-epoch-001",
+      "rev": 21,
+      "controlRev": 7,
+      "observedAt": 1764900000,
+      "measuredAt": 1764900000,
+      "stale": false,
+      "data": {
+        "statusCode": 201,
+        "statusDesc": "充电暂停",
+        "plugged": true,
+        "charging": false,
+        "vehicleTag": "self",
+        "vehicleLabel": "本车已连接",
+        "mode": "谷电定时(22:00)",
+        "targetSocPct": 92,
+        "effectiveMaxSocPct": 92,
+        "powerW": 0,
+        "voltageV": null,
+        "currentA": null,
+        "sessionWh": 0,
+        "efficiencyPct": null,
+        "monthKwh": 50.0,
+        "totalKwh": 1000.0,
+        "guestAllow": false,
+        "guestAlert": false,
+        "guestLimitKwh": 0.0,
+        "tokenDays": 30.0,
+        "plugCycleId": "demo-cyc-01"
+      }
+    },
+    "energy.summary": {
+      "module": "energy.summary",
+      "epoch": "demo-epoch-001",
+      "rev": 5,
+      "controlRev": 1,
+      "observedAt": 1764900000,
+      "measuredAt": 1764896400,
+      "stale": false,
+      "data": {
+        "homeMeterYearKwh": 1200.0,
+        "homeMeterYearCostRmb": 600.0,
+        "chargerMeterYearKwh": 500.0,
+        "chargerMeterYearCost": 250.0,
+        "chargerMeterMonthKwh": 50.0,
+        "settledMeterKwh": 500.0,
+        "settledChargerKwh": 490.0,
+        "netLossKwh": 10.0,
+        "efficiencyPct": 98.0,
+        "trackedHomeKwh": 400.0,
+        "trackedExternalKwh": 100.0,
+        "homeSharePct": 80.0,
+        "estimatedSavedRmb": 200
+      }
+    },
+    "room.entertainment": {
+      "module": "room.entertainment",
+      "epoch": "demo-epoch-001",
+      "rev": 8,
+      "controlRev": 3,
+      "observedAt": 1764900000,
+      "measuredAt": 1764900000,
+      "stale": false,
+      "data": {
+        "pcOnline": false,
+        "pcStage": "已关机",
+        "lightOn": true,
+        "lightingStatus": "自动 · 白天日常",
+        "activeMode": "auto",
+        "tvState": "off",
+        "atvState": "off",
+        "atvKeyboardFocus": false,
+        "speakerState": "idle"
+      }
+    }
+  }
+}

@@ -1,0 +1,53 @@
+server:
+  # Public-routed App API; bind 0.0.0.0 inside container and restrict host exposure via docker-compose ports.
+  app_listen: "0.0.0.0:8090"
+  # Keep Admin API bound to container loopback; operate it via `docker compose exec` to prevent unauthenticated Docker-network access.
+  admin_listen: "127.0.0.1:8091"
+  public_base_urls:
+    - "https://domikia.example.com"
+  # Add your reverse proxy container/gateway IP when behind Nginx/Caddy.
+  trusted_proxy_ips:
+    - "127.0.0.1"
+    - "172.17.0.1"
+  allowed_origins:
+    - "https://domikia.example.com"
+  sqlite_path: "/data/domikia.db"
+  models_dir: "/data/models"
+  jwt_secret_file: "/data/jwt.secret"
+  min_client_version: "1.0.0"
+
+home_assistant:
+  ws_url: "ws://homeassistant.local:8123/api/websocket"
+  rest_url: "http://homeassistant.local:8123"
+  token_env: "DOMIKIA_HA_TOKEN"
+  token_file: ""
+
+resources:
+  vehicle:
+    id: "vehicle.primary"
+    title: "My EV"
+  charger:
+    id: "charger.primary"
+    title: "Home EVSE"
+  meters:
+    home_fast_charge_ref_rmb: 1.20
+    home_valley_price_rmb: 0.3353
+
+rooms:
+  - id: "living_room"
+    name: "客厅"
+    icon: "icon.room.living"
+    pinned: false
+    order: 1
+    cards:
+      - id: "living_ac"
+        type: "control.climate"
+        title: "客厅空调"
+        entity: "climate.living_ac"
+        props: { min: 16, max: 30, step: 0.5 }
+        surfaces: ["app", "widget", "voice"]
+      - id: "living_main_light"
+        type: "control.light"
+        title: "客厅大灯"
+        entity: "light.living_main"
+        surfaces: ["app", "widget", "control", "voice"]

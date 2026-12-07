@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Domikia Admin Console</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --card: #131822;
+    --border: #232b3b;
+    --text: #e6edf7;
+    --muted: #8b98ae;
+    --teal: #2dd4bf;
+    --coral: #fb7185;
+    --amber: #fbbf24;
+    --input: #0e131b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px 16px 48px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    line-height: 1.45;
+  }
+  .wrap { max-width: 960px; margin: 0 auto; display: grid; gap: 16px; }
+  header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+  h1 { margin: 0; font-size: 22px; letter-spacing: -0.02em; }
+  .badge {
+    font-size: 12px; padding: 4px 10px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--card); color: var(--muted);
+  }
+  .badge.ok { color: var(--teal); border-color: rgba(45,212,191,0.35); }
+  .badge.warn { color: var(--amber); border-color: rgba(251,191,36,0.35); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+    padding: 16px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .card h2 { margin: 0; font-size: 15px; font-weight: 600; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  input[type="text"], input[type="number"] {
+    flex: 1; min-width: 120px; background: var(--input); color: var(--text);
+    border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; font-size: 13px;
+  }
+  button {
+    background: var(--teal); color: #052420; border: 0; border-radius: 9px;
+    padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  button.secondary { background: #1d2534; color: var(--text); border: 1px solid var(--border); }
+  button.danger { background: rgba(251,113,133,0.14); color: var(--coral); border: 1px solid rgba(251,113,133,0.35); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .code-box {
+    background: var(--input); border: 1px dashed var(--teal); border-radius: 10px;
+    padding: 12px; display: none; justify-content: space-between; align-items: center; gap: 12px;
+  }
+  .code-val { font-family: ui-monospace, monospace; font-size: 22px; font-weight: 700; color: var(--teal); letter-spacing: 0.1em; }
+  .list { display: flex; flex-direction: column; gap: 8px; }
+  .item {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    padding: 10px 12px; background: var(--input); border: 1px solid var(--border); border-radius: 10px; font-size: 13px;
+  }
+  .sub { font-size: 12px; color: var(--muted); }
+  .drop {
+    border: 1px dashed var(--border); border-radius: 10px; padding: 16px; text-align: center;
+    background: var(--input); color: var(--muted); font-size: 13px; cursor: pointer;
+  }
+  .drop.active { border-color: var(--teal); color: var(--teal); }
+  .msg { font-size: 12px; color: var(--muted); min-height: 16px; }
+  .msg.err { color: var(--coral); }
+  .msg.ok { color: var(--teal); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Domikia Admin Console</h1>
+      <div class="sub">Local-only gateway administration (pairing, providers, 3D model packs)</div>
+    </div>
+    <div class="row" id="statusBadges">
+      <span class="badge" id="modeBadge">Loading...</span>
+      <span class="badge" id="haBadge">HA: ...</span>
+    </div>
+  </header>
+
+  <div class="grid">
+    <section class="card">
+      <h2>1. Device Pairing</h2>
+      <div class="row">
+        <input type="text" id="devName" placeholder="Device name (e.g. My Phone)" value="My Phone">
+        <input type="number" id="pairTTL" min="60" max="900" value="300" style="max-width:90px" title="TTL seconds">
+        <button id="btnCreateCode">Generate Code</button>
+      </div>
+      <div class="code-box" id="codeBox">
+        <div>
+          <div class="code-val" id="codeVal"></div>
+          <div class="sub" id="codeExp"></div>
+        </div>
+        <button class="secondary" id="btnCopyCode">Copy</button>
+      </div>
+      <div class="msg" id="pairMsg"></div>
+    </section>
+
+    <section class="card">
+      <h2>2. Connected Providers</h2>
+      <div class="list" id="providersList"></div>
+      <div class="row">
+        <button class="secondary" id="btnRefreshStatus">Refresh Status</button>
+      </div>
+    </section>
+  </div>
+
+  <section class="card">
+    <div class="row" style="justify-content:space-between">
+      <h2>3. Paired Devices</h2>
+      <button class="secondary" id="btnRefreshDevices">Refresh</button>
+    </div>
+    <div class="list" id="devicesList"></div>
+    <div class="msg" id="devMsg"></div>
+  </section>
+
+  <section class="card">
+    <div class="row" style="justify-content:space-between">
+      <h2>4. 3D Model Packs (.zip)</h2>
+      <button class="secondary" id="btnRefreshModels">Refresh</button>
+    </div>
+    <div class="drop" id="dropZone">Drop a Model Pack .zip here or click to select</div>
+    <input type="file" id="modelFile" accept=".zip" style="display:none">
+    <div class="list" id="modelsList"></div>
+    <div class="msg" id="modelMsg"></div>
+  </section>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+function setMsg(el, text, kind) {
+  el.textContent = text || "";
+  el.className = "msg" + (kind ? " " + kind : "");
+}
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+async function apiJSON(url, opts) {
+  const res = await fetch(url, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+
+async function loadStatus() {
+  try {
+    const st = await apiJSON("/admin/v1/status");
+    const mode = $("modeBadge");
+    mode.textContent = st.demoMode ? "Mode: Demo" : "Mode: Live";
+    mode.className = "badge " + (st.demoMode ? "warn" : "ok");
+
+    const ha = $("haBadge");
+    ha.textContent = st.upstreamConnected ? "Upstream: Connected" : "Upstream: Standby";
+    ha.className = "badge " + (st.upstreamConnected ? "ok" : "");
+
+    const list = $("providersList");
+    list.replaceChildren();
+    const providers = st.providers || [];
+    if (providers.length === 0) {
+      list.appendChild(el("div", "sub", "No external HTTP providers enabled. Using Home Assistant / Demo mode."));
+      return;
+    }
+    for (const p of providers) {
+      const row = el("div", "item");
+      const left = el("div");
+      left.appendChild(el("div", "", p.name + " (" + p.kind + ")"));
+      left.appendChild(el("div", "sub", p.baseUrl + (p.lastError ? " — " + p.lastError : "")));
+      const badge = el("span", "badge " + (p.connected ? "ok" : "warn"), p.connected ? "Online" : "Offline");
+      row.append(left, badge);
+      list.appendChild(row);
+    }
+  } catch (err) {
+    setMsg($("pairMsg"), err.message, "err");
+  }
+}
+
+async function loadDevices() {
+  const list = $("devicesList");
+  try {
+    const data = await apiJSON("/admin/v1/devices");
+    list.replaceChildren();
+    const devs = data.devices || [];
+    if (devs.length === 0) {
+      list.appendChild(el("div", "sub", "No paired devices yet."));
+      return;
+    }
+    for (const d of devs) {
+      const row = el("div", "item");
+      const left = el("div");
+      const title = d.name + " (" + d.platform + ")" + (d.revokedAt ? " [REVOKED]" : "");
+      left.appendChild(el("div", "", title));
+      left.appendChild(el("div", "sub", "ID: " + d.deviceId + " | Policy: " + d.actionKeyPolicy));
+      row.appendChild(left);
+      if (!d.revokedAt) {
+        const btn = el("button", "danger", "Revoke");
+        btn.onclick = async () => {
+          try {
+            await apiJSON("/admin/v1/devices/" + encodeURIComponent(d.deviceId) + "/revoke", { method: "POST" });
+            setMsg($("devMsg"), "Revoked " + d.name, "ok");
+            loadDevices();
+          } catch (err) {
+            setMsg($("devMsg"), err.message, "err");
+          }
+        };
+        row.appendChild(btn);
+      }
+      list.appendChild(row);
+    }
+  } catch (err) {
+    setMsg($("devMsg"), err.message, "err");
+  }
+}
+
+async function loadModels() {
+  const list = $("modelsList");
+  try {
+    const data = await apiJSON("/admin/v1/models");
+    list.replaceChildren();
+    const items = data.models || [];
+    if (items.length === 0) {
+      list.appendChild(el("div", "sub", "No custom 3D model packs imported. Clients use built-in generic model."));
+      return;
+    }
+    for (const m of items) {
+      const row = el("div", "item");
+      const left = el("div");
+      left.appendChild(el("div", "", m.name + " (" + m.id + " v" + m.version + ")"));
+      const platforms = (m.availablePlatforms || []).join(", ") || "none";
+      left.appendChild(el("div", "sub", "Platforms: " + platforms + " | Asset: " + m.assetPath));
+      const btn = el("button", "danger", "Delete");
+      btn.onclick = async () => {
+        try {
+          await apiJSON("/admin/v1/models/" + encodeURIComponent(m.id), { method: "DELETE" });
+          setMsg($("modelMsg"), "Deleted " + m.id, "ok");
+          loadModels();
+        } catch (err) {
+          setMsg($("modelMsg"), err.message, "err");
+        }
+      };
+      row.append(left, btn);
+      list.appendChild(row);
+    }
+  } catch (err) {
+    setMsg($("modelMsg"), err.message, "err");
+  }
+}
+
+async function uploadModelZip(file) {
+  if (!file) return;
+  setMsg($("modelMsg"), "Uploading " + file.name + "...", "");
+  try {
+    const buf = await file.arrayBuffer();
+    const res = await apiJSON("/admin/v1/models", {
+      method: "POST",
+      headers: { "Content-Type": "application/zip" },
+      body: buf,
+    });
+    setMsg($("modelMsg"), "Imported model pack: " + res.id + " v" + res.version, "ok");
+    loadModels();
+  } catch (err) {
+    setMsg($("modelMsg"), err.message, "err");
+  }
+}
+
+$("btnCreateCode").onclick = async () => {
+  setMsg($("pairMsg"), "", "");
+  try {
+    const res = await apiJSON("/admin/v1/pairing-codes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        deviceName: $("devName").value.trim() || "Device",
+        ttlSeconds: Number($("pairTTL").value) || 300,
+      }),
+    });
+    $("codeVal").textContent = res.code;
+    $("codeExp").textContent = "Expires at " + new Date(res.expiresAt * 1000).toLocaleTimeString();
+    $("codeBox").style.display = "flex";
+  } catch (err) {
+    setMsg($("pairMsg"), err.message, "err");
+  }
+};
+
+$("btnCopyCode").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($("codeVal").textContent);
+    setMsg($("pairMsg"), "Pairing code copied.", "ok");
+  } catch {
+    setMsg($("pairMsg"), "Copy failed; copy manually.", "");
+  }
+};
+
+$("btnRefreshStatus").onclick = loadStatus;
+$("btnRefreshDevices").onclick = loadDevices;
+$("btnRefreshModels").onclick = loadModels;
+
+const dz = $("dropZone");
+const mf = $("modelFile");
+dz.onclick = () => mf.click();
+mf.onchange = () => uploadModelZip(mf.files[0]);
+dz.ondragover = (e) => { e.preventDefault(); dz.classList.add("active"); };
+dz.ondragleave = () => dz.classList.remove("active");
+dz.ondrop = (e) => {
+  e.preventDefault();
+  dz.classList.remove("active");
+  if (e.dataTransfer && e.dataTransfer.files.length > 0) {
+    uploadModelZip(e.dataTransfer.files[0]);
+  }
+};
+
+loadStatus();
+loadDevices();
+loadModels();
+</script>
+</body>
+</html>

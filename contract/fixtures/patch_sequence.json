@@ -1,0 +1,40 @@
+[
+  {
+    "description": "Power tick only updates rev, keeping controlRev untouched and never altering billing",
+    "frame": {
+      "type": "patch",
+      "ts": 1764900010,
+      "epoch": "demo-epoch-001",
+      "module": "charger.primary",
+      "baseRev": 21,
+      "rev": 22,
+      "controlRev": 7,
+      "changed": { "powerW": 6840, "voltageV": 214.0, "currentA": 31.96, "sessionWh": 120 },
+      "removed": []
+    }
+  },
+  {
+    "description": "Transition from charging 104 to paused 201 preserves plugged=true and advances controlRev",
+    "frame": {
+      "type": "patch",
+      "ts": 1764903600,
+      "epoch": "demo-epoch-001",
+      "module": "charger.primary",
+      "baseRev": 22,
+      "rev": 23,
+      "controlRev": 8,
+      "changed": { "statusCode": 201, "statusDesc": "充电暂停", "plugged": true, "charging": false, "powerW": 0 },
+      "removed": ["voltageV", "currentA"]
+    }
+  },
+  {
+    "description": "Gap triggers client module resync",
+    "frame": {
+      "type": "resync_required",
+      "ts": 1764903700,
+      "epoch": "demo-epoch-001",
+      "module": "charger.primary",
+      "reason": "cursor_out_of_window"
+    }
+  }
+]

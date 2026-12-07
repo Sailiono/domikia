@@ -1,0 +1,40 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Domikia 主模块"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Domikia 家庭与爱车控制中心"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Domikia"
+    },
+    {
+      "name": "widget_mini_display_name",
+      "value": "我的座驾电量"
+    },
+    {
+      "name": "widget_mini_desc",
+      "value": "电量与续航"
+    },
+    {
+      "name": "widget_display_name",
+      "value": "Domikia 车桩"
+    },
+    {
+      "name": "widget_desc",
+      "value": "电量、桩态与电价"
+    },
+    {
+      "name": "widget_hub_display_name",
+      "value": "Domikia 控制台"
+    },
+    {
+      "name": "widget_hub_desc",
+      "value": "车桩、电费与空间入口"
+    }
+  ]
+}

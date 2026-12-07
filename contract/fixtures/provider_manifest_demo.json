@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "id": "ocpp-evse-example",
+  "name": "Standard OCPP EVSE Adapter",
+  "version": "1.0.0",
+  "kind": "energy.evse",
+  "description": "Vendor-neutral OCPP 1.6J wallbox provider example.",
+  "pollIntervalSec": 10,
+  "configSchema": {
+    "type": "object",
+    "required": ["ocpp_listen_port"],
+    "properties": {
+      "ocpp_listen_port": { "type": "integer", "default": 9000 },
+      "price_valley_rmb": { "type": "number", "default": 0.3353 }
+    }
+  },
+  "capabilities": [
+    {
+      "actionId": "start",
+      "label": "开始充电",
+      "level": "L2",
+      "confirm": "slide",
+      "requiresPrecondition": true
+    },
+    {
+      "actionId": "stop",
+      "label": "停止充电",
+      "level": "L2",
+      "confirm": "slide",
+      "requiresPrecondition": true
+    },
+    {
+      "actionId": "guest_allow",
+      "label": "访客放行",
+      "level": "L3",
+      "confirm": "slide",
+      "requiresPrecondition": true,
+      "reason": "仅限当前插枪周期有效"
+    }
+  ]
+}

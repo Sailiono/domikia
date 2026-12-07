@@ -1,0 +1,77 @@
+{
+  "version": "1.0.0",
+  "themes": {
+    "dark": {
+      "canvas": "#000000",
+      "surface": "#121214",
+      "surfaceElevated": "#1C1C20",
+      "border": "rgba(255,255,255,0.08)",
+      "borderWidthPt": 0.5,
+      "inkPrimary": "#F5F7F6",
+      "inkSecondary": "#94A09C",
+      "glassMaterial": "ultraThin"
+    },
+    "light": {
+      "canvas": "#F4F6F5",
+      "surface": "#FFFFFF",
+      "surfaceElevated": "#E9EFEC",
+      "border": "rgba(22,48,42,0.10)",
+      "borderWidthPt": 0.5,
+      "inkPrimary": "#142621",
+      "inkSecondary": "#5B6F69",
+      "glassMaterial": "regular"
+    },
+    "cinemaDim": {
+      "canvas": "#000000",
+      "surface": "#09090B",
+      "surfaceElevated": "#111114",
+      "border": "rgba(255,255,255,0.05)",
+      "borderWidthPt": 0.5,
+      "inkPrimary": "#A8B0AD",
+      "inkSecondary": "#5C6361",
+      "glassMaterial": "ultraDark"
+    }
+  },
+  "semanticColors": {
+    "energy.charging": "#28C794",
+    "tariff.valley": "#5B7CFA",
+    "tariff.peak": "#E5A03E",
+    "state.idle": "#78827E",
+    "alert.warn": "#E5A03E",
+    "alert.danger": "#E5484D",
+    "scene.auto": ["#24584C", "#132924"],
+    "scene.daily": ["#E8EEF2", "#9AA8B5"],
+    "scene.pc": ["#3B6FE0", "#1E3266"],
+    "scene.game": ["#9B4DFF", "#3B1C6E"],
+    "scene.movie": ["#C24D2C", "#3A1610"],
+    "scene.music": ["#0EA5A4", "#134E4A"],
+    "scene.night": ["#B4691E", "#2E1A07"]
+  },
+  "typography": {
+    "tabularNums": true,
+    "heroMetricPt": 54,
+    "cardMetricPt": 28,
+    "unitPt": 15,
+    "bodyPt": 15,
+    "captionPt": 13
+  },
+  "spacing": {
+    "cardPaddingPt": 16,
+    "cardGapPt": 12,
+    "cardRadiusPt": 22,
+    "pillRadiusPt": 999,
+    "buttonMinSpacingPt": 24
+  },
+  "springs": {
+    "interactive": { "response": 0.35, "damping": 0.85 },
+    "layout": { "response": 0.50, "damping": 0.90 }
+  },
+  "haptics": {
+    "tick": "selection",
+    "threshold": "impactMedium",
+    "confirm": "impactLight",
+    "success": "notificationSuccess",
+    "failure": "notificationError",
+    "danger": "notificationWarning"
+  }
+}

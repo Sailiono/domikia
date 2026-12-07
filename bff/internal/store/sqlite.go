@@ -1,0 +1,1254 @@
+package store
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+var (
+	ErrNotFound                  = errors.New("not found")
+	ErrPairingInvalid            = errors.New("pairing code invalid or expired")
+	ErrDeviceRevoked             = errors.New("device revoked")
+	ErrTokenInvalid              = errors.New("refresh token invalid or expired")
+	ErrTokenReuse                = errors.New("refresh token reuse detected")
+	ErrChallengeInvalid          = errors.New("challenge invalid, expired, or mismatched")
+	ErrIdempotencyConflict       = errors.New("idempotency key reused with different payload")
+	ErrActionKeyConflict         = errors.New("action key version conflict")
+	ErrActionKeyChallengeInvalid = errors.New("action key rotation challenge invalid, expired, or mismatched")
+	ErrRuleLimit                 = errors.New("automation rule limit reached")
+	ErrRuleExists                = errors.New("automation rule already exists")
+)
+
+type Device struct {
+	ID               string `json:"deviceId"`
+	Name             string `json:"name"`
+	Platform         string `json:"platform"`
+	SessionPubB64    string `json:"-"`
+	ActionPubB64     string `json:"-"`
+	ActionKeyVersion int    `json:"actionKeyVersion"`
+	ActionKeyPolicy  string `json:"actionKeyPolicy"`
+	SessionJKT       string `json:"sessionJkt"`
+	CreatedAt        int64  `json:"createdAt"`
+	LastSeenAt       int64  `json:"lastSeenAt"`
+	RevokedAt        int64  `json:"revokedAt,omitempty"`
+}
+
+type ActionKeyChallengeRecord struct {
+	ID            string
+	DeviceID      string
+	NewActionPub  string
+	NewPubHash    string
+	OldKeyVersion int
+	Nonce         string
+	ExpiresAt     int64
+}
+
+type CommandRecord struct {
+	CommandID      string `json:"commandId"`
+	DeviceID       string `json:"-"`
+	IdempotencyKey string `json:"-"`
+	PayloadHash    string `json:"-"`
+	ResourceID     string `json:"resourceId"`
+	ActionID       string `json:"actionId"`
+	ParamsJSON     string `json:"-"`
+	SecurityLevel  string `json:"securityLevel"`
+	Status         string `json:"status"`
+	Message        string `json:"message"`
+	ControlRev     int64  `json:"controlRev"`
+	CreatedAt      int64  `json:"createdAt"`
+	UpdatedAt      int64  `json:"updatedAt"`
+}
+
+type ChallengeRecord struct {
+	ID                 string
+	DeviceID           string
+	ResourceID         string
+	ActionID           string
+	ParamsHash         string
+	ExpectedControlRev int64
+	PlugCycleID        string
+	IdempotencyKey     string
+	Nonce              string
+	ExpiresAt          int64
+}
+
+type MeterMonthRecord struct {
+	Alias       string  `json:"alias"`
+	Month       string  `json:"month"`
+	MeterWh     int64   `json:"meterWh"`
+	ChargerWh   int64   `json:"chargerWh"`
+	ExternalWh  int64   `json:"externalWh"`
+	CostCents   int64   `json:"costCents"`
+	Adjusted    bool    `json:"adjusted"`
+	UpdatedAt   int64   `json:"updatedAt"`
+	LossWh      int64   `json:"lossWh"`
+	PendingWh   int64   `json:"pendingWh"`
+	StatusKind  string  `json:"statusKind"`
+	HomeSharePc float64 `json:"homeSharePct"`
+}
+
+type AutomationRule struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Description     string `json:"description"`
+	Category        string `json:"category"`
+	Enabled         bool   `json:"enabled"`
+	TriggerJSON     string `json:"triggerJson"`
+	ConditionsJSON  string `json:"conditionsJson"`
+	ActionsJSON     string `json:"actionsJson"`
+	CooldownSec     int64  `json:"cooldownSec"`
+	LastTriggeredAt int64  `json:"lastTriggeredAt"`
+	LastStatus      string `json:"lastStatus"`
+	LastMessage     string `json:"lastMessage"`
+	Version         int64  `json:"version"`
+	CreatedAt       int64  `json:"createdAt"`
+	UpdatedAt       int64  `json:"updatedAt"`
+}
+
+type AutomationRun struct {
+	ID            int64  `json:"id"`
+	RuleID        string `json:"ruleId"`
+	RuleName      string `json:"ruleName"`
+	TriggerSource string `json:"triggerSource"`
+	Status        string `json:"status"`
+	Summary       string `json:"summary"`
+	ExecutedAt    int64  `json:"executedAt"`
+}
+
+// Store encapsulates WAL SQLite persistence with atomic transactions.
+type Store struct {
+	db *sql.DB
+}
+
+// Open initializes SQLite with WAL mode, strict permissions, and required schema.
+func Open(path string) (*Store, error) {
+	if path != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, fmt.Errorf("mkdir db dir: %w", err)
+		}
+		f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("create sqlite file: %w", err)
+		}
+		_ = f.Close()
+		if err := os.Chmod(path, 0o600); err != nil {
+			return nil, fmt.Errorf("chmod sqlite file: %w", err)
+		}
+	}
+	dsn := path
+	if path != ":memory:" {
+		dsn = path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)"
+	} else {
+		dsn = "file::memory:?cache=shared&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	st := &Store{db: db}
+	if err := st.migrate(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if path != ":memory:" {
+		_ = os.Chmod(path, 0o600)
+	}
+	return st, nil
+}
+
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+func (s *Store) migrate() error {
+	const ddl = `
+CREATE TABLE IF NOT EXISTS pairing_codes (
+	code_hash TEXT PRIMARY KEY,
+	device_name TEXT NOT NULL,
+	expires_at INTEGER NOT NULL,
+	used_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS devices (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	platform TEXT NOT NULL,
+	session_pub TEXT NOT NULL,
+	action_pub TEXT NOT NULL,
+	action_key_version INTEGER NOT NULL DEFAULT 1,
+	action_key_policy TEXT NOT NULL DEFAULT 'legacy',
+	session_jkt TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	last_seen_at INTEGER NOT NULL,
+	revoked_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS action_key_challenges (
+	id TEXT PRIMARY KEY,
+	device_id TEXT NOT NULL REFERENCES devices(id),
+	new_action_pub TEXT NOT NULL,
+	new_pub_hash TEXT NOT NULL,
+	old_key_version INTEGER NOT NULL,
+	nonce TEXT NOT NULL,
+	expires_at INTEGER NOT NULL,
+	consumed_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+	token_hash TEXT PRIMARY KEY,
+	family_id TEXT NOT NULL,
+	device_id TEXT NOT NULL REFERENCES devices(id),
+	expires_at INTEGER NOT NULL,
+	consumed_at INTEGER NOT NULL DEFAULT 0,
+	revoked_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_refresh_family ON refresh_tokens(family_id);
+CREATE TABLE IF NOT EXISTS challenges (
+	id TEXT PRIMARY KEY,
+	device_id TEXT NOT NULL REFERENCES devices(id),
+	resource_id TEXT NOT NULL,
+	action_id TEXT NOT NULL,
+	params_hash TEXT NOT NULL,
+	expected_control_rev INTEGER NOT NULL,
+	plug_cycle_id TEXT NOT NULL,
+	idempotency_key TEXT NOT NULL,
+	nonce TEXT NOT NULL,
+	expires_at INTEGER NOT NULL,
+	consumed_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS commands (
+	command_id TEXT PRIMARY KEY,
+	device_id TEXT NOT NULL REFERENCES devices(id),
+	idempotency_key TEXT NOT NULL,
+	payload_hash TEXT NOT NULL,
+	resource_id TEXT NOT NULL,
+	action_id TEXT NOT NULL,
+	params_json TEXT NOT NULL,
+	security_level TEXT NOT NULL,
+	status TEXT NOT NULL,
+	message TEXT NOT NULL,
+	control_rev INTEGER NOT NULL,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	UNIQUE(device_id, idempotency_key)
+);
+CREATE TABLE IF NOT EXISTS audit_log (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts INTEGER NOT NULL,
+	device_id TEXT NOT NULL,
+	resource_id TEXT NOT NULL,
+	action_id TEXT NOT NULL,
+	security_level TEXT NOT NULL,
+	decision TEXT NOT NULL,
+	reason TEXT NOT NULL,
+	command_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meter_monthly (
+	meter_alias TEXT NOT NULL,
+	month TEXT NOT NULL,
+	meter_wh INTEGER NOT NULL,
+	charger_wh INTEGER NOT NULL,
+	external_wh INTEGER NOT NULL,
+	cost_cents INTEGER NOT NULL,
+	adjusted INTEGER NOT NULL DEFAULT 0,
+	loss_wh INTEGER NOT NULL DEFAULT 0,
+	pending_wh INTEGER NOT NULL DEFAULT 0,
+	status_kind TEXT NOT NULL DEFAULT 'normal',
+	home_share_pct REAL NOT NULL DEFAULT 0,
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (meter_alias, month)
+);
+CREATE TABLE IF NOT EXISTS automations (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	description TEXT NOT NULL DEFAULT '',
+	category TEXT NOT NULL DEFAULT 'linkage',
+	enabled INTEGER NOT NULL DEFAULT 0,
+	trigger_json TEXT NOT NULL,
+	conditions_json TEXT NOT NULL DEFAULT '[]',
+	actions_json TEXT NOT NULL,
+	cooldown_sec INTEGER NOT NULL DEFAULT 1800,
+	last_triggered_at INTEGER NOT NULL DEFAULT 0,
+	last_status TEXT NOT NULL DEFAULT '',
+	last_message TEXT NOT NULL DEFAULT '',
+	version INTEGER NOT NULL DEFAULT 1,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS automation_runs (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	rule_id TEXT NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
+	rule_name TEXT NOT NULL,
+	trigger_source TEXT NOT NULL,
+	status TEXT NOT NULL,
+	summary TEXT NOT NULL,
+	executed_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_automation_runs_ts ON automation_runs(executed_at DESC);`
+	if _, err := s.db.Exec(ddl); err != nil {
+		return fmt.Errorf("migrate sqlite: %w", err)
+	}
+	if err := s.ensureDeviceActionKeyColumns(); err != nil {
+		return err
+	}
+	if err := s.ensureAutomationsVersionColumn(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) ensureAutomationsVersionColumn() error {
+	rows, err := s.db.Query(`PRAGMA table_info(automations)`)
+	if err != nil {
+		return err
+	}
+	hasVersion := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == "version" {
+			hasVersion = true
+		}
+	}
+	_ = rows.Close()
+	if !hasVersion {
+		if _, err := s.db.Exec(`ALTER TABLE automations ADD COLUMN version INTEGER NOT NULL DEFAULT 1`); err != nil {
+			return fmt.Errorf("add automations.version: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) ensureDeviceActionKeyColumns() error {
+	rows, err := s.db.Query(`PRAGMA table_info(devices)`)
+	if err != nil {
+		return fmt.Errorf("inspect devices schema: %w", err)
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan devices pragma: %w", err)
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	if !cols["action_key_version"] {
+		if _, err := s.db.Exec(`ALTER TABLE devices ADD COLUMN action_key_version INTEGER NOT NULL DEFAULT 1`); err != nil {
+			return fmt.Errorf("add action_key_version: %w", err)
+		}
+	}
+	if !cols["action_key_policy"] {
+		if _, err := s.db.Exec(`ALTER TABLE devices ADD COLUMN action_key_policy TEXT NOT NULL DEFAULT 'legacy'`); err != nil {
+			return fmt.Errorf("add action_key_policy: %w", err)
+		}
+	}
+	return nil
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// CreatePairingCode generates a short-lived one-time pairing secret stored only as SHA-256 hash.
+func (s *Store) CreatePairingCode(deviceName string, ttl time.Duration, now int64) (string, int64, error) {
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	rawCode := randomHex(12)
+	exp := now + int64(ttl.Seconds())
+	_, err := s.db.Exec(
+		`INSERT INTO pairing_codes (code_hash, device_name, expires_at, used_at) VALUES (?, ?, ?, 0)`,
+		sha256Hex(rawCode), deviceName, exp,
+	)
+	if err != nil {
+		return "", 0, err
+	}
+	return rawCode, exp, nil
+}
+
+// RedeemPairingCode consumes a pairing code and inserts a legacy-policy device atomically.
+func (s *Store) RedeemPairingCode(code, platform, name, sessionPub, actionPub, sessionJKT string, now int64) (Device, error) {
+	return s.RedeemPairingCodeWithPolicy(code, platform, name, sessionPub, actionPub, sessionJKT, "legacy", now)
+}
+
+// RedeemPairingCodeWithPolicy consumes a pairing code and inserts a device with explicit action-key policy.
+func (s *Store) RedeemPairingCodeWithPolicy(code, platform, name, sessionPub, actionPub, sessionJKT, actionKeyPolicy string, now int64) (Device, error) {
+	if actionKeyPolicy != "biometric_v2" {
+		actionKeyPolicy = "legacy"
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Device{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	codeHash := sha256Hex(code)
+	var defName string
+	var exp, used int64
+	err = tx.QueryRow(
+		`SELECT device_name, expires_at, used_at FROM pairing_codes WHERE code_hash = ?`,
+		codeHash,
+	).Scan(&defName, &exp, &used)
+	if errors.Is(err, sql.ErrNoRows) || used > 0 || exp < now {
+		return Device{}, ErrPairingInvalid
+	}
+	if err != nil {
+		return Device{}, err
+	}
+
+	res, err := tx.Exec(
+		`UPDATE pairing_codes SET used_at = ? WHERE code_hash = ? AND used_at = 0`,
+		now, codeHash,
+	)
+	if err != nil {
+		return Device{}, err
+	}
+	if rows, _ := res.RowsAffected(); rows != 1 {
+		return Device{}, ErrPairingInvalid
+	}
+
+	if name == "" {
+		name = defName
+	}
+	dev := Device{
+		ID:               "dev_" + randomHex(8),
+		Name:             name,
+		Platform:         platform,
+		SessionPubB64:    sessionPub,
+		ActionPubB64:     actionPub,
+		ActionKeyVersion: 1,
+		ActionKeyPolicy:  actionKeyPolicy,
+		SessionJKT:       sessionJKT,
+		CreatedAt:        now,
+		LastSeenAt:       now,
+	}
+	_, err = tx.Exec(
+		`INSERT INTO devices (id, name, platform, session_pub, action_pub, action_key_version, action_key_policy, session_jkt, created_at, last_seen_at, revoked_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+		dev.ID, dev.Name, dev.Platform, dev.SessionPubB64, dev.ActionPubB64, dev.ActionKeyVersion, dev.ActionKeyPolicy, dev.SessionJKT, dev.CreatedAt, dev.LastSeenAt,
+	)
+	if err != nil {
+		return Device{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Device{}, err
+	}
+	return dev, nil
+}
+
+func (s *Store) GetActiveDevice(deviceID string) (Device, error) {
+	var dev Device
+	err := s.db.QueryRow(
+		`SELECT id, name, platform, session_pub, action_pub, action_key_version, action_key_policy, session_jkt, created_at, last_seen_at, revoked_at
+		 FROM devices WHERE id = ?`, deviceID,
+	).Scan(&dev.ID, &dev.Name, &dev.Platform, &dev.SessionPubB64, &dev.ActionPubB64, &dev.ActionKeyVersion, &dev.ActionKeyPolicy, &dev.SessionJKT, &dev.CreatedAt, &dev.LastSeenAt, &dev.RevokedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Device{}, ErrNotFound
+	}
+	if err != nil {
+		return Device{}, err
+	}
+	if dev.RevokedAt > 0 {
+		return Device{}, ErrDeviceRevoked
+	}
+	return dev, nil
+}
+
+func (s *Store) ListDevices() ([]Device, error) {
+	rows, err := s.db.Query(
+		`SELECT id, name, platform, action_key_version, action_key_policy, session_jkt, created_at, last_seen_at, revoked_at FROM devices ORDER BY created_at DESC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Device, 0)
+	for rows.Next() {
+		var d Device
+		if err := rows.Scan(&d.ID, &d.Name, &d.Platform, &d.ActionKeyVersion, &d.ActionKeyPolicy, &d.SessionJKT, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// RevokeDevice disables a device and invalidates all its refresh tokens atomically.
+func (s *Store) RevokeDevice(deviceID string, now int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.Exec(`UPDATE devices SET revoked_at = ? WHERE id = ?`, now, deviceID)
+	if err != nil {
+		return err
+	}
+	if rows, _ := res.RowsAffected(); rows == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.Exec(`UPDATE refresh_tokens SET revoked_at = ? WHERE device_id = ? AND revoked_at = 0`, now, deviceID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// IssueRefreshToken inserts a fresh refresh token belonging to the given token family.
+func (s *Store) IssueRefreshToken(deviceID, familyID string, ttl time.Duration, now int64) (string, string, int64, error) {
+	if familyID == "" {
+		familyID = "fam_" + randomHex(8)
+	}
+	if ttl <= 0 {
+		ttl = 30 * 24 * time.Hour
+	}
+	raw := "rt_" + randomHex(24)
+	exp := now + int64(ttl.Seconds())
+	_, err := s.db.Exec(
+		`INSERT INTO refresh_tokens (token_hash, family_id, device_id, expires_at, consumed_at, revoked_at) VALUES (?, ?, ?, ?, 0, 0)`,
+		sha256Hex(raw), familyID, deviceID, exp,
+	)
+	if err != nil {
+		return "", "", 0, err
+	}
+	return raw, familyID, exp, nil
+}
+
+// RotateRefreshToken enforces single-use token rotation, verifies DPoP key ownership BEFORE rotating, and returns deviceID on reuse.
+func (s *Store) RotateRefreshToken(rawToken string, ttl time.Duration, now int64, verifyDPoP func(dev Device) error) (Device, string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Device{}, "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	h := sha256Hex(rawToken)
+	var famID, devID string
+	var exp, consumed, revoked int64
+	err = tx.QueryRow(
+		`SELECT family_id, device_id, expires_at, consumed_at, revoked_at FROM refresh_tokens WHERE token_hash = ?`,
+		h,
+	).Scan(&famID, &devID, &exp, &consumed, &revoked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Device{}, "", ErrTokenInvalid
+	}
+	if err != nil {
+		return Device{}, "", err
+	}
+	var dev Device
+	err = tx.QueryRow(
+		`SELECT id, name, platform, session_pub, action_pub, action_key_version, action_key_policy, session_jkt, created_at, last_seen_at, revoked_at FROM devices WHERE id = ?`,
+		devID,
+	).Scan(&dev.ID, &dev.Name, &dev.Platform, &dev.SessionPubB64, &dev.ActionPubB64, &dev.ActionKeyVersion, &dev.ActionKeyPolicy, &dev.SessionJKT, &dev.CreatedAt, &dev.LastSeenAt, &dev.RevokedAt)
+	if err != nil {
+		return Device{}, "", ErrTokenInvalid
+	}
+	if dev.RevokedAt > 0 {
+		return dev, "", ErrDeviceRevoked
+	}
+	if verifyDPoP != nil {
+		if dpopErr := verifyDPoP(dev); dpopErr != nil {
+			return Device{}, "", ErrTokenInvalid
+		}
+	}
+	if consumed > 0 {
+		if _, rErr := tx.Exec(`UPDATE refresh_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at = 0`, now, famID); rErr != nil {
+			return dev, "", rErr
+		}
+		if cErr := tx.Commit(); cErr != nil {
+			return dev, "", cErr
+		}
+		return dev, "", ErrTokenReuse
+	}
+	if revoked > 0 || exp < now {
+		return dev, "", ErrTokenInvalid
+	}
+
+	res, err := tx.Exec(`UPDATE refresh_tokens SET consumed_at = ? WHERE token_hash = ? AND consumed_at = 0 AND revoked_at = 0`, now, h)
+	if err != nil {
+		return dev, "", err
+	}
+	if rows, _ := res.RowsAffected(); rows != 1 {
+		_, _ = tx.Exec(`UPDATE refresh_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at = 0`, now, famID)
+		_ = tx.Commit()
+		return dev, "", ErrTokenReuse
+	}
+
+	nextRaw := "rt_" + randomHex(24)
+	if ttl <= 0 {
+		ttl = 30 * 24 * time.Hour
+	}
+	_, err = tx.Exec(
+		`INSERT INTO refresh_tokens (token_hash, family_id, device_id, expires_at, consumed_at, revoked_at) VALUES (?, ?, ?, ?, 0, 0)`,
+		sha256Hex(nextRaw), famID, dev.ID, now+int64(ttl.Seconds()),
+	)
+	if err != nil {
+		return dev, "", err
+	}
+	if _, err := tx.Exec(`UPDATE devices SET last_seen_at = ? WHERE id = ?`, now, dev.ID); err != nil {
+		return dev, "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return dev, "", err
+	}
+	return dev, nextRaw, nil
+}
+
+// CreateChallenge persists a single-use L3 signing challenge bound to payload & precondition.
+func (s *Store) CreateChallenge(deviceID, resourceID, actionID, paramsHash string, expectedControlRev int64, plugCycleID, idemKey string, now int64) (ChallengeRecord, error) {
+	ch := ChallengeRecord{
+		ID:                 "chg_" + randomHex(12),
+		DeviceID:           deviceID,
+		ResourceID:         resourceID,
+		ActionID:           actionID,
+		ParamsHash:         paramsHash,
+		ExpectedControlRev: expectedControlRev,
+		PlugCycleID:        plugCycleID,
+		IdempotencyKey:     idemKey,
+		Nonce:              randomHex(16),
+		ExpiresAt:          now + 60,
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO challenges (id, device_id, resource_id, action_id, params_hash, expected_control_rev, plug_cycle_id, idempotency_key, nonce, expires_at, consumed_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+		ch.ID, ch.DeviceID, ch.ResourceID, ch.ActionID, ch.ParamsHash, ch.ExpectedControlRev, ch.PlugCycleID, ch.IdempotencyKey, ch.Nonce, ch.ExpiresAt,
+	)
+	if err != nil {
+		return ChallengeRecord{}, err
+	}
+	return ch, nil
+}
+
+// CreateActionKeyChallenge persists a single-use action-key rotation challenge isolated from L3 command challenges.
+func (s *Store) CreateActionKeyChallenge(deviceID, newActionPub, newPubHash string, oldKeyVersion int, now int64) (ActionKeyChallengeRecord, error) {
+	ch := ActionKeyChallengeRecord{
+		ID:            "akc_" + randomHex(12),
+		DeviceID:      deviceID,
+		NewActionPub:  newActionPub,
+		NewPubHash:    newPubHash,
+		OldKeyVersion: oldKeyVersion,
+		Nonce:         randomHex(16),
+		ExpiresAt:     now + 60,
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO action_key_challenges (id, device_id, new_action_pub, new_pub_hash, old_key_version, nonce, expires_at, consumed_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
+		ch.ID, ch.DeviceID, ch.NewActionPub, ch.NewPubHash, ch.OldKeyVersion, ch.Nonce, ch.ExpiresAt,
+	)
+	if err != nil {
+		return ActionKeyChallengeRecord{}, err
+	}
+	return ch, nil
+}
+
+// RotateActionKey consumes a rotation challenge, verifies dual-key signatures, CAS-updates the action key, invalidates pending L3 challenges, and writes an audit record.
+func (s *Store) RotateActionKey(
+	deviceID, challengeID, newActionPub, newPolicy string,
+	now int64,
+	verifySigs func(dev Device, ch ActionKeyChallengeRecord) error,
+) (Device, error) {
+	if newPolicy != "biometric_v2" {
+		return Device{}, ErrActionKeyChallengeInvalid
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Device{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var dev Device
+	err = tx.QueryRow(
+		`SELECT id, name, platform, session_pub, action_pub, action_key_version, action_key_policy, session_jkt, created_at, last_seen_at, revoked_at
+		 FROM devices WHERE id = ?`, deviceID,
+	).Scan(&dev.ID, &dev.Name, &dev.Platform, &dev.SessionPubB64, &dev.ActionPubB64, &dev.ActionKeyVersion, &dev.ActionKeyPolicy, &dev.SessionJKT, &dev.CreatedAt, &dev.LastSeenAt, &dev.RevokedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Device{}, ErrNotFound
+	}
+	if err != nil {
+		return Device{}, err
+	}
+	if dev.RevokedAt > 0 {
+		return Device{}, ErrDeviceRevoked
+	}
+
+	var ch ActionKeyChallengeRecord
+	var consumedAt int64
+	err = tx.QueryRow(
+		`SELECT id, device_id, new_action_pub, new_pub_hash, old_key_version, nonce, expires_at, consumed_at
+		 FROM action_key_challenges WHERE id = ?`, challengeID,
+	).Scan(&ch.ID, &ch.DeviceID, &ch.NewActionPub, &ch.NewPubHash, &ch.OldKeyVersion, &ch.Nonce, &ch.ExpiresAt, &consumedAt)
+	if errors.Is(err, sql.ErrNoRows) || consumedAt > 0 || ch.ExpiresAt < now {
+		return Device{}, ErrActionKeyChallengeInvalid
+	}
+	if err != nil {
+		return Device{}, err
+	}
+	if ch.DeviceID != dev.ID || ch.NewActionPub != newActionPub || ch.OldKeyVersion != dev.ActionKeyVersion {
+		return Device{}, ErrActionKeyConflict
+	}
+
+	if verifySigs == nil {
+		return Device{}, ErrActionKeyChallengeInvalid
+	}
+	if err := verifySigs(dev, ch); err != nil {
+		return Device{}, ErrActionKeyChallengeInvalid
+	}
+
+	resCh, err := tx.Exec(`UPDATE action_key_challenges SET consumed_at = ? WHERE id = ? AND consumed_at = 0 AND expires_at >= ?`, now, ch.ID, now)
+	if err != nil {
+		return Device{}, err
+	}
+	if rows, _ := resCh.RowsAffected(); rows != 1 {
+		return Device{}, ErrActionKeyChallengeInvalid
+	}
+
+	resDev, err := tx.Exec(
+		`UPDATE devices SET action_pub = ?, action_key_version = action_key_version + 1, action_key_policy = ?, last_seen_at = ?
+		 WHERE id = ? AND action_key_version = ? AND revoked_at = 0`,
+		newActionPub, newPolicy, now, dev.ID, dev.ActionKeyVersion,
+	)
+	if err != nil {
+		return Device{}, err
+	}
+	if rows, _ := resDev.RowsAffected(); rows != 1 {
+		return Device{}, ErrActionKeyConflict
+	}
+
+	if _, err := tx.Exec(`UPDATE challenges SET consumed_at = ? WHERE device_id = ? AND consumed_at = 0`, now, dev.ID); err != nil {
+		return Device{}, err
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO audit_log (ts, device_id, resource_id, action_id, security_level, decision, reason, command_id)
+		 VALUES (?, ?, 'device.security', 'action_key_rotate', 'L3', 'confirmed', ?, ?)`,
+		now, dev.ID, fmt.Sprintf("v%d->v%d:%s", dev.ActionKeyVersion, dev.ActionKeyVersion+1, newPolicy), ch.ID,
+	); err != nil {
+		return Device{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Device{}, err
+	}
+
+	dev.ActionPubB64 = newActionPub
+	dev.ActionKeyVersion++
+	dev.ActionKeyPolicy = newPolicy
+	dev.LastSeenAt = now
+	return dev, nil
+}
+
+// LookupCommandByIdempotencyKey fetches a pre-existing command record for idempotency check.
+func (s *Store) LookupCommandByIdempotencyKey(deviceID, idemKey string) (CommandRecord, bool, error) {
+	var existing CommandRecord
+	err := s.db.QueryRow(
+		`SELECT command_id, device_id, idempotency_key, payload_hash, resource_id, action_id, params_json, security_level, status, message, control_rev, created_at, updated_at
+		 FROM commands WHERE device_id = ? AND idempotency_key = ?`,
+		deviceID, idemKey,
+	).Scan(
+		&existing.CommandID, &existing.DeviceID, &existing.IdempotencyKey, &existing.PayloadHash,
+		&existing.ResourceID, &existing.ActionID, &existing.ParamsJSON, &existing.SecurityLevel,
+		&existing.Status, &existing.Message, &existing.ControlRev, &existing.CreatedAt, &existing.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CommandRecord{}, false, nil
+	}
+	if err != nil {
+		return CommandRecord{}, false, err
+	}
+	return existing, true, nil
+}
+
+// ConsumeChallengeAndReserveCommand handles idempotency lookup, active-device check, optional L3 challenge consumption, and initial command insertion inside one transaction.
+func (s *Store) ConsumeChallengeAndReserveCommand(
+	cmd CommandRecord,
+	challengeID string,
+	verifySig func(ch ChallengeRecord) error,
+) (CommandRecord, bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return CommandRecord{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var revokedAt int64
+	var actionKeyPolicy string
+	if err := tx.QueryRow(`SELECT revoked_at, action_key_policy FROM devices WHERE id = ?`, cmd.DeviceID).Scan(&revokedAt, &actionKeyPolicy); err != nil || revokedAt > 0 {
+		return CommandRecord{}, false, ErrDeviceRevoked
+	}
+	if verifySig != nil && actionKeyPolicy != "biometric_v2" {
+		return CommandRecord{}, false, ErrActionKeyConflict
+	}
+
+	var existing CommandRecord
+	err = tx.QueryRow(
+		`SELECT command_id, device_id, idempotency_key, payload_hash, resource_id, action_id, params_json, security_level, status, message, control_rev, created_at, updated_at
+		 FROM commands WHERE device_id = ? AND idempotency_key = ?`,
+		cmd.DeviceID, cmd.IdempotencyKey,
+	).Scan(
+		&existing.CommandID, &existing.DeviceID, &existing.IdempotencyKey, &existing.PayloadHash,
+		&existing.ResourceID, &existing.ActionID, &existing.ParamsJSON, &existing.SecurityLevel,
+		&existing.Status, &existing.Message, &existing.ControlRev, &existing.CreatedAt, &existing.UpdatedAt,
+	)
+	if err == nil {
+		if existing.PayloadHash != cmd.PayloadHash {
+			return CommandRecord{}, false, ErrIdempotencyConflict
+		}
+		return existing, true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return CommandRecord{}, false, err
+	}
+
+	if verifySig != nil {
+		if challengeID == "" {
+			return CommandRecord{}, false, ErrChallengeInvalid
+		}
+		var ch ChallengeRecord
+		var consumedAt int64
+		err := tx.QueryRow(
+			`SELECT id, device_id, resource_id, action_id, params_hash, expected_control_rev, plug_cycle_id, idempotency_key, nonce, expires_at, consumed_at
+			 FROM challenges WHERE id = ?`, challengeID,
+		).Scan(&ch.ID, &ch.DeviceID, &ch.ResourceID, &ch.ActionID, &ch.ParamsHash, &ch.ExpectedControlRev, &ch.PlugCycleID, &ch.IdempotencyKey, &ch.Nonce, &ch.ExpiresAt, &consumedAt)
+		if errors.Is(err, sql.ErrNoRows) || consumedAt > 0 || ch.ExpiresAt < cmd.CreatedAt {
+			return CommandRecord{}, false, ErrChallengeInvalid
+		}
+		if err != nil {
+			return CommandRecord{}, false, err
+		}
+		if ch.DeviceID != cmd.DeviceID || ch.ResourceID != cmd.ResourceID || ch.ActionID != cmd.ActionID || ch.IdempotencyKey != cmd.IdempotencyKey {
+			return CommandRecord{}, false, ErrChallengeInvalid
+		}
+		if err := verifySig(ch); err != nil {
+			return CommandRecord{}, false, ErrChallengeInvalid
+		}
+		res, err := tx.Exec(`UPDATE challenges SET consumed_at = ? WHERE id = ? AND consumed_at = 0 AND expires_at >= ?`, cmd.CreatedAt, ch.ID, cmd.CreatedAt)
+		if err != nil {
+			return CommandRecord{}, false, err
+		}
+		if rows, _ := res.RowsAffected(); rows != 1 {
+			return CommandRecord{}, false, ErrChallengeInvalid
+		}
+	}
+
+	_, err = tx.Exec(
+		`INSERT INTO commands (command_id, device_id, idempotency_key, payload_hash, resource_id, action_id, params_json, security_level, status, message, control_rev, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		cmd.CommandID, cmd.DeviceID, cmd.IdempotencyKey, cmd.PayloadHash, cmd.ResourceID, cmd.ActionID,
+		cmd.ParamsJSON, cmd.SecurityLevel, cmd.Status, cmd.Message, cmd.ControlRev, cmd.CreatedAt, cmd.UpdatedAt,
+	)
+	if err != nil {
+		return CommandRecord{}, false, err
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO audit_log (ts, device_id, resource_id, action_id, security_level, decision, reason, command_id)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		cmd.CreatedAt, cmd.DeviceID, cmd.ResourceID, cmd.ActionID, cmd.SecurityLevel, "accepted", cmd.Message, cmd.CommandID,
+	); err != nil {
+		return CommandRecord{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return CommandRecord{}, false, err
+	}
+	return cmd, false, nil
+}
+
+func (s *Store) UpdateCommandStatus(commandID, deviceID, resourceID, actionID, level, status, message string, controlRev, now int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(
+		`UPDATE commands SET status = ?, message = ?, control_rev = ?, updated_at = ? WHERE command_id = ?`,
+		status, message, controlRev, now, commandID,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO audit_log (ts, device_id, resource_id, action_id, security_level, decision, reason, command_id)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		now, deviceID, resourceID, actionID, level, status, message, commandID,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) RecordRejectedAudit(deviceID, resourceID, actionID, level, reason string, now int64) {
+	_, _ = s.db.Exec(
+		`INSERT INTO audit_log (ts, device_id, resource_id, action_id, security_level, decision, reason, command_id)
+		 VALUES (?, ?, ?, ?, ?, 'rejected', ?, '')`,
+		now, deviceID, resourceID, actionID, level, reason,
+	)
+}
+
+func (s *Store) GetCommand(deviceID, commandID string) (CommandRecord, error) {
+	var rec CommandRecord
+	err := s.db.QueryRow(
+		`SELECT command_id, device_id, idempotency_key, payload_hash, resource_id, action_id, params_json, security_level, status, message, control_rev, created_at, updated_at
+		 FROM commands WHERE command_id = ? AND device_id = ?`,
+		commandID, deviceID,
+	).Scan(
+		&rec.CommandID, &rec.DeviceID, &rec.IdempotencyKey, &rec.PayloadHash,
+		&rec.ResourceID, &rec.ActionID, &rec.ParamsJSON, &rec.SecurityLevel,
+		&rec.Status, &rec.Message, &rec.ControlRev, &rec.CreatedAt, &rec.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CommandRecord{}, ErrNotFound
+	}
+	return rec, err
+}
+
+// MarkInflightUncertain marks unfinished dispatched/accepted commands on boot as uncertain so they are never auto-replayed.
+func (s *Store) MarkInflightUncertain(now int64) (int64, error) {
+	res, err := s.db.Exec(
+		`UPDATE commands SET status = 'uncertain', message = '服务重启中断，结果待核实（不自动重发）', updated_at = ?
+		 WHERE status IN ('accepted', 'dispatched')`,
+		now,
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+func (s *Store) UpsertMeterMonthlyBatch(rows []MeterMonthRecord) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.Prepare(
+		`INSERT INTO meter_monthly (meter_alias, month, meter_wh, charger_wh, external_wh, cost_cents, adjusted, loss_wh, pending_wh, status_kind, home_share_pct, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(meter_alias, month) DO UPDATE SET
+		   meter_wh=excluded.meter_wh,
+		   charger_wh=excluded.charger_wh,
+		   external_wh=excluded.external_wh,
+		   cost_cents=excluded.cost_cents,
+		   adjusted=excluded.adjusted,
+		   loss_wh=excluded.loss_wh,
+		   pending_wh=excluded.pending_wh,
+		   status_kind=excluded.status_kind,
+		   home_share_pct=excluded.home_share_pct,
+		   updated_at=excluded.updated_at`,
+	)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, r := range rows {
+		adj := 0
+		if r.Adjusted {
+			adj = 1
+		}
+		if _, err := stmt.Exec(r.Alias, r.Month, r.MeterWh, r.ChargerWh, r.ExternalWh, r.CostCents, adj, r.LossWh, r.PendingWh, r.StatusKind, r.HomeSharePc, r.UpdatedAt); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ListMeterMonthly(alias string) ([]MeterMonthRecord, error) {
+	rows, err := s.db.Query(
+		`SELECT meter_alias, month, meter_wh, charger_wh, external_wh, cost_cents, adjusted, loss_wh, pending_wh, status_kind, home_share_pct, updated_at
+		 FROM meter_monthly WHERE meter_alias = ? ORDER BY month ASC`,
+		alias,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]MeterMonthRecord, 0)
+	for rows.Next() {
+		var r MeterMonthRecord
+		var adj int
+		if err := rows.Scan(&r.Alias, &r.Month, &r.MeterWh, &r.ChargerWh, &r.ExternalWh, &r.CostCents, &adj, &r.LossWh, &r.PendingWh, &r.StatusKind, &r.HomeSharePc, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		r.Adjusted = adj == 1
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) RecordAudit(deviceID, resourceID, actionID, level, decision, reason, commandID string, now int64) {
+	_, _ = s.db.Exec(
+		`INSERT INTO audit_log (ts, device_id, resource_id, action_id, security_level, decision, reason, command_id)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		now, deviceID, resourceID, actionID, level, decision, reason, commandID,
+	)
+}
+
+func (s *Store) ListAutomations() ([]AutomationRule, error) {
+	rows, err := s.db.Query(
+		`SELECT id, name, description, category, enabled, trigger_json, conditions_json, actions_json,
+		        cooldown_sec, last_triggered_at, last_status, last_message, version, created_at, updated_at
+		 FROM automations ORDER BY created_at ASC, id ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]AutomationRule, 0)
+	for rows.Next() {
+		var r AutomationRule
+		var enabledInt int
+		if err := rows.Scan(
+			&r.ID, &r.Name, &r.Description, &r.Category, &enabledInt,
+			&r.TriggerJSON, &r.ConditionsJSON, &r.ActionsJSON,
+			&r.CooldownSec, &r.LastTriggeredAt, &r.LastStatus, &r.LastMessage,
+			&r.Version, &r.CreatedAt, &r.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		r.Enabled = enabledInt == 1
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetAutomation(id string) (AutomationRule, error) {
+	var r AutomationRule
+	var enabledInt int
+	err := s.db.QueryRow(
+		`SELECT id, name, description, category, enabled, trigger_json, conditions_json, actions_json,
+		        cooldown_sec, last_triggered_at, last_status, last_message, version, created_at, updated_at
+		 FROM automations WHERE id = ?`,
+		id,
+	).Scan(
+		&r.ID, &r.Name, &r.Description, &r.Category, &enabledInt,
+		&r.TriggerJSON, &r.ConditionsJSON, &r.ActionsJSON,
+		&r.CooldownSec, &r.LastTriggeredAt, &r.LastStatus, &r.LastMessage,
+		&r.Version, &r.CreatedAt, &r.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AutomationRule{}, ErrNotFound
+	}
+	if err != nil {
+		return AutomationRule{}, err
+	}
+	r.Enabled = enabledInt == 1
+	return r, nil
+}
+
+func (s *Store) UpsertAutomation(rule AutomationRule) error {
+	enabledInt := 0
+	if rule.Enabled {
+		enabledInt = 1
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO automations (id, name, description, category, enabled, trigger_json, conditions_json, actions_json, cooldown_sec, last_triggered_at, last_status, last_message, version, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET
+		   name=excluded.name,
+		   description=excluded.description,
+		   category=excluded.category,
+		   enabled=excluded.enabled,
+		   trigger_json=excluded.trigger_json,
+		   conditions_json=excluded.conditions_json,
+		   actions_json=excluded.actions_json,
+		   cooldown_sec=excluded.cooldown_sec,
+		   version=automations.version + 1,
+		   updated_at=excluded.updated_at`,
+		rule.ID, rule.Name, rule.Description, rule.Category, enabledInt,
+		rule.TriggerJSON, rule.ConditionsJSON, rule.ActionsJSON,
+		rule.CooldownSec, rule.LastTriggeredAt, rule.LastStatus, rule.LastMessage,
+		rule.CreatedAt, rule.UpdatedAt,
+	)
+	return err
+}
+
+func (s *Store) CreateAutomationAtomic(rule AutomationRule, maxRules int) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var cnt int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM automations`).Scan(&cnt); err != nil {
+		return err
+	}
+	if maxRules > 0 && cnt >= maxRules {
+		return ErrRuleLimit
+	}
+	var exists int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM automations WHERE id = ?`, rule.ID).Scan(&exists); err != nil {
+		return err
+	}
+	if exists > 0 {
+		return ErrRuleExists
+	}
+	enabledInt := 0
+	if rule.Enabled {
+		enabledInt = 1
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO automations (id, name, description, category, enabled, trigger_json, conditions_json, actions_json, cooldown_sec, last_triggered_at, last_status, last_message, version, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', 1, ?, ?)`,
+		rule.ID, rule.Name, rule.Description, rule.Category, enabledInt,
+		rule.TriggerJSON, rule.ConditionsJSON, rule.ActionsJSON,
+		rule.CooldownSec, rule.CreatedAt, rule.UpdatedAt,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) TryReserveAutomationExecution(id string, now, minAllowedPrevTs, expectedVersion int64) (bool, error) {
+	res, err := s.db.Exec(
+		`UPDATE automations SET last_triggered_at = ?, last_status = 'running', last_message = '执行中', updated_at = ?
+		 WHERE id = ? AND enabled = 1 AND last_triggered_at <= ? AND version = ?`,
+		now, now, id, minAllowedPrevTs, expectedVersion,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+func (s *Store) SetAutomationEnabled(id string, enabled bool, now int64) (AutomationRule, error) {
+	enabledInt := 0
+	if enabled {
+		enabledInt = 1
+	}
+	res, err := s.db.Exec(`UPDATE automations SET enabled = ?, version = version + 1, updated_at = ? WHERE id = ?`, enabledInt, now, id)
+	if err != nil {
+		return AutomationRule{}, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return AutomationRule{}, ErrNotFound
+	}
+	return s.GetAutomation(id)
+}
+
+func (s *Store) DeleteAutomation(id string) error {
+	res, err := s.db.Exec(`DELETE FROM automations WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) RecordAutomationRun(ruleID, ruleName, source, status, summary string, updateRuleTriggerTs bool, now int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(
+		`INSERT INTO automation_runs (rule_id, rule_name, trigger_source, status, summary, executed_at)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		ruleID, ruleName, source, status, summary, now,
+	); err != nil {
+		return err
+	}
+	if updateRuleTriggerTs {
+		if _, err := tx.Exec(
+			`UPDATE automations SET last_triggered_at = ?, last_status = ?, last_message = ?, updated_at = ? WHERE id = ?`,
+			now, status, summary, now, ruleID,
+		); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.Exec(
+			`UPDATE automations SET last_status = ?, last_message = ?, updated_at = ? WHERE id = ?`,
+			status, summary, now, ruleID,
+		); err != nil {
+			return err
+		}
+	}
+	_, _ = tx.Exec(
+		`DELETE FROM automation_runs WHERE id NOT IN (SELECT id FROM automation_runs ORDER BY id DESC LIMIT 200)`,
+	)
+	return tx.Commit()
+}
+
+func (s *Store) ListAutomationRuns(limit int) ([]AutomationRun, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	rows, err := s.db.Query(
+		`SELECT id, rule_id, rule_name, trigger_source, status, summary, executed_at
+		 FROM automation_runs ORDER BY id DESC LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]AutomationRun, 0)
+	for rows.Next() {
+		var r AutomationRun
+		if err := rows.Scan(&r.ID, &r.RuleID, &r.RuleName, &r.TriggerSource, &r.Status, &r.Summary, &r.ExecutedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SeedDefaultAutomationsIfEmpty(presets []AutomationRule, now int64) error {
+	if len(presets) == 0 {
+		return nil
+	}
+	var cnt int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM automations`).Scan(&cnt); err != nil {
+		return err
+	}
+	if cnt > 0 {
+		return nil
+	}
+	for i, r := range presets {
+		r.Enabled = false
+		if r.CreatedAt == 0 {
+			r.CreatedAt = now + int64(i)
+		}
+		if r.UpdatedAt == 0 {
+			r.UpdatedAt = now + int64(i)
+		}
+		if err := s.UpsertAutomation(r); err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -1,0 +1,137 @@
+server:
+  # Public-routed App API (strictly separated from Admin routes)
+  app_listen: "127.0.0.1:8090"
+  # LAN / Loopback-only Admin API for one-time pairing & device revocation
+  admin_listen: "127.0.0.1:8091"
+  public_base_urls:
+    - "http://127.0.0.1:8090"
+    - "https://domikia.example.com"
+  trusted_proxy_ips:
+    - "127.0.0.1"
+  # Include exact same-origin bases for native WebSocket clients
+  allowed_origins:
+    - "http://127.0.0.1:8090"
+    - "https://domikia.example.com"
+  sqlite_path: "./data/domikia.db"
+  models_dir: "./data/models"
+  jwt_secret_file: "./data/jwt.secret"
+  min_client_version: "1.0.0"
+
+home_assistant:
+  ws_url: "ws://homeassistant.local:8123/api/websocket"
+  rest_url: "http://homeassistant.local:8123"
+  token_env: "DOMIKIA_HA_TOKEN"
+  token_file: ""
+
+# Optional external adapters implementing Domikia Provider Protocol v1
+direct_vehicle:
+  enabled: false
+  base_url: "http://127.0.0.1:8093"
+  token_file: "./data/vehicle.token"
+  poll_interval_seconds: 15
+
+direct_charger:
+  enabled: false
+  base_url: "http://127.0.0.1:8092"
+  token_file: "./data/charger.token"
+
+resources:
+  vehicle:
+    id: "vehicle.primary"
+    title: "My Smart EV"
+    online: "binary_sensor.ev_connectivity"
+    tracker: "device_tracker.ev"
+    soc: "sensor.ev_battery"
+    limit_soc: "sensor.ev_charge_limit"
+    charge_state: "sensor.ev_charge_state"
+    cltc_range: "sensor.ev_cltc_range"
+    comprehensive_range: "sensor.ev_comprehensive_range"
+    personalized_range: "sensor.ev_personalized_range"
+    full_range_month: "sensor.ev_month_full_range"
+    cautious_range: "sensor.ev_cautious_range"
+    learning_status: "sensor.ev_learning_status"
+    updated: "sensor.ev_updated"
+    odometer: "sensor.ev_odometer"
+    cabin_temp: "sensor.ev_cabin_temp"
+    target_temp: "sensor.ev_target_temp"
+    tire_fl: "sensor.ev_tire_fl"
+    tire_fr: "sensor.ev_tire_fr"
+    tire_rl: "sensor.ev_tire_rl"
+    tire_rr: "sensor.ev_tire_rr"
+    prepare_switch: "switch.ev_prepare"
+    sentry_switch: "switch.ev_sentry"
+
+  charger:
+    id: "charger.primary"
+    title: "7kW Home Wallbox"
+    status: "sensor.wallbox_status"
+    plugged: "binary_sensor.wallbox_plugged"
+    charging: "switch.wallbox_charging"
+    mode: "select.wallbox_mode"
+    target_soc: "number.wallbox_target_soc"
+    power: "sensor.wallbox_power"
+    voltage: "sensor.wallbox_voltage"
+    current: "sensor.wallbox_current"
+    session_energy: "sensor.wallbox_session_energy"
+    efficiency: "sensor.wallbox_efficiency"
+    month_energy: "sensor.wallbox_month_energy"
+    total_energy: "sensor.wallbox_total_energy"
+    guest_allow: "switch.wallbox_guest_allow"
+    guest_alert: "binary_sensor.wallbox_guest_alert"
+    guest_limit: "number.wallbox_guest_limit_kwh"
+    token_days: "sensor.wallbox_token_days"
+    refresh_button: "button.wallbox_refresh"
+
+  meters:
+    home_year_energy: "sensor.grid_home_year_ele"
+    home_year_cost: "sensor.grid_home_year_cost"
+    charger_month_energy: "sensor.grid_charger_month_ele"
+    charger_year_energy: "sensor.grid_charger_year_ele"
+    charger_year_cost: "sensor.grid_charger_year_cost"
+    charger_lasted_date: "sensor.grid_charger_lasted_date"
+    charger_monthly_list: "sensor.grid_charger_recent_12_monthly"
+    home_monthly_list: "sensor.grid_home_recent_12_monthly"
+    home_fast_charge_ref_rmb: 1.20
+    home_valley_price_rmb: 0.3353
+
+  entertainment:
+    pc_online: "binary_sensor.home_pc_online"
+    pc_probe: "sensor.home_pc_probe"
+    pc_stage: "input_select.home_pc_stage"
+    pc_script: "script.home_pc_smart_toggle"
+    light: "light.entertainment_main"
+    lighting_status: "sensor.ent_lighting_status"
+    cinema_script: "script.scene_cinema_mode"
+    mode_switches:
+      auto: "switch.ent_mode_auto"
+      daily: "switch.ent_mode_daily"
+      pc: "switch.ent_mode_pc"
+      game: "switch.ent_mode_game"
+      movie: "switch.ent_mode_movie"
+      music: "switch.ent_mode_music"
+      night: "switch.ent_mode_night"
+    tv_player: "media_player.entertainment_oled"
+    tv_remote: "remote.entertainment_oled"
+    atv_player: "media_player.entertainment_appletv"
+    atv_remote: "remote.entertainment_appletv"
+    atv_keyboard_focus: "binary_sensor.entertainment_keyboard_focus"
+    speaker_player: "media_player.entertainment_speaker"
+
+rooms:
+  - id: "living_room"
+    name: "客厅"
+    icon: "icon.room.living"
+    pinned: false
+    order: 1
+    cards:
+      - id: "living_ac"
+        type: "control.climate"
+        title: "客厅空调"
+        entity: "climate.living_ac"
+        props: { min: 16, max: 30, step: 0.5 }
+        surfaces: ["app", "widget", "voice"]
+      - id: "living_main_light"
+        type: "control.light"
+        title: "客厅大灯"
+        entity: "light.living_main"
+        surfaces: ["app", "widget", "control", "voice"]

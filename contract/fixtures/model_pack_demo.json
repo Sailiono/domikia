@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "id": "generic-ev-sedan",
+  "name": "Generic EV Sedan",
+  "version": "1.0.0",
+  "category": "mobility",
+  "author": "Domikia Community",
+  "license": "CC0-1.0",
+  "preview": "preview.png",
+  "formats": {
+    "glb": "model.glb",
+    "usdz": "model.usdz"
+  },
+  "camera": {
+    "heroYawDeg": 38.0,
+    "heroPitchDeg": 16.0,
+    "heroDistM": 5.4,
+    "topYawDeg": 0.0,
+    "topPitchDeg": 82.0,
+    "topDistM": 6.8,
+    "targetYM": 0.55
+  },
+  "bounds": {
+    "lengthM": 4.85,
+    "widthM": 1.92,
+    "heightM": 1.48
+  },
+  "stage": {
+    "autoFloor": true,
+    "autoSentryRing": true,
+    "autoContactShadow": true
+  },
+  "parts": {
+    "body_paint": "BodyPaint",
+    "charge_port": "ChargePortFlap",
+    "sentry_ring": "SentryRing"
+  }
+}

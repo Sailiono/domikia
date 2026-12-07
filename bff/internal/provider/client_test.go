@@ -1,0 +1,245 @@
+package provider_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Sailiono/domikia/bff/internal/provider"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func jsonResp(status int, payload any) *http.Response {
+	raw, _ := json.Marshal(payload)
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewReader(raw)),
+	}
+}
+
+type captureVehicleSink struct {
+	last provider.VehicleSnapshot
+}
+
+func (s *captureVehicleSink) OnDirectVehicle(snap provider.VehicleSnapshot) {
+	s.last = snap
+}
+
+func TestVehicleProviderManifestStateAndActions(t *testing.T) {
+	var seenActionBody map[string]any
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("Authorization") != "Bearer tok-123" {
+			return jsonResp(http.StatusUnauthorized, map[string]any{"ok": false}), nil
+		}
+		switch r.URL.Path {
+		case "/v1/manifest":
+			return jsonResp(http.StatusOK, map[string]any{
+				"schemaVersion": 1,
+				"id":            "obd-vehicle",
+				"name":          "OBD Mobility Adapter",
+				"version":       "1.0.0",
+				"kind":          "telemetry.mobility",
+				"capabilities": []map[string]any{
+					{"actionId": "refresh", "label": "Refresh", "level": "L1", "confirm": "none"},
+					{"actionId": "ac_on", "label": "Climate On", "level": "L2", "confirm": "slide"},
+				},
+			}), nil
+		case "/v1/state":
+			return jsonResp(http.StatusOK, map[string]any{
+				"connected":  true,
+				"observedAt": 1765000000,
+				"measuredAt": 1764999990,
+				"data": map[string]any{
+					"online":        true,
+					"home":          true,
+					"socPct":        78.5,
+					"limitSocPct":   90,
+					"chargingState": "stopped",
+				},
+			}), nil
+		case "/v1/actions/ac_on":
+			_ = json.NewDecoder(r.Body).Decode(&seenActionBody)
+			return jsonResp(http.StatusOK, map[string]any{"ok": true, "uncertain": false, "message": "ok"}), nil
+		case "/v1/actions/sentry_off":
+			return jsonResp(http.StatusGatewayTimeout, map[string]any{"ok": false, "uncertain": true, "error": "timeout"}), nil
+		case "/v1/actions/bad":
+			return jsonResp(http.StatusBadRequest, map[string]any{"ok": false, "uncertain": false, "error": "rejected"}), nil
+		default:
+			return jsonResp(http.StatusNotFound, map[string]any{"ok": false}), nil
+		}
+	})
+
+	sink := &captureVehicleSink{}
+	cli, err := provider.NewVehicleClientWithHTTP("http://provider.local:8093", "tok-123", 10*time.Second, sink, &http.Client{Transport: rt})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := cli.FetchManifest(context.Background())
+	if err != nil || m == nil || len(m.Capabilities) != 2 {
+		t.Fatalf("unexpected manifest: m=%+v err=%v", m, err)
+	}
+
+	snap, err := cli.PollOnce(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.Connected || !snap.Online || snap.SOCPct == nil || *snap.SOCPct != 78.5 {
+		t.Fatalf("unexpected state snapshot: %+v", snap)
+	}
+	if sink.last.ReceivedAt != 1765000000 {
+		t.Fatalf("expected sink ReceivedAt=1765000000, got %d", sink.last.ReceivedAt)
+	}
+
+	if err := cli.ExecuteAction(context.Background(), "ac_on", map[string]any{"tempC": 22.5}); err != nil {
+		t.Fatalf("unexpected action error: %v", err)
+	}
+	if key, _ := seenActionBody["idempotencyKey"].(string); len(key) < 8 {
+		t.Fatalf("expected generated idempotencyKey, got %+v", seenActionBody)
+	}
+
+	err = cli.ExecuteAction(context.Background(), "sentry_off", nil)
+	var ind interface{ IsIndeterminate() bool }
+	if !errors.As(err, &ind) || !ind.IsIndeterminate() {
+		t.Fatalf("expected IndeterminateError on 504, got %v", err)
+	}
+
+	err = cli.ExecuteAction(context.Background(), "bad", nil)
+	if err == nil || !strings.Contains(err.Error(), "rejected") {
+		t.Fatalf("expected clean rejection error, got %v", err)
+	}
+}
+
+func TestVehicleProviderDisconnectedFlatAndTruncatedReply(t *testing.T) {
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/v1/state":
+			return jsonResp(http.StatusOK, map[string]any{
+				"connected": false,
+				"online":    false,
+			}), nil
+		case "/v1/actions/ac_on":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"ok":true`)),
+			}, nil
+		default:
+			return jsonResp(http.StatusNotFound, map[string]any{"ok": false}), nil
+		}
+	})
+	cli, err := provider.NewVehicleClientWithHTTP("http://provider.local:8093", "tok-123", 10*time.Second, nil, &http.Client{Transport: rt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := cli.PollOnce(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Connected {
+		t.Fatal("expected explicit connected=false in flat JSON to be preserved")
+	}
+
+	err = cli.ExecuteAction(context.Background(), "ac_on", nil)
+	var ind interface{ IsIndeterminate() bool }
+	if !errors.As(err, &ind) || !ind.IsIndeterminate() {
+		t.Fatalf("expected IndeterminateError for truncated 200 reply, got %v", err)
+	}
+}
+
+func TestVehicleProviderManifestRetryRecovery(t *testing.T) {
+	step := 0
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		step++
+		switch step {
+		case 1:
+			return jsonResp(http.StatusServiceUnavailable, map[string]any{"ok": false}), nil
+		case 2:
+			return jsonResp(http.StatusNotFound, map[string]any{"ok": false}), nil
+		case 3:
+			return jsonResp(http.StatusOK, map[string]any{}), nil
+		case 4:
+			return jsonResp(http.StatusOK, map[string]any{
+				"schemaVersion": 1,
+				"id":            "ev-adapter",
+				"name":          "EV Adapter",
+				"version":       "1.0.0",
+				"kind":          "telemetry.mobility",
+				"capabilities": []map[string]any{
+					{"actionId": "ac_on", "label": "Climate On", "level": "L9", "confirm": "slide"},
+				},
+			}), nil
+		case 5:
+			return jsonResp(http.StatusOK, map[string]any{
+				"schemaVersion": 1,
+				"id":            "ev-adapter",
+				"name":          "EV Adapter",
+				"version":       "1.0.0",
+				"kind":          "telemetry.mobility",
+				"capabilities": []map[string]any{
+					{"actionId": "ac_on", "label": "Climate On", "level": "L3"},
+				},
+			}), nil
+		case 6:
+			return jsonResp(http.StatusOK, map[string]any{
+				"schemaVersion":   1,
+				"id":              "ev-adapter",
+				"name":            "EV Adapter",
+				"version":         "1.0.0",
+				"kind":            "telemetry.mobility",
+				"pollIntervalSec": 0,
+				"capabilities": []map[string]any{
+					{"actionId": "ac_on", "label": "Climate On", "level": "L3", "confirm": "slide"},
+				},
+			}), nil
+		case 7:
+			oversize := `{"schemaVersion":1,"id":"ev-adapter","name":"EV Adapter","version":"1.0.0","kind":"telemetry.mobility","description":"` + strings.Repeat("a", 512*1024) + `","capabilities":[]}`
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(oversize)),
+				Header:     make(http.Header),
+			}, nil
+		case 8:
+			return jsonResp(http.StatusOK, map[string]any{
+				"schemaVersion": 1,
+				"id":            "ev-adapter",
+				"name":          "EV Adapter",
+				"version":       "1.0.0",
+				"kind":          "telemetry.mobility",
+				"capabilities": []map[string]any{
+					{"actionId": "ac_on", "label": "Climate On", "level": "L3", "confirm": "slide"},
+				},
+			}), nil
+		default:
+			return jsonResp(http.StatusServiceUnavailable, map[string]any{"ok": false}), nil
+		}
+	})
+	cli, err := provider.NewVehicleClientWithHTTP("http://provider.local:8093", "tok-123", 10*time.Second, nil, &http.Client{Transport: rt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 7; i++ {
+		if _, err := cli.FetchManifest(context.Background()); err == nil || cli.ManifestReady() {
+			t.Fatalf("case %d expected ManifestReady() false, ready=%v err=%v", i, cli.ManifestReady(), err)
+		}
+	}
+	m, err := cli.FetchManifest(context.Background())
+	if err != nil || !cli.ManifestReady() || m == nil || len(m.Capabilities) != 1 {
+		t.Fatalf("expected valid manifest fetch to recover, ready=%v m=%+v err=%v", cli.ManifestReady(), m, err)
+	}
+	if _, err := cli.FetchManifest(context.Background()); err == nil || cli.ManifestReady() || cli.Manifest() != nil {
+		t.Fatalf("expected subsequent 503 to invalidate cached manifest, ready=%v m=%+v err=%v", cli.ManifestReady(), cli.Manifest(), err)
+	}
+}

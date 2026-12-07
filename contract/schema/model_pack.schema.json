@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domikia.local/schema/model_pack.v1.json",
+  "title": "Domikia 3D Model Pack v1",
+  "description": "Cross-platform 3D asset pack manifest serving HarmonyOS/Web (.glb) and iOS RealityKit (.usdz) from a single unified pack ID.",
+  "type": "object",
+  "required": ["schemaVersion", "id", "name", "version", "formats"],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$" },
+    "name": { "type": "string", "minLength": 1 },
+    "version": { "type": "string", "minLength": 1 },
+    "category": { "enum": ["mobility", "space", "energy", "generic"] },
+    "author": { "type": "string" },
+    "license": { "type": "string" },
+    "preview": { "type": "string" },
+    "formats": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "glb": { "type": "string" },
+        "usdz": { "type": "string" }
+      }
+    },
+    "camera": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "heroYawDeg": { "type": "number" },
+        "heroPitchDeg": { "type": "number" },
+        "heroDistM": { "type": "number", "minimum": 0.5, "maximum": 30 },
+        "topYawDeg": { "type": "number" },
+        "topPitchDeg": { "type": "number" },
+        "topDistM": { "type": "number", "minimum": 0.5, "maximum": 30 },
+        "targetYM": { "type": "number" }
+      }
+    },
+    "bounds": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lengthM": { "type": "number", "minimum": 0.1 },
+        "widthM": { "type": "number", "minimum": 0.1 },
+        "heightM": { "type": "number", "minimum": 0.1 }
+      }
+    },
+    "stage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "autoFloor": { "type": "boolean" },
+        "autoSentryRing": { "type": "boolean" },
+        "autoContactShadow": { "type": "boolean" }
+      }
+    },
+    "parts": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    }
+  }
+}

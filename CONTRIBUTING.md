@@ -1,0 +1,31 @@
+# Contributing to Domikia
+
+Thank you for helping improve Domikia!
+
+## Contribution Policy
+
+To keep this project legally clean, vendor-neutral, and safe for everyone:
+
+1. **No Reverse-Engineering or Packet-Capture Material**
+   - Do **not** submit proprietary vendor endpoints, private app API wrappers, spoofed `User-Agent`/device headers, SSL-pinning bypasses, credential-extraction scripts, or packet-capture tutorials in Pull Requests or Issues.
+   - Official adapters in this repository only use open standards (Home Assistant, OCPP, MQTT, Modbus, OBD-II, or documented public APIs) and the vendor-neutral [Domikia Provider Protocol](contract/schema/provider.schema.json).
+
+2. **No Copyrighted Third-Party 3D Assets**
+   - Only submit CC0 / permissively licensed or procedurally generated 3D models (`tools/generate_generic_ev_glb.py`). Do not upload models ripped from commercial apps or games.
+
+3. **Keep Personal Data Out**
+   - Never commit personal domains, Apple Developer Team IDs, Home Assistant tokens, or LAN IP addresses.
+
+## Running Local Checks
+
+```bash
+cd bff
+go vet ./...
+go test -race ./...
+```
+
+For Python tools and example providers:
+
+```bash
+python3 -m py_compile tools/*.py examples/mock-evse-provider/server.py
+```

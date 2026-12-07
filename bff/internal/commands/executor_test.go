@@ -1,0 +1,1159 @@
+package commands_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Sailiono/domikia/bff/internal/auth"
+	"github.com/Sailiono/domikia/bff/internal/charger"
+	"github.com/Sailiono/domikia/bff/internal/commands"
+	"github.com/Sailiono/domikia/bff/internal/config"
+	"github.com/Sailiono/domikia/bff/internal/ha"
+	"github.com/Sailiono/domikia/bff/internal/httpapi"
+	"github.com/Sailiono/domikia/bff/internal/projection"
+	"github.com/Sailiono/domikia/bff/internal/provider"
+	"github.com/Sailiono/domikia/bff/internal/store"
+)
+
+type fakeUpstream struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (f *fakeUpstream) CallService(_ context.Context, domain, service string, data map[string]any) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	b, _ := json.Marshal(data)
+	f.calls = append(f.calls, domain+"."+service+":"+string(b))
+	return nil
+}
+
+func newKeypair(t *testing.T) (*ecdsa.PrivateKey, string, string) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, _ := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	return priv, base64.StdEncoding.EncodeToString(der), auth.JWKThumbprint(&priv.PublicKey)
+}
+
+func dpopHdr(t *testing.T, priv *ecdsa.PrivateKey, method, fullURL, accessTok string) string {
+	t.Helper()
+	xb, yb := make([]byte, 32), make([]byte, 32)
+	priv.PublicKey.X.FillBytes(xb)
+	priv.PublicKey.Y.FillBytes(yb)
+	hdr, _ := json.Marshal(map[string]any{
+		"typ": "dpop+jwt",
+		"alg": "ES256",
+		"jwk": auth.ECJWK{Kty: "EC", Crv: "P-256", X: base64.RawURLEncoding.EncodeToString(xb), Y: base64.RawURLEncoding.EncodeToString(yb)},
+	})
+	buf := make([]byte, 12)
+	_, _ = rand.Read(buf)
+	pldMap := map[string]any{
+		"jti": base64.RawURLEncoding.EncodeToString(buf),
+		"htm": method,
+		"htu": fullURL,
+		"iat": time.Now().Unix(),
+	}
+	if accessTok != "" {
+		sum := sha256.Sum256([]byte(accessTok))
+		pldMap["ath"] = base64.RawURLEncoding.EncodeToString(sum[:])
+	}
+	pld, _ := json.Marshal(pldMap)
+	in := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(pld)
+	d := sha256.Sum256([]byte(in))
+	r, s, _ := ecdsa.Sign(rand.Reader, priv, d[:])
+	sig := make([]byte, 64)
+	r.FillBytes(sig[:32])
+	s.FillBytes(sig[32:])
+	return in + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func TestPairingRefreshReuseRevocationAndL1toL3CommandFlow(t *testing.T) {
+	cfg := config.Config{
+		Server: config.ServerConfig{PublicBaseURLs: []string{"http://app.test"}},
+		Resources: config.ResourcesConfig{
+			Vehicle: config.VehicleMapping{
+				ID: "vehicle.primary", LimitSOC: "sensor.ev_limit", SentrySwitch: "switch.ev_sentry",
+			},
+			Charger: config.ChargerMapping{
+				ID: "charger.primary", Status: "sensor.chg_status", Plugged: "binary_sensor.chg_plugged", Charging: "switch.chg_charging",
+				GuestAllow: "switch.chg_guest_allow", GuestLimit: "number.chg_guest_limit", TargetSOC: "number.chg_target_soc",
+			},
+			Entertainment: config.EntertainmentMapping{PCScript: "script.home_pc_smart_toggle"},
+		},
+		Rooms: []config.RoomConfig{{
+			ID: "living", Name: "客厅",
+			Cards: []config.CardConfig{{
+				ID: "ac", Type: "control.climate", Entity: "climate.living_ac",
+				Rules: []config.RuleConfig{{When: config.RuleWhen{}, Then: config.RuleThen{EscalateTo: "L0"}}},
+			}},
+		}},
+	}
+	_ = cfg.NormalizeAndValidate()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	eng.OnUpstreamStatus(true)
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"sensor.ev_limit":           {EntityID: "sensor.ev_limit", State: "92"},
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on"},
+		"switch.chg_charging":       {EntityID: "switch.chg_charging", State: "off"},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "充电暂停", Attributes: map[string]any{"status_code": 201, "plug_cycle_id": "cyc1"}},
+		"climate.living_ac":         {EntityID: "climate.living_ac", State: "cool"},
+	})
+
+	up := &fakeUpstream{}
+	exec := commands.NewExecutor(cfg, st, eng, up)
+	sec := make([]byte, 32)
+	_, _ = rand.Read(sec)
+	srv := httpapi.NewServer(cfg, st, eng, exec, sec)
+	appTS := httptest.NewServer(srv.AppHandler())
+	defer appTS.Close()
+	adminTS := httptest.NewServer(srv.AdminHandler())
+	defer adminTS.Close()
+
+	// 1. Verify monotonic security escalation helper never downgrades
+	if got := commands.EscalateLevel("L2", "L0"); got != "L2" {
+		t.Fatalf("must never downgrade security level, got %s", got)
+	}
+	if got := commands.EscalateLevel("L1", "L3"); got != "L3" {
+		t.Fatalf("expected escalation to L3, got %s", got)
+	}
+
+	// 2. Admin mints pairing code; device pairs with P-256 session + action keys
+	resAdmin, err := http.Post(adminTS.URL+"/admin/v1/pairing-codes", "application/json", strings.NewReader(`{"deviceName":"Harmony Phone"}`))
+	if err != nil || resAdmin.StatusCode != 200 {
+		t.Fatalf("admin pairing code failed: %v", err)
+	}
+	var pResp struct {
+		Code string `json:"code"`
+	}
+	_ = json.NewDecoder(resAdmin.Body).Decode(&pResp)
+	_ = resAdmin.Body.Close()
+
+	sessPriv, sessPub, _ := newKeypair(t)
+	actPriv, actPub, _ := newKeypair(t)
+	pairBody, _ := json.Marshal(map[string]string{
+		"code": pResp.Code, "name": "Demo Phone A", "platform": "harmony", "sessionPub": sessPub, "actionPub": actPub, "actionKeyPolicy": "biometric_v2",
+	})
+	pairReq, _ := http.NewRequest("POST", appTS.URL+"/v1/pair", bytes.NewReader(pairBody))
+	pairReq.Header.Set("DPoP", dpopHdr(t, sessPriv, "POST", appTS.URL+"/v1/pair", ""))
+	resPair, err := http.DefaultClient.Do(pairReq)
+	if err != nil || resPair.StatusCode != 200 {
+		t.Fatalf("pair failed: %v status=%d", err, resPair.StatusCode)
+	}
+	var pairOut struct {
+		Device       store.Device `json:"device"`
+		AccessToken  string       `json:"accessToken"`
+		RefreshToken string       `json:"refreshToken"`
+	}
+	_ = json.NewDecoder(resPair.Body).Decode(&pairOut)
+	_ = resPair.Body.Close()
+
+	// 3. Charger start -> idempotent replay -> conflict -> stale controlRev 412 -> stop quota isolation
+	ctrlRev := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+	doCmd := func(tok string, body map[string]any) *http.Response {
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest("POST", appTS.URL+"/v1/commands", bytes.NewReader(b))
+		req.Header.Set("Authorization", "DPoP "+tok)
+		req.Header.Set("DPoP", dpopHdr(t, sessPriv, "POST", appTS.URL+"/v1/commands", tok))
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+
+	rStart := doCmd(pairOut.AccessToken, map[string]any{
+		"resourceId": "charger.primary", "actionId": "start", "expectedControlRev": ctrlRev, "plugCycleId": "cyc1", "idempotencyKey": "idem-start-001",
+	})
+	if rStart.StatusCode != 200 {
+		t.Fatalf("start command failed: %d", rStart.StatusCode)
+	}
+	var c1 store.CommandRecord
+	_ = json.NewDecoder(rStart.Body).Decode(&c1)
+	_ = rStart.Body.Close()
+
+	// Same key + same payload returns original commandId
+	rReplay := doCmd(pairOut.AccessToken, map[string]any{
+		"resourceId": "charger.primary", "actionId": "start", "expectedControlRev": ctrlRev, "plugCycleId": "cyc1", "idempotencyKey": "idem-start-001",
+	})
+	var cReplay store.CommandRecord
+	_ = json.NewDecoder(rReplay.Body).Decode(&cReplay)
+	_ = rReplay.Body.Close()
+	if cReplay.CommandID != c1.CommandID {
+		t.Fatalf("idempotency replay returned new command %s vs %s", cReplay.CommandID, c1.CommandID)
+	}
+
+	// Same key + different payload returns 409 Conflict
+	rConflict := doCmd(pairOut.AccessToken, map[string]any{
+		"resourceId": "charger.primary", "actionId": "set_mode", "params": map[string]any{"mode": "仅手动"}, "expectedControlRev": 0, "idempotencyKey": "idem-start-001",
+	})
+	if rConflict.StatusCode != 409 {
+		t.Fatalf("expected 409 conflict, got %d", rConflict.StatusCode)
+	}
+	_ = rConflict.Body.Close()
+
+	// Exceed start rate limit (3 more times), then verify stop still succeeds on charger=charging
+	for i := 0; i < 4; i++ {
+		r := doCmd(pairOut.AccessToken, map[string]any{
+			"resourceId": "charger.primary", "actionId": "start", "expectedControlRev": ctrlRev, "plugCycleId": "cyc1",
+			"idempotencyKey": "idem-start-burst-" + string(rune('a'+i)),
+		})
+		_ = r.Body.Close()
+	}
+	eng.OnEntityDelta(map[string]ha.EntityState{
+		"switch.chg_charging": {EntityID: "switch.chg_charging", State: "on"},
+		"sensor.chg_status":   {EntityID: "sensor.chg_status", State: "充电中", Attributes: map[string]any{"status_code": 104, "plug_cycle_id": "cyc1"}},
+	}, nil, nil)
+	ctrlCharging := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+	// Stale old rev 412 rejected
+	rStale := doCmd(pairOut.AccessToken, map[string]any{
+		"resourceId": "charger.primary", "actionId": "stop", "expectedControlRev": ctrlRev, "plugCycleId": "cyc1", "idempotencyKey": "idem-stop-stale",
+	})
+	if rStale.StatusCode != 412 {
+		t.Fatalf("expected 412 stale rev, got %d", rStale.StatusCode)
+	}
+	_ = rStale.Body.Close()
+	// Fresh stop succeeds despite start burst
+	rStop := doCmd(pairOut.AccessToken, map[string]any{
+		"resourceId": "charger.primary", "actionId": "stop", "expectedControlRev": ctrlCharging, "plugCycleId": "cyc1", "idempotencyKey": "idem-stop-fresh",
+	})
+	if rStop.StatusCode != 200 {
+		t.Fatalf("stop must remain unblocked after start burst, got %d", rStop.StatusCode)
+	}
+	_ = rStop.Body.Close()
+
+	// 4. L3 guest_allow without challenge rejected -> with valid P-256 signature succeeds -> challenge replay rejected
+	rNoChg := doCmd(pairOut.AccessToken, map[string]any{
+		"resourceId": "charger.primary", "actionId": "guest_allow", "expectedControlRev": ctrlCharging, "plugCycleId": "cyc1", "idempotencyKey": "idem-guest-001",
+	})
+	if rNoChg.StatusCode != 403 {
+		t.Fatalf("L3 without challenge must return 403, got %d", rNoChg.StatusCode)
+	}
+	_ = rNoChg.Body.Close()
+
+	chgBody, _ := json.Marshal(commands.ChallengeRequest{
+		ResourceID: "charger.primary", ActionID: "guest_allow", ExpectedControlRev: ctrlCharging, PlugCycleID: "cyc1", IdempotencyKey: "idem-guest-001",
+	})
+	chgReq, _ := http.NewRequest("POST", appTS.URL+"/v1/commands/challenge", bytes.NewReader(chgBody))
+	chgReq.Header.Set("Authorization", "DPoP "+pairOut.AccessToken)
+	chgReq.Header.Set("DPoP", dpopHdr(t, sessPriv, "POST", appTS.URL+"/v1/commands/challenge", pairOut.AccessToken))
+	resChg, err := http.DefaultClient.Do(chgReq)
+	if err != nil || resChg.StatusCode != 200 {
+		t.Fatalf("challenge failed: %v %d", err, resChg.StatusCode)
+	}
+	var chOut struct {
+		ChallengeID        string `json:"challengeId"`
+		Nonce              string `json:"nonce"`
+		ExpectedControlRev int64  `json:"expectedControlRev"`
+		PlugCycleID        string `json:"plugCycleId"`
+		ParamsHash         string `json:"paramsHash"`
+	}
+	_ = json.NewDecoder(resChg.Body).Decode(&chOut)
+	_ = resChg.Body.Close()
+
+	msg := auth.CanonicalChallengeBytes(chOut.ChallengeID, pairOut.Device.ID, "charger.primary", "guest_allow", chOut.ParamsHash, chOut.ExpectedControlRev, chOut.PlugCycleID, "idem-guest-001", chOut.Nonce)
+	d := sha256.Sum256(msg)
+	rr, ss, _ := ecdsa.Sign(rand.Reader, actPriv, d[:])
+	sig := make([]byte, 64)
+	rr.FillBytes(sig[:32])
+	ss.FillBytes(sig[32:])
+
+	rGuest := doCmd(pairOut.AccessToken, map[string]any{
+		"resourceId": "charger.primary", "actionId": "guest_allow", "expectedControlRev": ctrlCharging, "plugCycleId": "cyc1",
+		"idempotencyKey": "idem-guest-001", "challengeId": chOut.ChallengeID, "signature": base64.RawURLEncoding.EncodeToString(sig),
+	})
+	if rGuest.StatusCode != 200 {
+		t.Fatalf("L3 with valid signature failed: %d", rGuest.StatusCode)
+	}
+	_ = rGuest.Body.Close()
+
+	// Challenge cannot be reused for a new idempotency key
+	rChgReplay := doCmd(pairOut.AccessToken, map[string]any{
+		"resourceId": "charger.primary", "actionId": "guest_allow", "expectedControlRev": ctrlCharging, "plugCycleId": "cyc1",
+		"idempotencyKey": "idem-guest-002", "challengeId": chOut.ChallengeID, "signature": base64.RawURLEncoding.EncodeToString(sig),
+	})
+	if rChgReplay.StatusCode != 403 {
+		t.Fatalf("replayed challenge must return 403, got %d", rChgReplay.StatusCode)
+	}
+	_ = rChgReplay.Body.Close()
+
+	// 5. PC power explicit confirmed=true + on/off (never toggle)
+	pcRev := eng.Snapshot([]string{"room.entertainment"}).Modules["room.entertainment"].ControlRev
+	rPC := doCmd(pairOut.AccessToken, map[string]any{
+		"resourceId": "room.entertainment", "actionId": "pc_power_on", "expectedControlRev": pcRev, "idempotencyKey": "idem-pc-on-1",
+	})
+	if rPC.StatusCode != 200 {
+		t.Fatalf("pc_power_on failed: %d", rPC.StatusCode)
+	}
+	_ = rPC.Body.Close()
+	up.mu.Lock()
+	lastCall := up.calls[len(up.calls)-1]
+	up.mu.Unlock()
+	if !strings.HasPrefix(lastCall, "script.turn_on:") || !strings.Contains(lastCall, `"entity_id":"script.home_pc_smart_toggle"`) || !strings.Contains(lastCall, `"confirmed":true`) || !strings.Contains(lastCall, `"requested_action":"on"`) {
+		t.Fatalf("PC script must dispatch non-blocking script.turn_on with confirmed=true and explicit action, got: %s", lastCall)
+	}
+
+	// 6. Refresh token rotation & reuse family revocation
+	rt1 := pairOut.RefreshToken
+	refReqBody, _ := json.Marshal(map[string]string{"refreshToken": rt1})
+	refReq, _ := http.NewRequest("POST", appTS.URL+"/v1/session/refresh", bytes.NewReader(refReqBody))
+	refReq.Header.Set("DPoP", dpopHdr(t, sessPriv, "POST", appTS.URL+"/v1/session/refresh", ""))
+	resRef1, _ := http.DefaultClient.Do(refReq)
+	if resRef1.StatusCode != 200 {
+		t.Fatalf("first refresh failed: %d", resRef1.StatusCode)
+	}
+	var refOut struct {
+		RefreshToken string `json:"refreshToken"`
+		AccessToken  string `json:"accessToken"`
+	}
+	_ = json.NewDecoder(resRef1.Body).Decode(&refOut)
+	_ = resRef1.Body.Close()
+
+	// Reusing old rt1 revokes entire family (so rt2 also stops working)
+	reuseReq, _ := http.NewRequest("POST", appTS.URL+"/v1/session/refresh", bytes.NewReader(refReqBody))
+	reuseReq.Header.Set("DPoP", dpopHdr(t, sessPriv, "POST", appTS.URL+"/v1/session/refresh", ""))
+	resReuse, _ := http.DefaultClient.Do(reuseReq)
+	if resReuse.StatusCode != 401 {
+		t.Fatalf("expected 401 on refresh token reuse, got %d", resReuse.StatusCode)
+	}
+	_ = resReuse.Body.Close()
+
+	rt2Body, _ := json.Marshal(map[string]string{"refreshToken": refOut.RefreshToken})
+	rt2Req, _ := http.NewRequest("POST", appTS.URL+"/v1/session/refresh", bytes.NewReader(rt2Body))
+	rt2Req.Header.Set("DPoP", dpopHdr(t, sessPriv, "POST", appTS.URL+"/v1/session/refresh", ""))
+	resRT2, _ := http.DefaultClient.Do(rt2Req)
+	if resRT2.StatusCode != 401 {
+		t.Fatalf("family revocation must invalidate rotated token rt2, got %d", resRT2.StatusCode)
+	}
+	_ = resRT2.Body.Close()
+}
+
+func TestStandbyNilUpstreamFailsClosed(t *testing.T) {
+	cfg := config.Config{
+		Resources: config.ResourcesConfig{
+			Charger:       config.ChargerMapping{ID: "charger.primary", GuestAllow: "switch.chg_guest_allow"},
+			Entertainment: config.EntertainmentMapping{Light: "light.ent_main"},
+		},
+	}
+	_ = cfg.NormalizeAndValidate()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	exec := commands.NewExecutor(cfg, st, eng, nil)
+
+	dev := store.Device{ID: "dev_standby", Name: "Standby"}
+	if _, err := exec.CreateChallenge(dev, commands.ChallengeRequest{
+		ResourceID: "charger.primary", ActionID: "guest_allow", IdempotencyKey: "idem-standby-l3",
+	}); err == nil {
+		t.Fatal("expected standby CreateChallenge error")
+	} else {
+		ae := err.(*commands.ActionError)
+		if ae.HTTPStatus != 412 || ae.Code != "upstream_stale" {
+			t.Fatalf("unexpected standby CreateChallenge error: %+v", ae)
+		}
+	}
+
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "room.entertainment", ActionID: "light_toggle", IdempotencyKey: "idem-standby-l1",
+	}); err == nil {
+		t.Fatal("expected standby Execute error on non-precondition L1 command")
+	} else {
+		ae := err.(*commands.ActionError)
+		if ae.HTTPStatus != 412 || ae.Code != "upstream_stale" {
+			t.Fatalf("unexpected standby Execute error: %+v", ae)
+		}
+	}
+
+	if _, found, err := st.LookupCommandByIdempotencyKey(dev.ID, "idem-standby-l1"); err != nil || found {
+		t.Fatalf("standby must not persist command row; found=%v err=%v", found, err)
+	}
+}
+
+type nonAdminUpstream struct {
+	fakeUpstream
+}
+
+func (n *nonAdminUpstream) IsAdminKnown() (bool, bool) {
+	return true, false
+}
+
+func TestNonAdminPCPowerOffFastFail(t *testing.T) {
+	cfg := config.Config{
+		Resources: config.ResourcesConfig{
+			Entertainment: config.EntertainmentMapping{
+				PCScript: "script.home_pc_smart_toggle",
+				PCOnline: "binary_sensor.home_pc_online",
+			},
+		},
+	}
+	_ = cfg.NormalizeAndValidate()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	eng.OnUpstreamStatus(true)
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.home_pc_online": {EntityID: "binary_sensor.home_pc_online", State: "on"},
+	})
+
+	up := &nonAdminUpstream{}
+	exec := commands.NewExecutor(cfg, st, eng, up)
+	code, _, err := st.CreatePairingCode("HarmonyOS 设备", time.Minute, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sessPub, jkt := newKeypair(t)
+	_, actPub, _ := newKeypair(t)
+	dev, err := st.RedeemPairingCode(code, "harmony", "HarmonyOS 设备", sessPub, actPub, jkt, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev := eng.Snapshot([]string{"room.entertainment"}).Modules["room.entertainment"].ControlRev
+	_, err = exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "room.entertainment", ActionID: "pc_power_off", ExpectedControlRev: rev, IdempotencyKey: "idem-pc-off-noadmin",
+	})
+	if err == nil {
+		t.Fatal("expected ha_admin_required error for non-admin pc_power_off")
+	}
+	ae := err.(*commands.ActionError)
+	if ae.HTTPStatus != 403 || ae.Code != "ha_admin_required" {
+		t.Fatalf("expected 403 ha_admin_required, got %+v", ae)
+	}
+	if len(up.calls) != 0 {
+		t.Fatalf("must not dispatch service call when non-admin is rejected early, calls=%v", up.calls)
+	}
+}
+
+type refreshingAdminUpstream struct {
+	fakeUpstream
+	isAdmin   bool
+	refreshed int
+}
+
+func (r *refreshingAdminUpstream) IsAdminKnown() (bool, bool) {
+	return true, false
+}
+
+func (r *refreshingAdminUpstream) RefreshAdminStatus(_ context.Context) (bool, bool) {
+	r.refreshed++
+	return true, r.isAdmin
+}
+
+func TestStaleAdminRefreshesBeforePCOff(t *testing.T) {
+	cfg := config.Config{
+		Resources: config.ResourcesConfig{
+			Entertainment: config.EntertainmentMapping{
+				PCScript: "script.home_pc_smart_toggle",
+				PCOnline: "binary_sensor.home_pc_online",
+			},
+		},
+	}
+	_ = cfg.NormalizeAndValidate()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	eng.OnUpstreamStatus(true)
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.home_pc_online": {EntityID: "binary_sensor.home_pc_online", State: "on"},
+	})
+
+	up := &refreshingAdminUpstream{isAdmin: true}
+	exec := commands.NewExecutor(cfg, st, eng, up)
+	code, _, _ := st.CreatePairingCode("HarmonyOS 设备", time.Minute, time.Now().Unix())
+	_, sessPub, jkt := newKeypair(t)
+	_, actPub, _ := newKeypair(t)
+	dev, err := st.RedeemPairingCode(code, "harmony", "HarmonyOS 设备", sessPub, actPub, jkt, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev := eng.Snapshot([]string{"room.entertainment"}).Modules["room.entertainment"].ControlRev
+	rec, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "room.entertainment", ActionID: "pc_power_off", ExpectedControlRev: rev, IdempotencyKey: "idem-pc-off-refreshed",
+	})
+	if err != nil {
+		t.Fatalf("expected pc_power_off to succeed after admin refresh, got err: %v", err)
+	}
+	if up.refreshed != 1 || rec.Status != "confirmed" || len(up.calls) != 1 {
+		t.Fatalf("unexpected refresh/dispatch outcome: refreshed=%d status=%s calls=%v", up.refreshed, rec.Status, up.calls)
+	}
+}
+
+type fakeDirectCmd struct {
+	calls []string
+	err   error
+}
+
+func (f *fakeDirectCmd) ExecuteAction(_ context.Context, action string, params map[string]any) error {
+	b, _ := json.Marshal(params)
+	f.calls = append(f.calls, action+":"+string(b))
+	return f.err
+}
+
+type fakeIndeterminateErr struct{}
+
+func (fakeIndeterminateErr) Error() string         { return "timed out after dispatch" }
+func (fakeIndeterminateErr) IsIndeterminate() bool { return true }
+
+func TestDirectVehicleAndChargerRoutingBypassHA(t *testing.T) {
+	cfg := config.Config{
+		Resources: config.ResourcesConfig{
+			Vehicle:       config.VehicleMapping{ID: "vehicle.primary"},
+			Charger:       config.ChargerMapping{ID: "charger.primary"},
+			Entertainment: config.EntertainmentMapping{Light: "light.ent"},
+		},
+	}
+	_ = cfg.NormalizeAndValidate()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	// Deliberately pass nil HA upstream to prove vehicle & charger bypass HA!
+	exec := commands.NewExecutor(cfg, st, eng, nil)
+	vehCmd := &fakeDirectCmd{}
+	chgCmd := &fakeDirectCmd{}
+	exec.SetDirectProviders(vehCmd, chgCmd)
+
+	// Seed a fresh parked sleeping EV snapshot (online=false, gear=15, moveStatus=0, speed=0)
+	nowTS := time.Now().Unix()
+	eng.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: false, MoveStatus: 0, MoveStatusKnown: true,
+		SpeedKmh: 0, SpeedKnown: true, Gear: 15, GearKnown: true, ReceivedAt: nowTS,
+	})
+	vehRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
+
+	code, _, _ := st.CreatePairingCode("HarmonyOS 设备", time.Minute, nowTS)
+	_, sessPub, jkt := newKeypair(t)
+	_, actPub, _ := newKeypair(t)
+	dev, _ := st.RedeemPairingCode(code, "harmony", "HarmonyOS 设备", sessPub, actPub, jkt, nowTS)
+
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "vehicle.primary", ActionID: "ac_on", Params: map[string]any{"tempC": 23.5},
+		ExpectedControlRev: vehRev, IdempotencyKey: "idem-direct-ac-1",
+	}); err != nil {
+		t.Fatalf("direct ac_on on sleeping parked EV failed: %v", err)
+	}
+	if len(vehCmd.calls) != 1 || !strings.Contains(vehCmd.calls[0], "ac_on:") {
+		t.Fatalf("expected direct vehicle call, got %v", vehCmd.calls)
+	}
+
+	// HA rooms still fail closed when HA upstream is nil
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "room.entertainment", ActionID: "light_toggle", IdempotencyKey: "idem-ha-standby",
+	}); err == nil {
+		t.Fatal("expected HA room command to fail when HA upstream is nil")
+	}
+
+	// sentry_off is L3 and must return 403 action_key_upgrade_required for legacy devices while sentry_on (L2) stays allowed
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "vehicle.primary", ActionID: "sentry_off",
+		ExpectedControlRev: vehRev, IdempotencyKey: "idem-direct-sentry-off-1",
+	}); err == nil {
+		t.Fatal("expected sentry_off on legacy device to return 403 action_key_upgrade_required")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 || ae.Code != "action_key_upgrade_required" {
+		t.Fatalf("expected 403 action_key_upgrade_required, got %+v", ae)
+	}
+
+	// Indeterminate error from direct provider must record "uncertain" rather than "rejected"
+	vehCmd.err = fakeIndeterminateErr{}
+	recUnc, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "vehicle.primary", ActionID: "sentry_on",
+		ExpectedControlRev: vehRev, IdempotencyKey: "idem-direct-uncertain-1",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error recording uncertain outcome: %v", err)
+	}
+	if recUnc.Status != "uncertain" {
+		t.Fatalf("expected status 'uncertain', got %q", recUnc.Status)
+	}
+}
+
+func signP256(t *testing.T, priv *ecdsa.PrivateKey, msg []byte) string {
+	t.Helper()
+	d := sha256.Sum256(msg)
+	rr, ss, _ := ecdsa.Sign(rand.Reader, priv, d[:])
+	sig := make([]byte, 64)
+	rr.FillBytes(sig[:32])
+	ss.FillBytes(sig[32:])
+	return base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func TestVehicleParkingInterlockBoolStrictnessAndActionKeyRotation(t *testing.T) {
+	cfg := config.Config{
+		Server: config.ServerConfig{PublicBaseURLs: []string{"http://app.test"}},
+		Resources: config.ResourcesConfig{
+			Vehicle: config.VehicleMapping{ID: "vehicle.primary"},
+			Charger: config.ChargerMapping{ID: "charger.primary"},
+		},
+	}
+	_ = cfg.NormalizeAndValidate()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	exec := commands.NewExecutor(cfg, st, eng, nil)
+	vehCmd := &fakeDirectCmd{}
+	exec.SetDirectProviders(vehCmd, &fakeDirectCmd{})
+
+	sec := make([]byte, 32)
+	_, _ = rand.Read(sec)
+	srv := httpapi.NewServer(cfg, st, eng, exec, sec)
+	appTS := httptest.NewServer(srv.AppHandler())
+	defer appTS.Close()
+	adminTS := httptest.NewServer(srv.AdminHandler())
+	defer adminTS.Close()
+
+	// Unchanged provider poll updates ObservedAt without changing ControlRev/Rev, and HA update does not freshen vehicle ObservedAt
+	t0 := time.Now().Unix()
+	eng.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: false, MoveStatus: 0, MoveStatusKnown: true,
+		SpeedKmh: 0, SpeedKnown: true, Gear: 15, GearKnown: true, ReceivedAt: t0 - 20,
+	})
+	m0 := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"]
+	eng.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: false, MoveStatus: 0, MoveStatusKnown: true,
+		SpeedKmh: 0, SpeedKnown: true, Gear: 15, GearKnown: true, ReceivedAt: t0,
+	})
+	m1 := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"]
+	if m1.Rev != m0.Rev || m1.ControlRev != m0.ControlRev || m1.ObservedAt != t0 {
+		t.Fatalf("expected unchanged poll to preserve Rev/ControlRev and advance ObservedAt: m0=%+v m1=%+v", m0, m1)
+	}
+	eng.OnEntityDelta(map[string]ha.EntityState{}, nil, nil)
+	eng.OnUpstreamStatus(true)
+	m2 := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"]
+	if m2.ObservedAt != t0 {
+		t.Fatalf("unrelated HA update must not overwrite vehicle ObservedAt: got %d want %d", m2.ObservedAt, t0)
+	}
+
+	// Pair legacy device
+	resAdmin, _ := http.Post(adminTS.URL+"/admin/v1/pairing-codes", "application/json", strings.NewReader(`{"deviceName":"Demo Phone B"}`))
+	var pResp struct {
+		Code string `json:"code"`
+	}
+	_ = json.NewDecoder(resAdmin.Body).Decode(&pResp)
+	_ = resAdmin.Body.Close()
+	sessPriv, sessPub, _ := newKeypair(t)
+	oldPriv, oldPub, _ := newKeypair(t)
+	pairBody, _ := json.Marshal(map[string]string{
+		"code": pResp.Code, "name": "Demo Phone B", "platform": "harmony", "sessionPub": sessPub, "actionPub": oldPub,
+	})
+	pairReq, _ := http.NewRequest("POST", appTS.URL+"/v1/pair", bytes.NewReader(pairBody))
+	pairReq.Header.Set("DPoP", dpopHdr(t, sessPriv, "POST", appTS.URL+"/v1/pair", ""))
+	resPair, _ := http.DefaultClient.Do(pairReq)
+	var pairOut struct {
+		Device      store.Device `json:"device"`
+		AccessToken string       `json:"accessToken"`
+	}
+	_ = json.NewDecoder(resPair.Body).Decode(&pairOut)
+	_ = resPair.Body.Close()
+
+	doJSON := func(method, path string, body any) *http.Response {
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(method, appTS.URL+path, bytes.NewReader(b))
+		req.Header.Set("Authorization", "DPoP "+pairOut.AccessToken)
+		req.Header.Set("DPoP", dpopHdr(t, sessPriv, method, appTS.URL+path, pairOut.AccessToken))
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+
+	// 1. Strict enabled validation: missing, null, "true", 1, 0 -> 400 invalid_params
+	for i, badParams := range []any{
+		map[string]any{},
+		map[string]any{"enabled": nil},
+		map[string]any{"enabled": "true"},
+		map[string]any{"enabled": 1},
+		map[string]any{"enabled": 0},
+	} {
+		r := doJSON("POST", "/v1/commands", map[string]any{
+			"resourceId": "vehicle.primary", "actionId": "ac_rapid_cool", "params": badParams,
+			"expectedControlRev": m1.ControlRev, "idempotencyKey": "idem-bad-bool-" + string(rune('a'+i)),
+		})
+		_ = r.Body.Close()
+		if r.StatusCode != 400 {
+			t.Fatalf("case %d expected 400 invalid_params, got %d", i, r.StatusCode)
+		}
+	}
+
+	// 2. Unverified comfort actions -> 409 control_unverified with zero upstream calls
+	beforeCalls := len(vehCmd.calls)
+	for i, act := range []string{"seat_heat", "seat_vent", "steering_heat", "fridge_set", "sunshade_set"} {
+		r := doJSON("POST", "/v1/commands", map[string]any{
+			"resourceId": "vehicle.primary", "actionId": act, "params": map[string]any{"level": 1},
+			"expectedControlRev": m1.ControlRev, "idempotencyKey": "idem-unv-" + string(rune('a'+i)),
+		})
+		_ = r.Body.Close()
+		if r.StatusCode != 409 {
+			t.Fatalf("%s expected 409 control_unverified, got %d", act, r.StatusCode)
+		}
+	}
+	// L4 door_unlock -> 400 invalid_action
+	rL4 := doJSON("POST", "/v1/commands", map[string]any{
+		"resourceId": "vehicle.primary", "actionId": "door_unlock",
+		"expectedControlRev": m1.ControlRev, "idempotencyKey": "idem-l4-blocked-1",
+	})
+	_ = rL4.Body.Close()
+	if rL4.StatusCode != 400 {
+		t.Fatalf("L4 door_unlock expected 400, got %d", rL4.StatusCode)
+	}
+	if len(vehCmd.calls) != beforeCalls {
+		t.Fatalf("blocked actions must invoke 0 upstream calls")
+	}
+
+	// 3. Parking interlock: stale, moving, unknown -> 412
+	eng.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: true, MoveStatus: 1, MoveStatusKnown: true, SpeedKmh: 12, SpeedKnown: true, ReceivedAt: t0,
+	})
+	movingRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
+	rMoving := doJSON("POST", "/v1/commands", map[string]any{
+		"resourceId": "vehicle.primary", "actionId": "ac_off",
+		"expectedControlRev": movingRev, "idempotencyKey": "idem-moving-1",
+	})
+	_ = rMoving.Body.Close()
+	if rMoving.StatusCode != 412 {
+		t.Fatalf("moving vehicle expected 412, got %d", rMoving.StatusCode)
+	}
+
+	eng.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: true, MoveStatusKnown: false, SpeedKnown: false, ReceivedAt: t0,
+	})
+	unkRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
+	rUnk := doJSON("POST", "/v1/commands", map[string]any{
+		"resourceId": "vehicle.primary", "actionId": "ac_off",
+		"expectedControlRev": unkRev, "idempotencyKey": "idem-unk-1",
+	})
+	_ = rUnk.Body.Close()
+	if rUnk.StatusCode != 412 {
+		t.Fatalf("unknown motion expected 412, got %d", rUnk.StatusCode)
+	}
+
+	eng.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: false, MoveStatus: 0, MoveStatusKnown: true, SpeedKmh: 0, SpeedKnown: true, Gear: 15, ReceivedAt: t0 - 300,
+	})
+	staleRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
+	rStale := doJSON("POST", "/v1/commands", map[string]any{
+		"resourceId": "vehicle.primary", "actionId": "ac_off",
+		"expectedControlRev": staleRev, "idempotencyKey": "idem-stale-ts-1",
+	})
+	_ = rStale.Body.Close()
+	if rStale.StatusCode != 412 {
+		t.Fatalf("stale vehicle snapshot (>120s) expected 412, got %d", rStale.StatusCode)
+	}
+
+	// Restore stale awake telemetry (>180s measuredAt while online=true) -> 412 vehicle_state_stale
+	oldMeasured := time.Now().Unix() - 300
+	eng.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: true, MoveStatus: 0, MoveStatusKnown: true, SpeedKmh: 0, SpeedKnown: true,
+		MeasuredAt: &oldMeasured, ReceivedAt: time.Now().Unix(),
+	})
+	awakeStaleRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
+	rAwakeStale := doJSON("POST", "/v1/commands", map[string]any{
+		"resourceId": "vehicle.primary", "actionId": "ac_off",
+		"expectedControlRev": awakeStaleRev, "idempotencyKey": "idem-awake-stale-1",
+	})
+	_ = rAwakeStale.Body.Close()
+	if rAwakeStale.StatusCode != 412 {
+		t.Fatalf("stale awake vehicle frame expected 412, got %d", rAwakeStale.StatusCode)
+	}
+
+	// Online=true with nil MeasuredAt must also fail closed with 412 vehicle_state_stale
+	eng.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: true, MoveStatus: 0, MoveStatusKnown: true, SpeedKmh: 0, SpeedKnown: true,
+		MeasuredAt: nil, ReceivedAt: time.Now().Unix(),
+	})
+	nilMeasRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
+	rNilMeas := doJSON("POST", "/v1/commands", map[string]any{
+		"resourceId": "vehicle.primary", "actionId": "ac_off",
+		"expectedControlRev": nilMeasRev, "idempotencyKey": "idem-awake-nil-meas-1",
+	})
+	_ = rNilMeas.Body.Close()
+	if rNilMeas.StatusCode != 412 {
+		t.Fatalf("online vehicle with nil MeasuredAt expected 412, got %d", rNilMeas.StatusCode)
+	}
+
+	// HA-only vehicle path (even with fresh SOC timestamp, no motion proof) must fail closed with 412 vehicle_state_unknown
+	haCfg := cfg
+	haCfg.Resources.Vehicle.SOC = "sensor.ev_soc"
+	_ = haCfg.NormalizeAndValidate()
+	haEng := projection.NewEngine(haCfg, st)
+	haEng.OnUpstreamStatus(true)
+	haEng.OnEntitySnapshot(map[string]ha.EntityState{
+		"sensor.ev_soc": {EntityID: "sensor.ev_soc", State: "84", LastUpdated: time.Now().UTC().Format(time.RFC3339)},
+	})
+	haExec := commands.NewExecutor(haCfg, st, haEng, &fakeUpstream{})
+	haRev := haEng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
+	if _, err := haExec.Execute(context.Background(), pairOut.Device, commands.ExecuteRequest{
+		ResourceID: "vehicle.primary", ActionID: "ac_off",
+		ExpectedControlRev: haRev, IdempotencyKey: "idem-ha-no-motion-1",
+	}); err == nil {
+		t.Fatal("HA-only vehicle write without motion proof must fail closed")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 412 || ae.Code != "vehicle_state_unknown" {
+		t.Fatalf("HA-only vehicle write expected 412 vehicle_state_unknown, got %+v", ae)
+	}
+
+	// Restore fresh parked sleeping vehicle
+	eng.OnDirectVehicle(provider.VehicleSnapshot{
+		Connected: true, Online: false, MoveStatus: 0, MoveStatusKnown: true, SpeedKmh: 0, SpeedKnown: true, Gear: 15, GearKnown: true, ReceivedAt: time.Now().Unix(),
+	})
+	parkedRev := eng.Snapshot([]string{"vehicle.primary"}).Modules["vehicle.primary"].ControlRev
+
+	// 4. Zero-downtime dual-sig action key rotation -> L3 sentry_off works immediately with new bio key
+	bioPriv, bioPub, _ := newKeypair(t)
+	rAkc := doJSON("POST", "/v1/device/action-key/challenge", map[string]any{"newActionPub": bioPub})
+	if rAkc.StatusCode != 200 {
+		t.Fatalf("action-key challenge failed: %d", rAkc.StatusCode)
+	}
+	var akc struct {
+		ChallengeID   string `json:"challengeId"`
+		Nonce         string `json:"nonce"`
+		ExpiresAt     int64  `json:"expiresAt"`
+		OldKeyVersion int    `json:"oldKeyVersion"`
+		NewPubHash    string `json:"newPubHash"`
+	}
+	_ = json.NewDecoder(rAkc.Body).Decode(&akc)
+	_ = rAkc.Body.Close()
+
+	rotMsg := auth.CanonicalActionKeyRotateBytes("rotate", akc.ChallengeID, pairOut.Device.ID, akc.NewPubHash, akc.OldKeyVersion, akc.Nonce, akc.ExpiresAt)
+	oldSig := signP256(t, oldPriv, rotMsg)
+	newSig := signP256(t, bioPriv, rotMsg)
+
+	// Bad signature rejected
+	rRotBad := doJSON("POST", "/v1/device/action-key", map[string]any{
+		"challengeId": akc.ChallengeID, "newActionPub": bioPub, "actionKeyPolicy": "biometric_v2",
+		"oldSignature": newSig, "newSignature": newSig,
+	})
+	_ = rRotBad.Body.Close()
+	if rRotBad.StatusCode != 403 {
+		t.Fatalf("mismatched oldSignature expected 403, got %d", rRotBad.StatusCode)
+	}
+
+	// Valid dual signature upgrades version 1 -> 2
+	rRotOK := doJSON("POST", "/v1/device/action-key", map[string]any{
+		"challengeId": akc.ChallengeID, "newActionPub": bioPub, "actionKeyPolicy": "biometric_v2",
+		"oldSignature": oldSig, "newSignature": newSig,
+	})
+	if rRotOK.StatusCode != 200 {
+		t.Fatalf("valid action-key rotation failed: %d", rRotOK.StatusCode)
+	}
+	_ = rRotOK.Body.Close()
+
+	// Replay same rotation challenge fails
+	rRotReplay := doJSON("POST", "/v1/device/action-key", map[string]any{
+		"challengeId": akc.ChallengeID, "newActionPub": bioPub, "actionKeyPolicy": "biometric_v2",
+		"oldSignature": oldSig, "newSignature": newSig,
+	})
+	_ = rRotReplay.Body.Close()
+	if rRotReplay.StatusCode < 400 {
+		t.Fatalf("replayed action-key challenge must fail, got %d", rRotReplay.StatusCode)
+	}
+
+	// Now L3 sentry_off challenge + biometric key signature succeeds!
+	rChg := doJSON("POST", "/v1/commands/challenge", map[string]any{
+		"resourceId": "vehicle.primary", "actionId": "sentry_off",
+		"expectedControlRev": parkedRev, "idempotencyKey": "idem-sentry-off-bio-1",
+	})
+	if rChg.StatusCode != 200 {
+		t.Fatalf("sentry_off challenge after upgrade failed: %d", rChg.StatusCode)
+	}
+	var ch struct {
+		ChallengeID        string `json:"challengeId"`
+		Nonce              string `json:"nonce"`
+		ExpectedControlRev int64  `json:"expectedControlRev"`
+		PlugCycleID        string `json:"plugCycleId"`
+		ParamsHash         string `json:"paramsHash"`
+	}
+	_ = json.NewDecoder(rChg.Body).Decode(&ch)
+	_ = rChg.Body.Close()
+
+	l3Msg := auth.CanonicalChallengeBytes(ch.ChallengeID, pairOut.Device.ID, "vehicle.primary", "sentry_off", ch.ParamsHash, ch.ExpectedControlRev, ch.PlugCycleID, "idem-sentry-off-bio-1", ch.Nonce)
+	l3Sig := signP256(t, bioPriv, l3Msg)
+	rOff := doJSON("POST", "/v1/commands", map[string]any{
+		"resourceId": "vehicle.primary", "actionId": "sentry_off",
+		"expectedControlRev": parkedRev, "idempotencyKey": "idem-sentry-off-bio-1",
+		"challengeId": ch.ChallengeID, "signature": l3Sig,
+	})
+	_ = rOff.Body.Close()
+	if rOff.StatusCode != 200 {
+		t.Fatalf("sentry_off with upgraded biometric key failed: %d", rOff.StatusCode)
+	}
+}
+
+func TestGuestAllowRequiresLimitEntityInHAMode(t *testing.T) {
+	cfg := config.Config{
+		Resources: config.ResourcesConfig{
+			Charger: config.ChargerMapping{
+				ID:         "charger.primary",
+				Status:     "sensor.chg_status",
+				Plugged:    "binary_sensor.chg_plugged",
+				GuestAllow: "switch.chg_guest_allow",
+			},
+		},
+	}
+	_ = cfg.NormalizeAndValidate()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	eng.OnUpstreamStatus(true)
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on"},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_no_limit"}},
+		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off"},
+	})
+	up := &fakeUpstream{}
+	exec := commands.NewExecutor(cfg, st, eng, up)
+
+	code, _, err := st.CreatePairingCode("Demo Phone", time.Minute, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sessPub, jkt := newKeypair(t)
+	actPriv, actPub, _ := newKeypair(t)
+	dev, err := st.RedeemPairingCodeWithPolicy(code, "ios", "Demo Phone", sessPub, actPub, jkt, "biometric_v2", time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+
+	for idx, params := range []map[string]any{nil, {"kwh": 15.0}} {
+		idem := "idem-guest-nolimit-" + string(rune('a'+idx))
+		ch, err := exec.CreateChallenge(dev, commands.ChallengeRequest{
+			ResourceID: "charger.primary", ActionID: "guest_allow",
+			Params: params, ExpectedControlRev: rev, PlugCycleID: "cyc_no_limit", IdempotencyKey: idem,
+		})
+		if err != nil {
+			t.Fatalf("case %d CreateChallenge failed: %v", idx, err)
+		}
+		sig := signP256(t, actPriv, auth.CanonicalChallengeBytes(ch.ID, dev.ID, "charger.primary", "guest_allow", ch.ParamsHash, ch.ExpectedControlRev, ch.PlugCycleID, idem, ch.Nonce))
+		res, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+			ResourceID: "charger.primary", ActionID: "guest_allow", Params: params,
+			ExpectedControlRev: rev, PlugCycleID: "cyc_no_limit", IdempotencyKey: idem,
+			ChallengeID: ch.ID, Signature: sig,
+		})
+		if err != nil {
+			t.Fatalf("case %d Execute returned unexpected error: %v", idx, err)
+		}
+		if res.Status != "rejected" {
+			t.Fatalf("case %d expected rejected without guest_limit mapping, got %+v", idx, res)
+		}
+	}
+	if len(up.calls) != 0 {
+		t.Fatalf("must not invoke switch.turn_on without guest_limit entity, got calls=%v", up.calls)
+	}
+}
+
+func TestSetGuestLimitEscalatesWhenGuestStateUnknownOrActive(t *testing.T) {
+	cfg := config.Config{
+		Resources: config.ResourcesConfig{
+			Charger: config.ChargerMapping{
+				ID:         "charger.primary",
+				Status:     "sensor.chg_status",
+				Plugged:    "binary_sensor.chg_plugged",
+				GuestAllow: "switch.chg_guest_allow",
+				GuestLimit: "number.chg_guest_limit",
+			},
+		},
+	}
+	_ = cfg.NormalizeAndValidate()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	up := &fakeUpstream{}
+	exec := commands.NewExecutor(cfg, st, eng, up)
+
+	code, _, err := st.CreatePairingCode("Demo Phone", time.Minute, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sessPub, jkt := newKeypair(t)
+	_, actPub, _ := newKeypair(t)
+	dev, err := st.RedeemPairingCodeWithPolicy(code, "harmony", "Demo Phone", sessPub, actPub, jkt, "biometric_v2", time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng.OnUpstreamStatus(true)
+	// 1. Unknown guestAllow ("unavailable") must require L3 challenge (reject unsigned L2)
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on"},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_1"}},
+		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "unavailable"},
+	})
+	revUnknown := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 20.0},
+		ExpectedControlRev: revUnknown, IdempotencyKey: "idem-limit-unknown",
+	}); err == nil {
+		t.Fatal("expected L3 challenge required when guest_allow state is unavailable")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 {
+		t.Fatalf("expected 403 for unsigned set_guest_limit while guest_allow unavailable, got %+v", ae)
+	}
+
+	// 2. Explicit "off" allows L2 execution (no challenge needed)
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on"},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_1"}},
+		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off"},
+	})
+	revOff := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+	if revOff == revUnknown {
+		t.Fatalf("expected controlRev increment when guestAllowKnown transitions from false to true")
+	}
+	resL2, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 20.0},
+		ExpectedControlRev: revOff, IdempotencyKey: "idem-limit-off",
+	})
+	if err != nil || resL2.Status != "confirmed" {
+		t.Fatalf("expected L2 set_guest_limit confirmed when guest_allow is explicitly off, res=%+v err=%v", resL2, err)
+	}
+
+	// 3. Explicit "on" escalates back to L3
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on"},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_1"}},
+		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "on"},
+	})
+	revOn := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 25.0},
+		ExpectedControlRev: revOn, IdempotencyKey: "idem-limit-on",
+	}); err == nil {
+		t.Fatal("expected L3 challenge required when guest_allow is active")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 {
+		t.Fatalf("expected 403 when guest_allow is active, got %+v", ae)
+	}
+}
+
+type noopDirectCharger struct{}
+
+func (n *noopDirectCharger) ExecuteAction(_ context.Context, _ string, _ map[string]any) error {
+	return nil
+}
+
+func TestDirectChargerSetGuestLimitRequiresKnownFalse(t *testing.T) {
+	cfg := config.Config{
+		DirectCharger: config.DirectChargerConfig{Enabled: true, BaseURL: "http://127.0.0.1:8092"},
+		Resources: config.ResourcesConfig{
+			Charger: config.ChargerMapping{
+				ID:         "charger.primary",
+				GuestAllow: "switch.chg_guest_allow",
+				GuestLimit: "number.chg_guest_limit",
+			},
+		},
+	}
+	_ = cfg.NormalizeAndValidate()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	eng := projection.NewEngine(cfg, st)
+	exec := commands.NewExecutor(cfg, st, eng, nil)
+	exec.SetDirectProviders(nil, &noopDirectCharger{})
+
+	code, _, err := st.CreatePairingCode("Demo Phone", time.Minute, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sessPub, jkt := newKeypair(t)
+	_, actPub, _ := newKeypair(t)
+	dev, err := st.RedeemPairingCodeWithPolicy(code, "ios", "Demo Phone", sessPub, actPub, jkt, "biometric_v2", time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 0. HA reports guest_allow=off first before direct charger sends any snapshot -> must still require L3
+	eng.OnUpstreamStatus(true)
+	eng.OnEntitySnapshot(map[string]ha.EntityState{
+		"binary_sensor.chg_plugged": {EntityID: "binary_sensor.chg_plugged", State: "on"},
+		"sensor.chg_status":         {EntityID: "sensor.chg_status", State: "待机", Attributes: map[string]any{"status_code": 102, "plug_cycle_id": "cyc_ha"}},
+		"switch.chg_guest_allow":    {EntityID: "switch.chg_guest_allow", State: "off"},
+	})
+	revHA := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 12.0},
+		ExpectedControlRev: revHA, IdempotencyKey: "idem-dc-ha-first",
+	}); err == nil {
+		t.Fatal("expected L3 challenge required when DirectCharger is enabled and only HA snapshot exists")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 {
+		t.Fatalf("expected 403 when only HA snapshot exists under DirectCharger, got %+v", ae)
+	}
+
+	// 1. Direct charger omits guest_allow (GuestAllow == nil) -> must require L3 (403)
+	eng.OnDirectCharger(charger.Snapshot{Connected: true, Plugged: true, StatusCode: 102, PlugCycleID: "cyc_d1"})
+	revNil := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 15.0},
+		ExpectedControlRev: revNil, IdempotencyKey: "idem-dc-nil",
+	}); err == nil {
+		t.Fatal("expected L3 challenge required when provider omits guest_allow")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 {
+		t.Fatalf("expected 403 when guest_allow omitted, got %+v", ae)
+	}
+
+	// 2. Explicit GuestAllow=false -> allows L2 without challenge
+	f := false
+	eng.OnDirectCharger(charger.Snapshot{Connected: true, Plugged: true, StatusCode: 102, PlugCycleID: "cyc_d1", GuestAllow: &f})
+	revFalse := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+	if revFalse == revNil {
+		t.Fatalf("expected controlRev increment when provider reports explicit guest_allow=false")
+	}
+	resL2, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 15.0},
+		ExpectedControlRev: revFalse, IdempotencyKey: "idem-dc-false",
+	})
+	if err != nil || resL2.Status != "confirmed" {
+		t.Fatalf("expected L2 confirmed for explicit guest_allow=false, res=%+v err=%v", resL2, err)
+	}
+
+	// 3. Explicit GuestAllow=true -> escalates back to L3 (403 without challenge)
+	tr := true
+	eng.OnDirectCharger(charger.Snapshot{Connected: true, Plugged: true, StatusCode: 102, PlugCycleID: "cyc_d1", GuestAllow: &tr})
+	revTrue := eng.Snapshot([]string{"charger.primary"}).Modules["charger.primary"].ControlRev
+	if _, err := exec.Execute(context.Background(), dev, commands.ExecuteRequest{
+		ResourceID: "charger.primary", ActionID: "set_guest_limit", Params: map[string]any{"kwh": 20.0},
+		ExpectedControlRev: revTrue, IdempotencyKey: "idem-dc-true",
+	}); err == nil {
+		t.Fatal("expected L3 challenge required when provider reports guest_allow=true")
+	} else if ae := err.(*commands.ActionError); ae.HTTPStatus != 403 {
+		t.Fatalf("expected 403 when provider reports guest_allow=true, got %+v", ae)
+	}
+}

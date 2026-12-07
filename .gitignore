@@ -1,0 +1,54 @@
+# OS & editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Go BFF build & local runtime state
+bff/bin/
+bff/data/
+bff/config.yaml
+config.yaml
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+*.secret
+*.token
+
+# Signing certificates & keystores
+*.p12
+*.cer
+*.mobileprovision
+*.p7b
+*.p7s
+*.keystore
+*.jks
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# HarmonyOS build artifacts
+harmony/.hvigor/
+harmony/hvigor/.hvigor/
+harmony/entry/build/
+harmony/oh_modules/
+harmony/entry/oh_modules/
+harmony/local.properties
+
+# iOS / Xcode user artifacts
+ios/Local.xcconfig
+ios/*.xcodeproj/
+ios/build/
+ios/DerivedData/
+ios/*.xcodeproj/xcuserdata/
+ios/*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcuserstate
+data/
+domikia_data/
