@@ -108,6 +108,10 @@ Open `http://127.0.0.1:8091/` in your browser for the embedded Admin Console and
 - **L3 Hardware Keys**: The official iOS and HarmonyOS clients gate `biometric_v2` action keys locally via Secure Enclave / HUKS biometric prompts (ATL3+ hardware biometrics on HarmonyOS). On the server side, the BFF validates enrolled P-256 public key possession and challenge signatures (server-enforced App Attest / HUKS hardware attestation for untrusted custom clients is not yet implemented).
 - **Binary Provenance & Third-Party Notices**: See [NOTICE](NOTICE) and [ASSETS.md](ASSETS.md) for dependency notices and checked-in 3D/texture asset provenance.
 
+## Community & Acknowledgments
+
+- Thanks to the [LINUX DO](https://linux.do/) community for its open-source sharing culture and developer discussions.
+
 ## Contributing & Disclaimer
 
 - Please read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting PRs or adapters.
